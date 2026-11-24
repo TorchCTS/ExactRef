@@ -275,7 +275,9 @@ class Result:
     name, for example ``result.rounded.grad_A``. ``result[name]`` is a result
     holding just that output. A one-output result's output is named by its
     operation: matmul's ``C``, gemm's ``D``, multiply's and add's ``output``,
-    sum's ``s``, matrix_exp's ``E`` and matrix_exp_frechet's ``L``. ``guarantee`` states what ``rounded``
+    sum's ``s``, matrix_exp's ``E`` and matrix_exp_frechet's ``L``, and the
+    Fourier transforms' ``X`` (fft, rfft, ihfft, hfft) or ``x`` (ifft,
+    irfft). ``guarantee`` states what ``rounded``
     satisfies, and ``boundaries`` lists the operation's required rounding
     boundaries. ``backward(grad)`` runs the operation's backward from the
     same inputs.
@@ -354,8 +356,9 @@ class Result:
           ``standard="any_order"``, any order (any summation tree, with or
           without fused multiply-add) that does not overflow,
         - library functions within ``ulps`` units in the last place of
-          ``compute``, and for matrix functions a backward error measured in
-          ``ulps`` (see each operation),
+          ``compute``, for matrix functions a backward error measured in
+          ``ulps``, and for Fourier transforms twiddle factors within ``ulps``
+          units of ``compute``'s unit roundoff (see each operation),
         - the final rounding to the output format.
 
         An output within the normal tolerance is no worse than normal
@@ -364,10 +367,14 @@ class Result:
         example from a poor accumulation order). Beyond the any-order
         tolerance, no implementation that rounds only there without
         overflowing could produce it. Matrix functions bound a backward error
-        instead, the same under ``standard="normal"`` and ``"any_order"``.
+        instead, and Fourier transforms their passes of butterflies, the same
+        under ``standard="normal"`` and ``"any_order"``.
 
         ``compute`` defaults to float32 for inputs narrower than float32 and to
-        the input format otherwise. With ``flush_to_zero``, the implementation
+        the input format otherwise; the Fourier transforms, whose inputs are
+        promoted to the output format first, as PyTorch's are, apply that rule
+        to the output format (a complex one's parts' format). With
+        ``flush_to_zero``, the implementation
         flushes subnormal values of the compute format to zero, as
         ``torch.set_flush_denormal(True)`` does: such a value may be read as
         zero, and a result that would be one may be produced as zero.

@@ -68,6 +68,9 @@ rounded weight is at most w = (1 + r_e + a_e)(1 + r_W) + a_W (times `growth`
 with online softmax), which must be at most W's largest value and replaces
 1 + r_e + a_e in condition 9.
 
+With `probabilities`, W rounds each probability instead (`probabilities`,
+above), and the row sum and the weights keep F.
+
 **Backward.** P and dS are rounded to W before the products P^T grad, dS K
 and dS^T Q: Lemma 1 on each interval, then the narrowing to W's values
 (`scaled_dot_product_attention_backward.md`, Values of a format); an overflow
@@ -336,7 +339,89 @@ In the closed form, Z' lies in [G_lo (1 - E_Z), G_hi (1 + E_Z)] (steps 7 and
 1 / (G_lo (1 - E_Z)) + d_r must be at most F's largest value. Then
 N' fl(1 / Z') = N' / Z' + N' f with |N'| <= G (Q + E_N) <= G_hi (Q + E_N), so
 E_R becomes E_R + G_hi (Q + E_N) d_r, and the product's rounding is
-`normalize`. For the backward, see its probability step.
+`normalize`. For the backward, see its probability step. With
+`probabilities` the product is each probability's (below).
+
+## probabilities
+
+**Model.** The forward forms each probability before the value product, as
+PyTorch's math path does (`softmax`, then its product with V): after the row
+sum (steps 1 to 7), P'_j = fl(w'_j / Z') (`softmax.probabilities`, the
+backward's name for the same step), or with `reciprocal` P'_j = fl(w'_j r),
+r = fl(1 / Z'); with `weights` = W, P'_j is then rounded to W (instead of the
+weight). The value sums add P'_j v_jc (`values.accumulate`), round to F
+(`values.output`), and Lemma 3 rounds to the output format: there is no
+`normalize`. PyTorch's math path takes it with `reciprocal` on the CPU and
+without on CUDA; it computes half-precision inputs in float32 and pre-scales
+Q and K by the square root of the scale, so a consumer passes those
+pre-scaled values with scale 1. Online softmax never forms P before the
+value sums: the method is refused with `online_softmax` (and so with
+`split_kv`). It is forward-only: the backward takes the forward's output as
+given, and its model already forms and rounds P.
+
+**The rounding units.** Let p_j = w'_j / Z' (w'_j r with `reciprocal`).
+Lemma 1 moves p_j by at most rel_P |p_j| + abs_P, and W's rounding the result
+by at most rel_W |P'_j| + abs_W, so in all
+
+    |P'_j - p_j| <= e_j = rel |p_j| + abs,   rel = rel_P + rel_W (1 + rel_P),   abs = abs_P (1 + rel_W) + abs_W
+
+(rel_W = abs_W = 0 without `weights`).
+
+**The closed form.** Steps 1 to 7 and step 8's row sum are unchanged:
+|Z' - G| <= G E_Z, |Q' - o_c| <= E_Q, and w'_j / G <= (P_j + E_j) / D. So
+p_j <= (P_j + E_j) div' / D, with div' = 1 / (1 - E_Z), and with `reciprocal`
+div' = 1 / (1 - E_Z) + G_hi d_r (r = 1 / Z' + f, |f| <= d_r, and
+w'_j <= G (P_j + E_j) / D). Then
+
+    sum_j P'_j v_jc = (G / Z') Q' [+ G f Q'] + sum_j (P'_j - p_j) v_jc,
+
+and |G / Z' - 1| <= E_Z / (1 - E_Z), so the exact sum of the implementation's
+terms is within
+
+    E_Q + Q E_Z / (1 - E_Z) [+ G_hi d_r Q] + EP_c,   EP_c = rel H div' + abs V_c >= sum_j e_j |v_jc|,
+
+of o_c (H as in step 7, V_c = sum_j |v_jc|). Its terms' mass is at most
+H' = H div' + EP_c. The value sums are bounded as in step 8 with the terms
+already normalized: H' for H, the absolute parts n a and (n - 1) a' not
+divided by G (no factor g), with flush phi div' + EP_c for phi, and under the
+normal standard (Nd_c + (n - 1) U_c) div' / D + (n - 1) EP_c for Pi_c (a
+node's sum of p_i v_ic is its sum of (P_i + E_i) |v_ic| bound times div' / D,
+and its rounding errors' share at most EP_c per node). Lemma O (e)'s
+condition becomes H' + e'_N < Theta, and Lemma A's existence condition takes
+H' for the size. So the value before `values.output` is within
+
+    A' = E_Q + Q E_Z / (1 - E_Z) [+ G_hi d_r Q] + EP_c + e'_N
+
+of o_c, Lemma 1 widens [o_lo - A', o_hi + A'] for `values.output`, and
+Lemma 3 gives the tolerance. Conditions 1 to 9 and 11 are as before (9 with
+H' and e'_N); 10 is `values.output`'s Lemma 1 hypothesis. EP_c bounds each
+e_j by rel |p_j| + abs at p_j's upper bound, a uniform form of Lemma 1's
+c ulp(p_j): at most twice that term's per-key value, for one product fewer
+per tile.
+
+**The step-by-step program.** Steps 1 to 7 are unchanged. Then, with N the
+exact sum of the implementation's weights times the values (step 8 before
+Lemma 2):
+- N divided by Z's interval (or times r's interval with `reciprocal`) encloses
+  sum_j p_j v_jc for every implementation, since sum_j (w'_j / Z') v_jc =
+  N / Z'. Each p_j's own interval would count Z's width once per key;
+- widened by rel M' + abs V_c, M' = N's mass over Z's lower end (times r's
+  upper end), at least sum_j |p_j| |v_jc|: an enclosure of sum_j P'_j v_jc;
+- Lemma 2 for the sum of the terms, of magnitudes at most M' + rel M' + abs
+  V_c; then Lemma 1 for `values.output`, and Lemma 3. No division follows.
+
+**Probabilities that may be 0.** A P'_j that may round to 0 times a value
+that is not finite is NaN. The program flags it where p_j's lower end, w'_j's
+over Z's upper end, is at most its rounding's units; the closed form flags
+every kept key with such a value (its column's reference is not finite
+already).
+
+**With the other methods.** `exp2`, `exp_ulps`, `bias`, and `accumulate`
+act before the probabilities or on every sum, and are unchanged. `mma` needs
+`weights` = W, which the probabilities are rounded to; its value sums take
+them as factors of W, and every row takes the program (above). `fast_log`
+acts on the logsumexp, which comes from the maximum and Z'. `scale_ds`,
+`rounded_p`, `grouped_heads`, and `backward_blocks` are backward-only.
 
 ## mma
 
@@ -991,7 +1076,17 @@ The recordings include non-causal and causal attention, head dimensions 64
 and 128 (FlashAttention-2's split-KV kernel, with `split_kv`), a float mask,
 grouped key and value heads (with `grouped_heads`), and a scale that is not
 a power of two. They use c = 3, and c = 4 with `fast_log` for
-FlashAttention-2. The
+FlashAttention-2. With `probabilities`, it checks PyTorch's math path: on
+the CPU (with `reciprocal`) on random inputs and on Llama's and GPT-2's
+middle layers, MPS's, and the GB10's CUDA math path (in float32, from
+bfloat16, float16, and float32 inputs, under any order: cuBLAS's sums); an
+implementation at each exp's 2-ulp allowance that lies outside the default
+tolerance (B1's example) and inside the method's; the test adversary; and
+an implementation whose probabilities, rounded to bfloat16, err the way
+each value's sign takes them, near EP_c. No test fails when the closed
+form's Q E_Z / (1 - E_Z) term is removed: no legal implementation moves
+the row sum's rounding error apart from the value sums', which the same
+roundings to nearest bound at the same size. The
 functions were measured on the GB10 over every float32 argument in the
 ranges the kernels meet:
 - `__logf` is within 1.47 2**-23 on [0.5, 2), and 2.28 ulps from 2 up;

@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+import operator
+from collections.abc import Iterator, Sequence
 
 from ..array import row_major_strides
 
@@ -63,3 +64,17 @@ class Grid:
 
     def offset(self, index: tuple[int, ...]) -> int:
         return sum(i * s for i, s in zip(index, self.strides))
+
+
+def wrap_axes(axes: Sequence, dims: int, ndim: int, given) -> list[int]:
+    """Each of ``axes`` wrapped into ``range(dims)``, in the given order, after checking that it
+    lies in that range and that none repeats (``ndim`` and ``given`` as the errors name them)."""
+    out = []
+    for a in axes:
+        a = operator.index(a)
+        if not -dims <= a < dims:
+            raise ValueError(f"axis {a} is out of range for {ndim} dimensions")
+        out.append(a % dims)
+    if len(set(out)) != len(out):
+        raise ValueError(f"axis {given} repeats a dimension")
+    return out

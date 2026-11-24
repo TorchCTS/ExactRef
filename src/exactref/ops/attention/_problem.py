@@ -273,6 +273,7 @@ class Methods:
     grouped_heads: bool = False  # each query head's grad_key and grad_value rounded to the output format, then summed
     split_kv: int | None = None  # keys per split: each split's online softmax normalized on its own, merged through the logsumexps
     fast_log: bool = False  # the forward's logsumexp log within c ulps of the larger of its result and 1
+    probabilities: bool = False  # the forward rounds P = w / Z (or w r) before the value product, and does not normalize after
 
 
 # Each boundary's and accumulation's path in the forward's settings and in the backward's (None where the op has no such
@@ -282,7 +283,7 @@ _ROUND_SLOTS = (("scale_factor", "scale_factor"), ("exp2_scale", "exp2_scale"), 
                 ("softmax.rescale", None), ("weights", "weights"), ("values.output", None), ("reciprocal", "softmax.reciprocal"), ("normalize", None),
                 ("logsumexp.log", None), ("logsumexp.add", None), ("exp2_logsumexp", "exp2_logsumexp"), ("split_kv.shift", None),
                 ("split_kv.exp", None), ("split_kv.log", None), ("split_kv.add", None), ("split_kv.product", None),
-                (None, "softmax.probabilities"), (None, "grad_probabilities.output"), (None, "grad_softmax.difference"),
+                ("softmax.probabilities", "softmax.probabilities"), (None, "grad_probabilities.output"), (None, "grad_softmax.difference"),
                 (None, "grad_softmax.grad_scores"), (None, "scale_gradients"), (None, "scale_ds"), (None, "grad_query.output"),
                 (None, "grad_key.output"), (None, "grad_value.output"), (None, "grad_query.carry"), (None, "grad_key.carry"),
                 (None, "grad_value.carry"), (None, "grad_key.group"), (None, "grad_value.group"))
@@ -347,6 +348,6 @@ def kernel_settings(problem: Problem, settings: dict, flush_format: FloatFormat 
     if methods is not None:
         named = (methods.online_softmax and not backward, methods.exp2, methods.reciprocal, methods.fast_log, methods.block_size or 0,
                  methods.split_kv or 0, None if methods.weights is None else methods.weights._layout, methods.bias is not None, methods.mma is not None,
-                 methods.rounded_p, methods.scale_ds, methods.grouped_heads, *(methods.backward_blocks or (0, 0)))
+                 methods.rounded_p, methods.scale_ds, methods.grouped_heads, *(methods.backward_blocks or (0, 0)), methods.probabilities and not backward)
     return _native.attention_settings(tuple(rounds), tuple(accumulations), flush, flush_format.emin if flush else 0, w, S, E,
                                       problem.kernel_scale, named, backward)

@@ -9,7 +9,8 @@ Exact reference answers, with proven error bounds, for testing numerical code.
 When a kernel's output differs from a reference computed in float64, is that a bug, or ordinary rounding? ExactRef
 answers per element. For an operation and its inputs, it computes the exact answer, rounds it once to the output format,
 and gives a tolerance: how far the output of a correct finite-precision implementation can be from that answer, on
-those inputs. An output beyond the tolerance cannot come from a correct implementation.
+those inputs. An output beyond the tolerance cannot come from a correct implementation. When you know how your kernel
+adds, ExactRef can also emulate that exact sequence of roundings, so you can check its output bit for bit.
 
 - Documentation: https://exactref.ai
 - Source and bug reports: https://github.com/TorchCTS/ExactRef
@@ -71,6 +72,62 @@ more than the operation requires, such as FlashAttention when it casts the atten
 outside `tolerance()` without a bug. Describe such a kernel with a named algorithm (below), whose tolerance includes
 its extra roundings.
 
+Because the tolerance has to cover every correct implementation, it allows for all of a sum's roundings going the
+same way. For a float32 dot product of 1024 random terms that is typically several hundred ulps of the result, while a
+real library lands within a few percent of it. So `covers()` never rejects a correct implementation, and catches
+gross and structural bugs, but a bug that adds a few dozen ulps can pass it. When you know the order your kernel adds
+in, check it exactly instead.
+
+## Checking exactly, when you know the order
+
+ExactRef can emulate a specific sequence of roundings exactly. If your kernel adds the products of a matrix product
+left to right in float32, its output must equal ExactRef's emulation bit for bit:
+
+```python
+import numpy as np
+import exactref as er
+
+rng = np.random.default_rng(0)
+A = rng.standard_normal((8, 1024)).astype(np.float32)
+B = rng.standard_normal((1024, 8)).astype(np.float32)
+
+
+# Your kernel: each product rounded to float32, then added left to right in float32
+def my_matmul(A, B):
+    out = np.zeros((A.shape[0], B.shape[1]), np.float32)
+    for i in range(A.shape[0]):
+        for j in range(B.shape[1]):
+            acc = np.float32(0)
+            for a, b in zip(A[i], B[:, j]):
+                acc = acc + a * b
+            out[i, j] = acc
+    return out
+
+
+C = my_matmul(A, B)
+
+# ExactRef emulates that exact sequence of roundings
+expected = er.linalg.products.matmul_sequential("float32", fma=False).run(A, B)
+assert expected.tolist() == C.tolist()
+
+# A one-ulp error passes the worst-case check, and the exact check catches it
+C[3, 5] = np.nextafter(C[3, 5], np.float32(np.inf))
+print(er.matmul(A, B).covers(C).all())   # True
+print(expected.tolist() == C.tolist())   # False
+```
+
+The emulations available:
+
+- `r.normal()` on any result that has a normal answer (see the table below): the operation in index order, with each
+  product and each partial sum rounded to the compute format.
+- The matmul named algorithms' `run()`, for example `matmul_sequential` (left to right), `matmul_pairwise` (a balanced
+  tree), and `matmul_blocked` (left to right within blocks of a given size, then the block sums), each in an
+  accumulator format you choose, with or without fused multiply-add (`fma`); and `matmul_exact_accumulation` (the
+  exact sum, rounded once).
+
+Use the exact check when you control or know the order of additions. Use `tolerance()` and `covers()` when you do not,
+as with BLAS libraries, multithreaded kernels, and GPUs, whose orders vary.
+
 ## Reading a result
 
 Every operation returns a `Result`:
@@ -108,6 +165,9 @@ whose exact answer is not finite. For complex outputs, `tolerance()` is complex1
 | `linalg.matrix_function.matrix_exp` | `er.matrix_exp` | real, complex | yes | no |
 | `linalg.matrix_function.matrix_exp_frechet` | `er.matrix_exp_frechet` | real, complex | no | no |
 | `nn.attention.scaled_dot_product_attention` | `er.scaled_dot_product_attention` | real | yes | yes |
+| `fft.dft.fft`, `fft.dft.ifft` | none: `er.fft.fft`, `er.fft.ifft` | real (not float8), complex, integer, bool | yes | no |
+| `fft.dft.rfft`, `fft.dft.ihfft` | none: `er.fft.rfft`, `er.fft.ihfft` | real (not float8), integer, bool | yes | no |
+| `fft.dft.irfft`, `fft.dft.hfft` | none: `er.fft.irfft`, `er.fft.hfft` | real (not float8), complex, integer, bool | yes | no |
 
 Backward operations take floating-point and complex inputs. Formats run from the float8 variants through float16,
 bfloat16, float32, and float64 to complex and integer formats, and the reference can round in any of the five IEEE
@@ -117,9 +177,12 @@ rounding modes.
 
 - **Chains.** Pass a result where an array goes. The next operation's tolerance then carries the uncertainty of the
   stored intermediate, so a computation with several steps, such as a transformer layer, is checked step by step.
-- **Named algorithms.** These give tolerances for specific implementations: fixed orders of additions, NVIDIA tensor
-  cores (with your GPU's measured parameters), fused attention kernels, and an `add` or a `multiply` that rounds a
-  scalar operand to a format first, as PyTorch's CPU kernels do when you write `x * 0.1`.
+- **Named algorithms.** These give tolerances for specific implementations: fixed orders of additions (whose `run()`
+  also emulates them exactly, as above), NVIDIA tensor cores (with your GPU's measured parameters), fused attention
+  kernels and PyTorch's attention math path, Fourier transforms by the passes a library runs (tighter bounds for a
+  known factorization, and a proven bound for Bluestein's algorithm, which libraries use for lengths with a large prime
+  factor), and an `add` or a `multiply` that rounds a scalar operand to a format first, as PyTorch's CPU kernels do when
+  you write `x * 0.1`.
 
 ## Guarantees and limits
 

@@ -196,6 +196,20 @@ matrix_exp_tolerance_next = _c.matrix_exp_tolerance_next
 matrix_exp_tolerance_tile = _c.matrix_exp_tolerance_tile
 matrix_exp_tolerance_result = _c.matrix_exp_tolerance_result
 
+# Discrete Fourier transforms (csrc/fft.c): the reference and the tolerance of a range of blocks (one batch index's
+# transform over the transformed axes), each call on its own tables, so calls on different blocks run on the caller's
+# threads (`run`).
+fft_reference = _c.fft_reference
+fft_tolerance = _c.fft_tolerance
+fft_tolerance_sums = _c.fft_tolerance_sums
+fft_error_model = _c.fft_error_model
+fft_layout = _c.fft_layout
+fft_radix_defaults = _c.fft_radix_defaults
+fft_staged = _c.fft_staged
+fft_staged_next = _c.fft_staged_next
+fft_staged_tile = _c.fft_staged_tile
+fft_staged_result = _c.fft_staged_result
+
 # Sums by tensor-core steps (csrc/mma.c): Lemma T's constants.
 mma_terms = _c.mma_terms
 mma_extent = _c.mma_extent
@@ -306,6 +320,11 @@ def exp_near_one(x, p: int):
     """``(lo, hi)``: exp(x) rounded down and up to ``p`` bits for a dyadic ``x`` below 2**-4 in
     magnitude (Lemma W at three words), or None where ``x`` is not."""
     return _c.exp_near_one(x, p)
+
+
+def cos_sin_turn(k: int, N: int, p: int):
+    """``((lo, hi), (lo, hi))``: dyadics enclosing cos and sin of 2 pi k / N (Lemma Z, a fraction of a turn)."""
+    return _c.cos_sin_turn(k, N, p)
 
 
 def log_bounds(x, p: int):

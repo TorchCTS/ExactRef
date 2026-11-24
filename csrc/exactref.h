@@ -20,6 +20,7 @@
 #define EXACTREF_INT_OVERFLOW 10  /* an integer result outside its format, with the overflow mode 'error' */
 #define EXACTREF_FORMAT_SIZE 11  /* a format whose elements are wider than 64 bits */
 #define EXACTREF_NEAREST 12      /* an accumulator's rounding that is not to nearest (_rounding.nearest_accumulator) */
+#define EXACTREF_FFT_PRIMES 13   /* fewer 62-bit primes p = 1 mod a transform's order than its exact pass needs */
 
 /* Exact values are stored with magnitudes between 2**-EXACT_LIMIT and 2**EXACT_LIMIT; every
    format lies inside that range. */
@@ -542,6 +543,78 @@ int int_bounds(bigint *tol, bigint *low, bigint *high, const floatfmt *f64, int6
 int widest_part(bigint *tol, value *lo, value *hi, int *empty, int *flags, const floatfmt *f64, const value *c, size_t n,
                 const value *tols, const value *los, const value *his, const int *part_flags);
 
+/* fft.c: discrete Fourier transforms' reference and tolerance (proofs/fft.md). The scale codes: 1, 1/n, 1/sqrt(n). */
+#define FFT_NORM_ONE 0
+#define FFT_NORM_N 1
+#define FFT_NORM_SQRT 2
+/* The most transformed axes a block has. */
+#define FFT_MAX_DIMS 64
+/* The kinds: fft and ifft; rfft and ihfft (the half spectrum of a real input); irfft and hfft (real outputs). */
+#define FFT_KIND_C2C 0
+#define FFT_KIND_HALF 1
+#define FFT_KIND_REAL 2
+/* The butterflies' tables: the complex passes, the real passes (a real input), and the backward real passes (real outputs). */
+#define FFT_TABLE_COMPLEX 0
+#define FFT_TABLE_REAL 1
+#define FFT_TABLE_C2R 2
+int cos_sin_turn(dyad *c, dyad *s, uint64_t k, uint64_t N, int64_t p);
+/* A backward's options on a transform's outputs (proofs/fft.md, Backward): only the real parts, and the weights c_k on
+   the Hermitian axis (the outputs there doubled exactly before their rounding). */
+#define FFT_REAL_PARTS 1
+#define FFT_WEIGHTED 2
+/* A transform's geometry (fft_geom_init): the transformed axes' lengths, what each reads and keeps and its strides in
+   the input and output arrays, the output array's lengths on them (full: the outputs past the transform's are +0), the
+   batch axes' sizes and strides, the blocks (batch indices) B, the kept outputs per block and their parts, and the
+   input and output arrays' elements. */
+typedef struct {
+    int d, kind, parts, nb, options, oparts;
+    size_t n[FFT_MAX_DIMS], in_len[FFT_MAX_DIMS], in_stride[FFT_MAX_DIMS], out_len[FFT_MAX_DIMS], out_stride[FFT_MAX_DIMS], full[FFT_MAX_DIMS];
+    size_t b_len[FFT_MAX_DIMS], b_in[FFT_MAX_DIMS], b_out[FFT_MAX_DIMS];
+    size_t B, kept, inputs, outputs;
+} fft_geom;
+int fft_geom_init(fft_geom *g, int ndim, const size_t *shape, int d, const int *axes, const size_t *n, const size_t *full, int kind, int parts,
+                  int options);
+void fft_layout_blocks(unsigned char *dst, const unsigned char *src, const fft_geom *g, size_t parts, size_t unit);
+/* One large block's reference in stages whose tiles run on several threads (fft.c). */
+typedef struct fft_staged fft_staged;
+int fft_staged_new(fft_staged **out, const partfmt *pf, const unsigned char *data, int big_endian, const fft_geom *g, int sigma, int norm,
+                   const floatfmt *fmt, size_t size, int rnd, int ovf, int64_t start, size_t b);
+int fft_staged_next(fft_staged *X, size_t *tiles);
+int fft_staged_tile(fft_staged *X, size_t t);
+void fft_staged_result(const fft_staged *X, unsigned char *enc, unsigned char *eflags, unsigned char *mids);
+void fft_staged_free(fft_staged *X);
+void fft_staged_sizes(const fft_staged *X, size_t *slots, size_t *size);
+int fft_radix_defaults(int table, uint64_t f, int64_t *D, int64_t *C, int64_t *mass);
+int fft_reference_blocks(unsigned char *enc, unsigned char *eflags, unsigned char *mids, const partfmt *pf, const unsigned char *data,
+                         int big_endian, const fft_geom *g, int sigma, int norm, const floatfmt *out, size_t size, int rnd, int ovf, int64_t start,
+                         size_t b0, size_t b1);
+/* One range's sums of a block's inputs for its tolerance (fft_tolerance_sums): the finite parts' mass M (W's for irfft
+   and hfft) and the radii's R, both rounded up, and whether a part is non-finite or a radius unbounded; with squares
+   (a named algorithm's, proofs/fft.md, Algorithms) also N2, the sum of the finite inputs' squared moduli, and R2, of the
+   entries' squared radii (W's, each times c_k**2), rounded up. */
+typedef struct {
+    dyad M, R, N2, R2;
+    int nonfinite, unbounded;
+} fft_sums;
+size_t fft_sum_ranges(const fft_geom *g);
+int fft_tolerance_sums(fft_sums *out, const partfmt *pf, const unsigned char *data, int big_endian, const fft_geom *g, const partfmt *rf,
+                       const unsigned char *radii, int radii_big, const floatfmt *F, int flush, const floatfmt *outf, size_t b, size_t r0,
+                       size_t r1, int squares);
+/* A plan's codes (fft_tolerance_blocks; proofs/fft.md, Algorithms): per transformed axis its path and its count of passes,
+   then each pass, a radix (0, f) or a Bluestein pass (1, p, n2, k, and n2's k radices); the paths complex (0), the real
+   passes (1), and the packed form (2), real only on the last axis. */
+int fft_tolerance_blocks(unsigned char *tol, unsigned char *low, unsigned char *high, unsigned char *flags, const partfmt *pf,
+                       const unsigned char *data, int big_endian, const fft_geom *g, const partfmt *rf,
+                       const unsigned char *radii, int radii_big, int norm, const floatfmt *F, int flush, int64_t ulps_num,
+                       int64_t ulps_den,
+                       const floatfmt *out, size_t size, const floatfmt *f64, int rnd, int ovf, const unsigned char *eflags,
+                       const unsigned char *emids, const unsigned char *refs, size_t b0, size_t b1, size_t o0, size_t o1,
+                       const fft_sums *given, const int64_t *plan, size_t plan_len);
+/* A plan's error model (proofs/fft.md, Algorithms, The error model): relative and absolute, |error| <= relative M +
+   absolute before the final rounding, M the inputs' mass (W's for real outputs). */
+int fft_error_model(dyad *relative, dyad *absolute, int d, const size_t *n, int kind, int real_in, int norm, const floatfmt *F, int flush,
+                    int64_t ulps_num, int64_t ulps_den, const int64_t *plan, size_t plan_len);
+
 /* sums.c: bounds on sums accumulated in a float format (Lemmas S, O and A) */
 typedef struct {
     int64_t n, emin;             /* emin: with flush, a factor below 2**emin reads as zero (the moved terms) */
@@ -882,10 +955,12 @@ enum {
     ATT_C_WMAX_V, ATT_C_R_Z, ATT_C_A_Z, ATT_C_A2_Z, ATT_C_THETA_Z, ATT_C_R_V, ATT_C_A_V, ATT_C_A2_V, ATT_C_THETA_V, ATT_C_NARROW_Z,
     ATT_C_FACTOR_LO, ATT_C_FACTOR_HI, ATT_C_MAX_SHIFT, ATT_C_MAX_RECIPROCAL, ATT_C_MAX_EXP2_LOGSUMEXP, ATT_C_THETA_BIAS, ATT_C_THETA_EXP2_BIAS,
     ATT_C_WMAX, ATT_C_R_H, ATT_C_A_H, ATT_C_UP, ATT_C_OWN, ATT_C_X_Z, ATT_C_XN0, ATT_C_XN1, ATT_C_R_W, ATT_C_A_W, ATT_C_LOG_FLOOR,
-    ATT_C_ON_G_Z, ATT_C_ON_K_Z, ATT_C_ON_LIM_Z, ATT_C_ON_G_V, ATT_C_ON_K_V, ATT_C_ON_LIM_V, ATT_C_MAX_EXP, ATT_C_MAX_PROBS, ATT_CONSTS
+    ATT_C_ON_G_Z, ATT_C_ON_K_Z, ATT_C_ON_LIM_Z, ATT_C_ON_G_V, ATT_C_ON_K_V, ATT_C_ON_LIM_V, ATT_C_MAX_EXP, ATT_C_MAX_PROBS,
+    ATT_C_P_REL, ATT_C_P_ABS, /* probabilities: a probability's rounding units, with W's (attention_algorithms.md, probabilities) */
+    ATT_CONSTS
 };
 /* the closed form's methods (att_tol.methods) */
-enum { ATT_T_ONLINE = 1, ATT_T_EXP2 = 2, ATT_T_WEIGHTS = 4, ATT_T_RECIPROCAL = 8 };
+enum { ATT_T_ONLINE = 1, ATT_T_EXP2 = 2, ATT_T_WEIGHTS = 4, ATT_T_RECIPROCAL = 8, ATT_T_PROBS = 16 };
 /* the row sum's and value sums' constants for n terms, in this order */
 enum { ATT_N_GZ, ATT_N_GV, ATT_N_G_Z, ATT_N_K_Z, ATT_N_GZ1, ATT_N_GZN, ATT_N_G_V, ATT_N_K_V, ATT_N_GV1, ATT_N_GVN, ATT_PER_N };
 
@@ -945,7 +1020,7 @@ void product_fast_nodes_at(w128 *s, w128 *mass, w128 *N, const uint64_t *a, cons
 enum { /* its rounding and function boundaries */
     ATT_P_SCORES_OUT, ATT_P_LOGITS, ATT_P_SHIFT, ATT_P_EXP, ATT_P_WEIGHTS, ATT_P_VALUES_OUT, ATT_P_RECIPROCAL, ATT_P_NORMALIZE, ATT_P_LOG,
     ATT_P_ADD, ATT_P_EXP2_LSE, ATT_P_BIAS, ATT_P_EXP2_BIAS, ATT_P_SPLIT_SHIFT, ATT_P_SPLIT_EXP, ATT_P_SPLIT_LOG, ATT_P_SPLIT_ADD,
-    ATT_P_SPLIT_PRODUCT, ATT_P_LEANS
+    ATT_P_SPLIT_PRODUCT, ATT_P_PROBS, ATT_P_LEANS
 };
 enum { ATT_A_SCORES, ATT_A_SUM, ATT_A_VALUES, ATT_A_SPLIT_SUM, ATT_A_SPLIT_ACC, ATT_A_KINDS }; /* its accumulations */
 enum { ATT_ACC_NONE, ATT_ACC_TERMS };
@@ -954,10 +1029,12 @@ enum { /* its constants; absent ones have has[] 0 */
     ATT_O_K, ATT_O_RESCALE, ATT_O_REL_W, ATT_O_ABS_W, ATT_O_GROW_W, ATT_O_MMA_G, ATT_O_MMA_H, ATT_O_MMA_TOP, ATT_O_MMA_K, ATT_O_MMA_RESCALE,
     ATT_O_FLOOR, ATT_O_THETA_LOGITS, ATT_O_EXP_R, ATT_O_EXP_A, ATT_O_Z_R, ATT_O_Z_A, ATT_O_Z_A2, ATT_O_Z_THETA, ATT_O_V_R, ATT_O_V_A, ATT_O_V_A2,
     ATT_O_V_THETA, ATT_O_SE_REL, ATT_O_SE_ABS, ATT_O_SA_REL, ATT_O_SA_ABS, ATT_O_SB_REL, ATT_O_SB_ABS, ATT_O_SK_REL, ATT_O_SK_ABS, ATT_O_SP_REL,
-    ATT_O_SP_ABS, ATT_O_CONSTS /* split_kv: the units of split_kv.exp, values.output, reciprocal, normalize and split_kv.product */
+    ATT_O_SP_ABS, /* split_kv: the units of split_kv.exp, values.output, reciprocal, normalize and split_kv.product */
+    ATT_O_P_REL, ATT_O_P_ABS, /* probabilities: a probability's rounding units, then W's with weights, combined (attention_algorithms.md) */
+    ATT_O_CONSTS
 };
 enum { ATT_M_ONLINE = 1, ATT_M_EXP2 = 2, ATT_M_WEIGHTS = 4, ATT_M_RECIPROCAL = 8, ATT_M_FAST_LOG = 16, ATT_M_MMA_VALUES = 32, ATT_M_METHODS = 64,
-       ATT_M_PADDED = 128, ATT_M_NARROW = 256, ATT_M_SPLIT = 512 };
+       ATT_M_PADDED = 128, ATT_M_NARROW = 256, ATT_M_SPLIT = 512, ATT_M_PROBS = 1024 };
 
 typedef struct {
     int kind;                /* ATT_ACC_*: no rounding, or Lemma 2's (or T's) terms per n */
@@ -1021,7 +1098,7 @@ typedef struct {
     int64_t emin, w;                 /* the compute format's emin (with flush); the bounds' precision */
     int64_t S, E;
     bigint num, den;                 /* sigma = num / den, or 1/sqrt(E) when den is 0 */
-    int has_methods, online, exp2, reciprocal, fast_log, has_mma; /* the named algorithm's methods (_problem.Methods) */
+    int has_methods, online, exp2, reciprocal, fast_log, has_mma, probabilities; /* the named algorithm's methods (_problem.Methods) */
     int64_t block_size, split;       /* 0: none */
     int has_weights, has_bias;
     floatfmt weights;                /* the weights' format */

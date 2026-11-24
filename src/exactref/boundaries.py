@@ -12,6 +12,8 @@ Each operation declares its boundaries. Kinds:
   may be off by a few units in the last place.
 - ``"backward"``: for matrix functions, the computed result is the exact
   function of a slightly perturbed input (a backward error).
+- ``"butterfly"``: for discrete Fourier transforms, each pass's butterfly
+  outputs within a stated accuracy per radix of their exact values.
 - ``Uses``: a nested operation whose boundaries appear under this name,
   plus an ``output`` boundary for its own result.
 
@@ -40,7 +42,7 @@ from fractions import Fraction
 from .accumulation import MMA, get_method
 from .formats import FloatFormat, Rounding, float32
 
-KINDS = ("round", "accumulate", "function", "backward")
+KINDS = ("round", "accumulate", "function", "backward", "butterfly")
 
 
 @dataclass(frozen=True)
@@ -48,7 +50,8 @@ class Boundary:
     """One of an operation's rounding boundaries, where every correct implementation turns an exact
     intermediate value into a finite-precision number: its ``kind`` (``"round"``, one rounding of a
     computed value; ``"accumulate"``, a sum of terms; ``"function"``, a library function's result
-    within some ulps; ``"backward"``, a matrix function's backward error), a ``description`` of the
+    within some ulps; ``"backward"``, a matrix function's backward error; ``"butterfly"``, a Fourier
+    transform's butterfly outputs within a stated accuracy per radix), a ``description`` of the
     value, and for an accumulation what it ``applies_to``: ``"sum"`` or ``"dot"``."""
 
     kind: str

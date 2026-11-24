@@ -20,7 +20,7 @@ from ..formats import Format, Rounding, int64, uint8
 from ..result import Result, integer_bounds
 from ._operands import Operand, grad_operand, holds, operand, repeated_operand, scalar_operand
 from ._rounding import encode_options, output_format
-from ._shapes import iter_indices
+from ._shapes import iter_indices, wrap_axes
 from ._product_core import combined, product, reshaped
 
 register(
@@ -52,14 +52,7 @@ def _axes(axis, ndim: int) -> tuple:
     except TypeError:
         found = tuple(axis)
     dims = max(ndim, 1)  # a scalar takes axis 0 or -1, as in PyTorch, and reduces nothing
-    axes = []
-    for a in found:
-        a = operator.index(a)
-        if not -dims <= a < dims:
-            raise ValueError(f"axis {a} is out of range for {ndim} dimensions")
-        axes.append(a % dims)
-    if len(set(axes)) != len(axes):
-        raise ValueError(f"axis {axis} repeats a dimension")
+    axes = wrap_axes(found, dims, ndim, axis)
     return tuple(sorted(axes)) if ndim else ()
 
 

@@ -275,4 +275,9 @@ forward, so a dot product's gradient is a matmul with contraction length 1. []
 
 An implementation that rounds each batch's product before summing the copies
 adds a rounding this tolerance does not budget. PyTorch does so when both
-operands keep batch dimensions that broadcast against each other.
+operands keep batch dimensions that broadcast against each other (its
+autograd runs `bmm` on the expanded operands, then expand's backward sums the
+copies). The chain `sum(matmul(A^H, grad), axes, keepdims=True)` for grad_B,
+and its mirror for grad_A, bounds it: each copy's product is one matmul output
+rounded once, and the sum takes those outputs as inputs whose radii are their
+tolerances (`foundations.md`, Results as inputs).

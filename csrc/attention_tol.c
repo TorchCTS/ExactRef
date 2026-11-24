@@ -1142,6 +1142,15 @@ static int closed_zero(int *zero, const att_soft *sf, const att_tol *t, size_t j
     return rc;
 }
 
+/* probabilities: a node bound x, over the row sum's lower end D, times div' plus (n - 1) EP (the probabilities' rounding
+   errors' share; attention_algorithms.md, probabilities); unchanged without */
+static int probs_nodes(dyad *x, dyad *t, int probs, const dyad *divp, const dyad *n1, const dyad *EP, int64_t p) {
+    if (!probs) return 0;
+    int rc = dyad_mul(x, x, divp, p, 1);
+    if (!rc && !(rc = dyad_mul(t, n1, EP, p, 1))) rc = dyad_add(x, x, t, p, 1);
+    return rc;
+}
+
 int att_tolerance_row(att_row *w, const att_call *a, const att_tol *t, size_t qr, size_t i, size_t moff, size_t mstep, size_t kr0, size_t vr0,
                       const entry *out_entries,
                       const unsigned char *out_refs, const entry *lse_entry, const unsigned char *lse_ref, unsigned char *tol, unsigned char *lows,
@@ -1188,9 +1197,11 @@ int att_tolerance_row(att_row *w, const att_call *a, const att_tol *t, size_t qr
     nan_row |= sf.masked_nan;
     att_masked_nan(&nan_row, cnan, w, a, vr0);
     /* a kept key whose held weight may be exactly 0 times a value entry that may not be finite: NaN (Masked keys) */
+    /* with probabilities, each such key: its probability's rounding may reach 0 (attention_algorithms.md, probabilities) */
+    int probs = t->methods & ATT_T_PROBS;
     for (size_t j = 0; !rc && j < n; j++) {
-        int zero = 0;
-        if (value_special(a, vr0, keys[j]) && !(rc = closed_zero(&zero, &sf, t, j, t->p)) && zero) value_nan(cnan, a, vr0, keys[j]);
+        int zero = probs;
+        if (value_special(a, vr0, keys[j]) && (probs || !(rc = closed_zero(&zero, &sf, t, j, t->p))) && zero) value_nan(cnan, a, vr0, keys[j]);
     }
     if (rc) goto done;
     if ((rc = dyad_set_si(&one_iv.lo, 1, 0)) || (rc = dyad_set_si(&one_iv.hi, 1, 0))) goto done;
@@ -1281,11 +1292,12 @@ int att_tolerance_row(att_row *w, const att_call *a, const att_tol *t, size_t qr
         dyad_init(&fb);
         dyad_init(&hmax);
         /* the value sums' forms: normal h = Gv r_v, k = Gv (n a_v + (n - 1) a2_v) g, pi = h; any order: Lemma A's */
-        dyad hf[2], kf[2], pi;
+        dyad hf[2], kf[2], kq[2], pi; /* kq: the forms' k without g, for probabilities' terms (already divided by the row sum) */
         int nf = 0;
         for (int z = 0; z < 2; z++) {
             dyad_init(&hf[z]);
             dyad_init(&kf[z]);
+            dyad_init(&kq[z]);
         }
         dyad_init(&pi);
         rc = dyad_set_si(&pi, 0, 0);
@@ -1298,19 +1310,19 @@ int att_tolerance_row(att_row *w, const att_call *a, const att_tol *t, size_t qr
             nf = 1;
         } else if (!rc && t->normal) {
             if (!(rc = dyad_mul(&hf[0], &pn[ATT_N_GV], C(R_V), p, 1)) && !(rc = dyad_mul(&d1, &nd, C(A_V), p, 1)) &&
-                !(rc = dyad_mul(&d2, &n1d, C(A2_V), p, 1)) && !(rc = dyad_add(&d1, &d1, &d2, p, 1)) && !(rc = dyad_mul(&d1, &d1, &g, p, 1)) &&
-                !(rc = dyad_mul(&kf[0], &pn[ATT_N_GV], &d1, p, 1)))
+                !(rc = dyad_mul(&d2, &n1d, C(A2_V), p, 1)) && !(rc = dyad_add(&d1, &d1, &d2, p, 1)) && !(rc = dyad_mul(&kq[0], &pn[ATT_N_GV], &d1, p, 1)) &&
+                !(rc = dyad_mul(&d1, &d1, &g, p, 1)) && !(rc = dyad_mul(&kf[0], &pn[ATT_N_GV], &d1, p, 1)))
                 rc = dyad_copy(&pi, &hf[0]);
             nf = 1;
         } else if (!rc) {
             if (pnh[ATT_N_G_V]) {
-                if (!(rc = dyad_copy(&hf[nf], &pn[ATT_N_G_V]))) rc = dyad_mul(&kf[nf], &pn[ATT_N_K_V], &g, p, 1);
+                if (!(rc = dyad_copy(&hf[nf], &pn[ATT_N_G_V])) && !(rc = dyad_copy(&kq[nf], &pn[ATT_N_K_V]))) rc = dyad_mul(&kf[nf], &pn[ATT_N_K_V], &g, p, 1);
                 nf++;
             }
             if (!rc && HAS(THETA_V)) {
                 if (!(rc = dyad_mul(&hf[nf], &pn[ATT_N_GVN], C(R_V), p, 1)) && !(rc = dyad_mul(&d1, C(R_V), C(THETA_V), p, 1)) &&
                     !(rc = dyad_add(&d1, &d1, C(A2_V), p, 1)) && !(rc = dyad_mul(&d1, &d1, &n1d, p, 1)) && !(rc = dyad_mul(&d2, &nd, C(A_V), p, 1)) &&
-                    !(rc = dyad_add(&d1, &d1, &d2, p, 1)) && !(rc = dyad_mul(&d1, &d1, &g, p, 1)))
+                    !(rc = dyad_add(&d1, &d1, &d2, p, 1)) && !(rc = dyad_mul(&kq[nf], &pn[ATT_N_GVN], &d1, p, 1)) && !(rc = dyad_mul(&d1, &d1, &g, p, 1)))
                     rc = dyad_mul(&kf[nf], &pn[ATT_N_GVN], &d1, p, 1);
                 nf++;
             }
@@ -1395,8 +1407,8 @@ int att_tolerance_row(att_row *w, const att_call *a, const att_tol *t, size_t qr
                 if (cnone[c]) continue;
                 uint64_t *col = prod + c * 11 * ATT_PW;
                 int none = 0;
-                dyad olo, ohi, O, Olo, U, Sd, V, EQ, Hd, Q, eN, Nd, hi2, EN, ER, Ad;
-                dyad *cd[] = {&olo, &ohi, &O, &Olo, &U, &Sd, &V, &EQ, &Hd, &Q, &eN, &Nd, &hi2, &EN, &ER, &Ad};
+                dyad olo, ohi, O, Olo, U, Sd, V, EQ, Hd, Q, eN, Nd, hi2, EN, ER, Ad, divp, EP, Hp;
+                dyad *cd[] = {&olo, &ohi, &O, &Olo, &U, &Sd, &V, &EQ, &Hd, &Q, &eN, &Nd, &hi2, &EN, &ER, &Ad, &divp, &EP, &Hp};
                 for (size_t z = 0; z < sizeof cd / sizeof *cd; z++) dyad_init(cd[z]);
                 rc = entry_bounds(&olo, &ohi, &none, &out_entries[c]);
                 if (!rc && none) cnone[c] = 1; /* a reference that is not finite: no bound needed */
@@ -1441,6 +1453,14 @@ int att_tolerance_row(att_row *w, const att_call *a, const att_tol *t, size_t qr
                         !(rc = dyad_add(&d1, &one_iv.hi, C(R_W), p, 1)) && !(rc = dyad_mul(&Hd, &d1, &Hd, p, 1)))
                         rc = dyad_add(&Hd, &Hd, &d3, p, 1);
                     if (!rc) rc = dyad_add(&Q, &O, &EQ, p, 1);
+                    /* probabilities: p_j <= (P_j + E_j) div' / D, div' = 1 / (1 - E_Z) (plus G_hi d_r with reciprocal), so the terms'
+                       mass is at most H' = H div' + EP, EP = rel H div' + abs V bounding sum_j e_j |v_j| (attention_algorithms.md,
+                       probabilities) */
+                    if (!rc && probs && !(rc = dyad_copy(&divp, &divisor)) && (t->methods & ATT_T_RECIPROCAL) && !(rc = dyad_mul(&d1, &Ghi, &dr, p, 1)))
+                        rc = dyad_add(&divp, &divp, &d1, p, 1);
+                    if (!rc && probs && !(rc = dyad_mul(&Hp, &Hd, &divp, p, 1)) && !(rc = dyad_mul(&EP, C(P_REL), &Hp, p, 1)) &&
+                        !(rc = dyad_mul(&d1, C(P_ABS), &V, p, 1)) && !(rc = dyad_add(&EP, &EP, &d1, p, 1)))
+                        rc = dyad_add(&Hp, &Hp, &EP, p, 1);
                     /* with flush, phi = (F + UF) / D (with w: (1 + w) phi + a_w g VF), and e_N gains f phi below */
                     dyad phi;
                     dyad_init(&phi);
@@ -1453,7 +1473,8 @@ int att_tolerance_row(att_row *w, const att_call *a, const att_tol *t, size_t qr
                         rc = dyad_add(&phi, &phi, &d1, p, 1);
                     if (!rc && !t->normal && !online && HAS(THETA_V)) {
                         /* an implementation without overflow exists: size + Gv1 (r_v n size + n a_v + (n - 1) a2_v) < theta_v */
-                        if (!(rc = dyad_mul(&d3, C(WMAX_V), &V, p, 1)) && !(rc = dyad_mul(&d1, C(R_V), &nd, p, 1)) && !(rc = dyad_mul(&d1, &d1, &d3, p, 1)) &&
+                        if (!(rc = probs ? dyad_copy(&d3, &Hp) : dyad_mul(&d3, C(WMAX_V), &V, p, 1)) && !(rc = dyad_mul(&d1, C(R_V), &nd, p, 1)) &&
+                            !(rc = dyad_mul(&d1, &d1, &d3, p, 1)) &&
                             !(rc = dyad_mul(&d2, &nd, C(A_V), p, 1)) && !(rc = dyad_add(&d1, &d1, &d2, p, 1)) && !(rc = dyad_mul(&d2, &n1d, C(A2_V), p, 1)) &&
                             !(rc = dyad_add(&d1, &d1, &d2, p, 1)) && !(rc = dyad_mul(&d1, &d1, &pn[ATT_N_GV1], p, 1)) &&
                             !(rc = dyad_add(&d1, &d1, &d3, p, 1)) && dyad_cmp(&d1, C(THETA_V)) >= 0)
@@ -1461,9 +1482,12 @@ int att_tolerance_row(att_row *w, const att_call *a, const att_tol *t, size_t qr
                     }
                     /* e_N = the least form h H + k, plus pi (Nd + (n - 1) U) / D (normal) */
                     for (int z = 0; !rc && !pf && z < nf; z++) {
-                        if (!(rc = dyad_mul(&d1, &hf[z], &Hd, p, 1)) && !(rc = dyad_add(&d1, &d1, &kf[z], p, 1)) && (!z || dyad_cmp(&d1, &eN) < 0))
+                        if (!(rc = dyad_mul(&d1, &hf[z], probs ? &Hp : &Hd, p, 1)) && !(rc = dyad_add(&d1, &d1, probs ? &kq[z] : &kf[z], p, 1)) &&
+                            (!z || dyad_cmp(&d1, &eN) < 0))
                             rc = dyad_copy(&eN, &d1);
                     }
+                    /* probabilities: phi div' + EP (the flushed values' e_j |v| among EP) */
+                    if (!rc && !pf && t->flush && probs && !(rc = dyad_mul(&phi, &phi, &divp, p, 1))) rc = dyad_add(&phi, &phi, &EP, p, 1);
                     if (!rc && !pf && t->flush && !(rc = dyad_mul(&d1, fphi, &phi, p, 1))) rc = dyad_add(&eN, &eN, &d1, p, 1);
                     dyad_free(&phi);
                     /* online: the rescalings' part x_n1 M g, M the column's largest |v| (with V's radii, |v| + r) */
@@ -1482,7 +1506,7 @@ int att_tolerance_row(att_row *w, const att_call *a, const att_tol *t, size_t qr
                         w128 sum, mass, Nn;
                         if (ex) { /* the exact node bound: Nd and the (n - 1) rad part together */
                             if (!(rc = dyad_mul(&d1, &n1d, &U, p, 1)) && !(rc = dyad_add(&d1, &d1, XS(N), p, 1)) && !(rc = dyad_mul(&d1, &d1, &inverse, p, 1)) &&
-                                !(rc = dyad_mul(&d1, &d1, &pi, p, 1)))
+                                !(rc = probs_nodes(&d1, &d2, probs, &divp, &n1d, &EP, p)) && !(rc = dyad_mul(&d1, &d1, &pi, p, 1)))
                                 rc = dyad_add(&eN, &eN, &d1, p, 1);
                         } else {
                             const uint64_t *col_t = a->vt->slots + ((vr0 / S) * Ev + c) * a->vt->cols;
@@ -1495,21 +1519,29 @@ int att_tolerance_row(att_row *w, const att_call *a, const att_tol *t, size_t qr
                             if (!(rc = dyad_words(&Nd, bw, 2, uP + a->vt->exponent)) && !(rc = dyad_words(&d1, col + 3 * ATT_PW, ATT_PW, uP + ev)) &&
                                 (!a->vv || (!(rc = dyad_words(&d2, col + 10 * ATT_PW, ATT_PW, uP + a->ve)) && !(rc = dyad_add_exact(&d1, &d1, &d2)))) &&
                                 !(rc = dyad_mul(&d1, &d1, &n1d, p, 1)) && !(rc = dyad_add(&Nd, &Nd, &d1, p, 1)) && !(rc = dyad_mul(&d1, &n1d, &U, p, 1)) &&
-                                !(rc = dyad_add(&d1, &d1, &Nd, p, 1)) && !(rc = dyad_mul(&d1, &d1, &inverse, p, 1)) && !(rc = dyad_mul(&d1, &d1, &pi, p, 1)))
+                                !(rc = dyad_add(&d1, &d1, &Nd, p, 1)) && !(rc = dyad_mul(&d1, &d1, &inverse, p, 1)) &&
+                                !(rc = probs_nodes(&d1, &d2, probs, &divp, &n1d, &EP, p)) && !(rc = dyad_mul(&d1, &d1, &pi, p, 1)))
                                 rc = dyad_add(&eN, &eN, &d1, p, 1);
                         }
                         /* below theta_v: wmax_v V + G_hi e_N */
-                        if (!rc && HAS(THETA_V) && !(rc = dyad_mul(&d1, C(WMAX_V), &V, p, 1)) && !(rc = dyad_mul(&d2, &Ghi, &eN, p, 1)) &&
-                            !(rc = dyad_add(&d1, &d1, &d2, p, 1)) && dyad_cmp(&d1, C(THETA_V)) >= 0)
+                        if (!rc && HAS(THETA_V) && !(rc = probs ? dyad_copy(&d1, &Hp) : dyad_mul(&d1, C(WMAX_V), &V, p, 1)) &&
+                            !(rc = probs ? dyad_copy(&d2, &eN) : dyad_mul(&d2, &Ghi, &eN, p, 1)) && !(rc = dyad_add(&d1, &d1, &d2, p, 1)) &&
+                            dyad_cmp(&d1, C(THETA_V)) >= 0)
                             pf = 1;
                     }
+                    /* probabilities: A = E_Q + Q E_Z / (1 - E_Z) (+ G_hi d_r Q) + EP + e_N before values.output, whose rounding
+                       t->normalize then holds (attention_algorithms.md, probabilities) */
+                    if (!rc && !pf && probs && !(rc = dyad_mul(&d1, &Q, &EZ, p, 1)) && !(rc = dyad_mul(&d1, &d1, &divisor, p, 1)) &&
+                        !(rc = dyad_add(&Ad, &EQ, &d1, p, 1)) && !(rc = dyad_add(&Ad, &Ad, &EP, p, 1)) && !(rc = dyad_add(&Ad, &Ad, &eN, p, 1)) &&
+                        (t->methods & ATT_T_RECIPROCAL) && !(rc = dyad_mul(&d1, &Ghi, &dr, p, 1)) && !(rc = dyad_mul(&d1, &d1, &Q, p, 1)))
+                        rc = dyad_add(&Ad, &Ad, &d1, p, 1);
                     /* the value sum's rounding at G_hi (Q + e_N); E_N = e_N + error / G_lo; E_R = (E_N + Q E_Z) / (1 - E_Z) */
-                    if (!rc && !pf && !(rc = dyad_add(&d1, &Q, &eN, p, 1)) && !(rc = dyad_mul(&hi2, &Ghi, &d1, p, 1)) &&
+                    if (!rc && !pf && !probs && !(rc = dyad_add(&d1, &Q, &eN, p, 1)) && !(rc = dyad_mul(&hi2, &Ghi, &d1, p, 1)) &&
                         !(rc = sub_dir(&d3, &Olo, &EQ, p, 0)) && !(rc = sub_dir(&d3, &d3, &eN, p, 0)) && !(rc = dyad_mul(&d3, &Glo, &d3, p, 0)) &&
                         !(rc = boundary_error(&err, &t->rnd[ATT_R_VALUES], &hi2, &d3)) && !(rc = dyad_add(&d1, &hi2, &err, p, 1))) {
                         if (dyad_cmp(&d1, C(MAX_VALUES)) > 0) pf = 1;
                     }
-                    if (!rc && !pf && !(rc = dyad_div(&d1, &err, &Glo, p, 1)) && !(rc = dyad_add(&EN, &eN, &d1, p, 1)) &&
+                    if (!rc && !pf && !probs && !(rc = dyad_div(&d1, &err, &Glo, p, 1)) && !(rc = dyad_add(&EN, &eN, &d1, p, 1)) &&
                         !(rc = dyad_mul(&d1, &Q, &EZ, p, 1)) && !(rc = dyad_add(&d1, &d1, &EN, p, 1)) && !(rc = dyad_mul(&ER, &d1, &divisor, p, 1))) {
                         /* reciprocal: E_R += G_hi (Q + E_N) d_r */
                         if ((t->methods & ATT_T_RECIPROCAL) && !(rc = dyad_add(&d1, &Q, &EN, p, 1)) && !(rc = dyad_mul(&d1, &Ghi, &d1, p, 1)) &&
@@ -1517,7 +1549,8 @@ int att_tolerance_row(att_row *w, const att_call *a, const att_tol *t, size_t qr
                             rc = dyad_add(&ER, &ER, &d1, p, 1);
                         if (!rc) rc = dyad_add(&Ad, &EQ, &ER, p, 1);
                     }
-                    /* the interval before the final rounding: [o.lo - A, o.hi + A], then normalize's rounding */
+                    /* the interval before the final rounding: [o.lo - A, o.hi + A], then normalize's rounding (values.output's with
+                       probabilities) */
                     if (!rc && !pf && !(rc = sub_dir(&dlo[c], &olo, &Ad, t->w, 0)) && !(rc = dyad_add(&dhi[c], &ohi, &Ad, t->w, 1))) {
                         int unbounded;
                         rc = lean_ends(&dlo[c], &dhi[c], &unbounded, &t->normalize, t->w);
@@ -1645,6 +1678,7 @@ int att_tolerance_row(att_row *w, const att_call *a, const att_tol *t, size_t qr
         for (int z = 0; z < 2; z++) {
             dyad_free(&hf[z]);
             dyad_free(&kf[z]);
+            dyad_free(&kq[z]);
         }
         dyad_free(&pi);
         dyad_free(&cfac);
@@ -2815,7 +2849,7 @@ int att_program_row(att_row *w, const att_call *a, const att_prog *g, size_t qr,
     const operand *v = a->v;
     size_t S = a->S, Ev = a->Ev;
     int64_t p = g->w;
-    int online = g->methods & ATT_M_ONLINE;
+    int online = g->methods & ATT_M_ONLINE, probs = g->methods & ATT_M_PROBS;
     *status = 1;
     int rc = att_row_reserve(w, S, Ev);
     if (rc) return rc;
@@ -2841,10 +2875,12 @@ int att_program_row(att_row *w, const att_call *a, const att_prog *g, size_t qr,
     unsigned char *cnan = calloc(Ev ? Ev : 1, 1); /* ... and whether it may be NaN (Masked keys) */
     /* per column: the value sums' exact lo, hi and mass (before V's radii), the kept keys' least and largest value, and with
        V's radii the deviation sum size r */
-    dyad *cd = malloc(6 * (Ev ? Ev : 1) * sizeof *cd), *clo = cd, *chi = cd ? cd + Ev : NULL, *cmass = cd ? cd + 2 * Ev : NULL,
+    dyad *cd = malloc(7 * (Ev ? Ev : 1) * sizeof *cd), *clo = cd, *chi = cd ? cd + Ev : NULL, *cmass = cd ? cd + 2 * Ev : NULL,
          *vlo = cd ? cd + 3 * Ev : NULL, *vhi = cd ? cd + 4 * Ev : NULL, *dev = cd ? cd + 5 * Ev : NULL;
+    /* probabilities: per column the sum of |v| (with V's radii, |v| + r) over the kept keys, V_c */
+    dyad *vsum = cd ? cd + 6 * Ev : NULL;
     if (cd)
-        for (size_t z = 0; z < 6 * Ev; z++) dyad_init(&cd[z]);
+        for (size_t z = 0; z < 7 * Ev; z++) dyad_init(&cd[z]);
     if ((g->methods & ATT_M_SPLIT) && (sizes = malloc((Ev ? Ev : 1) * sizeof *sizes)) && (larg = malloc((Ev ? Ev : 1) * sizeof *larg)))
         for (size_t c = 0; c < Ev; c++) {
             dyad_init(&sizes[c]);
@@ -2892,10 +2928,11 @@ int att_program_row(att_row *w, const att_call *a, const att_prog *g, size_t qr,
         owned = np;
         if ((rc = split_own(own, own_ok, g, a, keys, n, L, R, V, np))) goto final;
     }
-    /* the value sums: the weights (rounded with methods' weights) as words, times V's integers */
+    /* the value sums: the weights (rounded with methods' weights, unless probabilities rounds P to W instead) as words, times
+       V's integers */
     int row_unb = soft_unb, products = !soft_unb;
     int64_t uW = 0;
-    if (products && (g->methods & ATT_M_WEIGHTS)) {
+    if (products && (g->methods & ATT_M_WEIGHTS) && !probs) {
         int unb = 0;
         if (online && (rc = dyad_mul(&e1, OC(ABS_W), OC(GROWTH), p, 1))) goto final;
         for (size_t j = 0; !rc && !unb && j < n; j++) {
@@ -2914,8 +2951,15 @@ int att_program_row(att_row *w, const att_call *a, const att_prog *g, size_t qr,
     if (rc) goto final;
     /* a kept key whose held weight (online: times its later rescaling factors) may be exactly 0, its interval's lower end at
        most 0 (every kept key where the weights have no interval), times a value entry that may not be finite: NaN (Masked keys) */
-    for (size_t j = 0; j < n; j++)
-        if (value_special(a, vr0, keys[j]) && (!products || dyad_sign(&Wt[j].lo) <= 0)) value_nan(cnan, a, vr0, keys[j]);
+    for (size_t j = 0; !rc && j < n; j++) {
+        int zero = !products || dyad_sign(&Wt[j].lo) <= 0;
+        /* probabilities: P'_j may be 0 where w'_j's lower end over Z's upper end (times r's lower end) rounds to 0 */
+        if (probs && !zero && value_special(a, vr0, keys[j])) {
+            if ((rc = dyad_sign(&total.hi) > 0 ? dyad_div(&d1, &Wt[j].lo, &total.hi, p, 0) : dyad_set_si(&d1, 0, 0))) break;
+            if (!(rc = dyad_mul(&d2, OC(P_REL), &d1, p, 1)) && !(rc = dyad_add(&d2, &d2, OC(P_ABS), p, 1))) zero = dyad_cmp(&d1, &d2) <= 0;
+        }
+        if (!rc && value_special(a, vr0, keys[j]) && zero) value_nan(cnan, a, vr0, keys[j]);
+    }
     if (products) {
         const dyad *big = NULL;
         for (size_t j = 0; !rc && j < n; j++) {
@@ -2988,6 +3032,9 @@ int att_program_row(att_row *w, const att_call *a, const att_prog *g, size_t qr,
                 if ((rc = dyad_signed_words(&clo[c], col, ATT_QW, uW + ev)) || (rc = dyad_signed_words(&chi[c], col + ATT_QW, ATT_QW, uW + ev)) ||
                     (rc = dyad_words(&cmass[c], col + 2 * ATT_QW, ATT_QW, uW + ev)) || (a->vv && (rc = dyad_words(&dev[c], col + 3 * ATT_QW, ATT_QW, uW + a->ve))))
                     break;
+                if (probs && ((rc = dyad_words(&vsum[c], col + 4 * ATT_QW, ATT_QW, ev)) ||
+                              (a->vv && ((rc = dyad_words(&d2, col + 5 * ATT_QW, ATT_QW, a->ve)) || (rc = dyad_add_exact(&vsum[c], &vsum[c], &d2))))))
+                    break;
                 /* the units may matter where the ends' and sizes' units, 2**uW (2 sum |v| + sum r), exceed 2**-(p + 40) of the
                    sums' larger end (p the output's precision): then the exact sums */
                 if ((rc = dyad_words(&d1, col + 4 * ATT_QW, ATT_QW, uW + ev + 1)) ||
@@ -2997,6 +3044,22 @@ int att_program_row(att_row *w, const att_call *a, const att_prog *g, size_t qr,
                 if ((rc = dyad_shift(&d1, pout + 40))) break;
                 if (dyad_sign(&d1) && dyad_cmp(&d1, &d2) > 0) exact = 1;
             }
+        }
+        if (!rc && exact && probs && products) {
+            /* V_c: the value sums of unit weights, their mass; the values' radii added below */
+            ivl *ones = ivls_new(n);
+            dyad *t3 = malloc(3 * (Ev ? Ev : 1) * sizeof *t3);
+            if (!ones || !t3) rc = EXACTREF_NOMEM;
+            for (size_t z = 0; t3 && z < 3 * Ev; z++) dyad_init(&t3[z]);
+            for (size_t j = 0; !rc && j < n; j++)
+                if (!(rc = dyad_set_si(&ones[j].lo, 1, 0))) rc = dyad_set_si(&ones[j].hi, 1, 0);
+            if (!rc) rc = general_values(t3, t3 + Ev, vsum, vlo, vhi, cunb, a, keys, n, vr0, ones, 1, g->flush, g->emin);
+            for (size_t j = 0; !rc && a->vv && j < n; j++)
+                for (size_t c = 0; !rc && c < Ev; c++)
+                    if (!(rc = dyad_s128(&d2, read128(a->vr + 16 * ((vr0 + keys[j]) * Ev + c)), a->ve))) rc = dyad_add_exact(&vsum[c], &vsum[c], &d2);
+            for (size_t z = 0; t3 && z < 3 * Ev; z++) dyad_free(&t3[z]);
+            free(t3);
+            ivls_free(ones, n);
         }
         if (!rc && exact) {
             rc = general_values(clo, chi, cmass, vlo, vhi, cunb, a, keys, n, vr0, Wt, products, g->flush, g->emin);
@@ -3026,7 +3089,27 @@ int att_program_row(att_row *w, const att_call *a, const att_prog *g, size_t qr,
                 (rc = dyad_add_exact(&d1, &clo[c], &d2)) || (rc = dyad_rnd(&out[c].lo, &d1, p, 0)) || (rc = dyad_add_exact(&d1, &chi[c], &e1)) ||
                 (rc = dyad_rnd(&out[c].hi, &d1, p, 1)) || (rc = dyad_add_exact(&e1, &cmass[c], &e1)) || (rc = dyad_rnd(&mass, &e1, p, 1)))
                 break;
-            if (!online) {
+            if (probs) {
+                /* sum_j p_j v_jc = N / Z (N r with reciprocal), widened by EP_c = rel M' + abs V_c, M' = sum_j |p_j| |v_jc| <= the
+                   mass over Z's lower end (times r's upper end); then Lemma 2 on the terms P'_j v_jc, of magnitudes at most
+                   M' + EP_c (attention_algorithms.md, probabilities) */
+                if (dyad_sign(&total.lo) <= 0) {
+                    unb = 1;
+                    break;
+                }
+                if (g->methods & ATT_M_RECIPROCAL) {
+                    if (!(rc = dyad_set_si(&d1, 1, 0)) && !(rc = dyad_div(&inv.lo, &d1, &total.hi, p, 0)) && !(rc = dyad_div(&inv.hi, &d1, &total.lo, p, 1)))
+                        rc = lean_ivl(&inv, &g->lean[ATT_P_RECIPROCAL], p, &unb);
+                    if (rc || unb) break;
+                    if (!(rc = ivl_mul(&out[c], &out[c], &inv, p))) rc = ends_magnitude(&d1, &inv.lo, &inv.hi);
+                    if (!rc) rc = dyad_mul(&mass, &mass, &d1, p, 1);
+                } else if (!(rc = ivl_div(&out[c], &out[c], &total, p))) {
+                    rc = dyad_div(&mass, &mass, &total.lo, p, 1);
+                }
+                if (!rc && !(rc = dyad_mul(&d1, OC(P_REL), &mass, p, 1)) && !(rc = dyad_mul(&d2, OC(P_ABS), &vsum[c], p, 1)) && !(rc = dyad_add(&d1, &d1, &d2, p, 1)) &&
+                    !(rc = sub_dir(&out[c].lo, &out[c].lo, &d1, p, 0)) && !(rc = dyad_add(&out[c].hi, &out[c].hi, &d1, p, 1)) && !(rc = dyad_add(&mass, &mass, &d1, p, 1)))
+                    rc = acc_apply(&out[c], &g->acc[ATT_A_VALUES], live_keys(V, n), &mass, p, &unb);
+            } else if (!online) {
                 rc = acc_apply(&out[c], &g->acc[ATT_A_VALUES], live_keys(V, n), &mass, p, &unb);
             } else {
                 /* each term before its rescaling factors is at most growth vmax (and its weights rounding), vmax the largest
@@ -3066,7 +3149,7 @@ int att_program_row(att_row *w, const att_call *a, const att_prog *g, size_t qr,
                 rc = lean_ivl(&inv, &g->lean[ATT_P_RECIPROCAL], p, &unb);
         }
         for (size_t c = 0; !rc && !unb && c < Ev; c++) {
-            if ((rc = lean_ivl(&out[c], &g->lean[ATT_P_VALUES_OUT], p, &unb)) || unb) break;
+            if ((rc = lean_ivl(&out[c], &g->lean[ATT_P_VALUES_OUT], p, &unb)) || unb || probs) continue; /* probabilities: no normalize */
             rc = (g->methods & ATT_M_RECIPROCAL) ? ivl_mul(&out[c], &out[c], &inv, p) : ivl_div(&out[c], &out[c], &total, p);
             if (!rc) rc = lean_ivl(&out[c], &g->lean[ATT_P_NORMALIZE], p, &unb);
         }
@@ -3180,7 +3263,7 @@ done:
     free(cunb);
     free(cnan);
     if (cd)
-        for (size_t z = 0; z < 6 * Ev; z++) dyad_free(&cd[z]);
+        for (size_t z = 0; z < 7 * Ev; z++) dyad_free(&cd[z]);
     free(cd);
     for (size_t z = 0; z < sizeof row_ivls / sizeof *row_ivls; z++) ivl_free(row_ivls[z]);
     for (size_t z = 0; z < sizeof ds / sizeof *ds; z++) dyad_free(ds[z]);
@@ -3465,14 +3548,16 @@ int att_tol_build(att_tol *t, int *applicable, int *bad, const att_settings *s, 
     *applicable = 0;
     if (s->has_mma || s->split || !s->bounded) return 0;
     int64_t w = s->w;
-    int backward = s->backward, flush = s->flush, online = s->online && !backward, rc = 0, weights = s->has_weights && !online && !backward;
+    int backward = s->backward, flush = s->flush, online = s->online && !backward, rc = 0, probs = s->probabilities && !backward;
+    int weights = s->has_weights && !online && !backward && !probs; /* with probabilities, W rounds P instead */
     t->normal = normal && !online;
     t->backward = backward;
     t->flush = flush;
     t->emin = s->emin;
     t->p = 128;
     t->w = w;
-    t->methods = (online ? ATT_T_ONLINE : 0) | (s->exp2 ? ATT_T_EXP2 : 0) | (weights ? ATT_T_WEIGHTS : 0) | (s->reciprocal ? ATT_T_RECIPROCAL : 0);
+    t->methods = (online ? ATT_T_ONLINE : 0) | (s->exp2 ? ATT_T_EXP2 : 0) | (weights ? ATT_T_WEIGHTS : 0) | (s->reciprocal ? ATT_T_RECIPROCAL : 0) |
+                 (probs ? ATT_T_PROBS : 0);
     /* the rounding and function boundaries, each with a rounding setting (Lemma 1's units) */
     struct {
         int slot, path, want;
@@ -3487,7 +3572,7 @@ int att_tol_build(att_tol *t, int *applicable, int *bad, const att_settings *s, 
               {ATT_R_VALUES, ATT_SR_VALUES_OUT, !backward},
               {ATT_R_LOG, ATT_SR_LOG, !backward},
               {ATT_R_RECIPROCAL, ATT_SR_RECIPROCAL, s->reciprocal},
-              {ATT_R_PROBS, ATT_SR_PROBS, backward}};
+              {ATT_R_PROBS, ATT_SR_PROBS, backward || probs}};
     for (size_t z = 0; z < sizeof bs / sizeof *bs; z++) {
         if (!bs[z].want) continue;
         if (!s->r[bs[z].path].active) return 0;
@@ -3548,7 +3633,22 @@ int att_tol_build(att_tol *t, int *applicable, int *bad, const att_settings *s, 
         dyad_free(&S_d);
     }
     if (!rc) rc = dyad_copy(SET(WMAX_V), &t->c[ATT_C_WMAX]);
-    if (!rc && s->has_weights && !backward) {
+    /* probabilities: rel_P + rel_W (1 + rel_P) and abs_P (1 + rel_W) + abs_W (attention_algorithms.md, probabilities) */
+    if (!rc && probs && !(rc = error_units(SET(P_REL), SET(P_ABS), &s->r[ATT_SR_PROBS].f, s->r[ATT_SR_PROBS].rnd, s->r[ATT_SR_PROBS].ulps_num,
+                                           s->r[ATT_SR_PROBS].ulps_den, flush || s->r[ATT_SR_PROBS].flush)) && s->has_weights) {
+        const round_to *ws = &s->r[ATT_SR_WEIGHTS];
+        if (!ws->active) goto done;
+        if (!(rc = error_units(&d1, &d2, &ws->f, ws->rnd, ws->ulps_num, ws->ulps_den, flush || ws->flush))) {
+            dyad x;
+            dyad_init(&x);
+            if (!(rc = dyad_add(&x, &one, &t->c[ATT_C_P_REL], w, 1)) && !(rc = dyad_mul(&x, &x, &d1, w, 1)))
+                rc = dyad_add(&t->c[ATT_C_P_REL], &t->c[ATT_C_P_REL], &x, w, 1);
+            if (!rc && !(rc = dyad_add(&x, &one, &d1, w, 1)) && !(rc = dyad_mul(&x, &x, &t->c[ATT_C_P_ABS], w, 1)))
+                rc = dyad_add(&t->c[ATT_C_P_ABS], &x, &d2, w, 1);
+            dyad_free(&x);
+        }
+    }
+    if (!rc && s->has_weights && !backward && !probs) {
         /* weights rounded before the value product (online too: a_w grows with the rescaling): wmax_v = wmax (1 + r_w) + a_w at most
            their format's largest value */
         dyad a_w, max_w;
@@ -3616,8 +3716,9 @@ int att_tol_build(att_tol *t, int *applicable, int *bad, const att_settings *s, 
         if (!rc && !backward && !(rc = growth_up(&pn[ATT_N_GV1], &t->c[ATT_C_R_V], n1, w)) && !(rc = growth_up(&pn[ATT_N_GVN], &t->c[ATT_C_R_V], n, w)))
             ph[ATT_N_GV1] = ph[ATT_N_GVN] = 1;
     }
-    /* Lemma 1 at normalize and at logsumexp's add */
-    if (!rc && !backward && !(rc = lean_of(&t->normalize, &s->r[ATT_SR_NORMALIZE], flush))) rc = lean_of(&t->add, &s->r[ATT_SR_ADD], flush);
+    /* Lemma 1 at normalize (with probabilities, at values.output: the last rounding in F) and at logsumexp's add */
+    if (!rc && !backward && !(rc = lean_of(&t->normalize, &s->r[probs ? ATT_SR_VALUES_OUT : ATT_SR_NORMALIZE], flush)))
+        rc = lean_of(&t->add, &s->r[ATT_SR_ADD], flush);
     if (!rc) *applicable = 1;
 #undef SET
 done:
@@ -3684,7 +3785,31 @@ int att_prog_build(att_prog *g, int *applicable, int *bad, const att_settings *s
             g->online_n = o.n;
             g->online_S = S1;
         }
-        methods |= (s->exp2 ? ATT_M_EXP2 : 0) | (s->has_weights ? ATT_M_WEIGHTS : 0) | (s->reciprocal ? ATT_M_RECIPROCAL : 0) | (s->fast_log ? ATT_M_FAST_LOG : 0);
+        methods |= (s->exp2 ? ATT_M_EXP2 : 0) | (s->has_weights ? ATT_M_WEIGHTS : 0) | (s->reciprocal ? ATT_M_RECIPROCAL : 0) | (s->fast_log ? ATT_M_FAST_LOG : 0) |
+                   (s->probabilities && !s->backward ? ATT_M_PROBS : 0);
+    }
+    /* probabilities: each p_j's rounding in F moves it by at most rel_P |p_j| + abs_P, then with weights W's by rel_W |P'_j| +
+       abs_W, so in all by (rel_P + rel_W (1 + rel_P)) |p_j| + abs_P (1 + rel_W) + abs_W (attention_algorithms.md,
+       probabilities) */
+    if (!rc && (methods & ATT_M_PROBS)) {
+        const round_to *ps = &s->r[ATT_SR_PROBS];
+        if (!ps->active) {
+            rc = EXACTREF_INTERNAL;
+            goto done;
+        }
+        if (!(rc = error_units(SET(P_REL), SET(P_ABS), &ps->f, ps->rnd, ps->ulps_num, ps->ulps_den, flush || ps->flush)) && s->has_weights) {
+            const round_to *ws = &s->r[ATT_SR_WEIGHTS];
+            if (!(rc = error_units(&d1, &d2, &ws->f, ws->rnd, ws->ulps_num, ws->ulps_den, flush || ws->flush))) {
+                /* rel = rel_P + rel_W (1 + rel_P), abs = abs_P (1 + rel_W) + abs_W */
+                dyad t;
+                dyad_init(&t);
+                if (!(rc = dyad_add(&t, &one, &g->o[ATT_O_P_REL], w, 1)) && !(rc = dyad_mul(&t, &t, &d1, w, 1)))
+                    rc = dyad_add(&g->o[ATT_O_P_REL], &g->o[ATT_O_P_REL], &t, w, 1);
+                if (!rc && !(rc = dyad_add(&t, &one, &d1, w, 1)) && !(rc = dyad_mul(&t, &t, &g->o[ATT_O_P_ABS], w, 1)))
+                    rc = dyad_add(&g->o[ATT_O_P_ABS], &t, &d2, w, 1);
+                dyad_free(&t);
+            }
+        }
     }
     if (!rc && !(rc = dyad_copy(SET(FACTOR_LO), &s->factor_lo))) rc = dyad_copy(SET(FACTOR_HI), &s->factor_hi);
     if (!rc && (methods & ATT_M_ONLINE) && !g->online_unbounded) {
@@ -3749,7 +3874,7 @@ int att_prog_build(att_prog *g, int *applicable, int *bad, const att_settings *s
     /* Lemma 1 at each of its boundaries */
     int leans[ATT_P_LEANS] = {ATT_SR_SCORES_OUT, ATT_SR_LOGITS, ATT_SR_SHIFT, ATT_SR_EXP, ATT_SR_WEIGHTS, ATT_SR_VALUES_OUT, ATT_SR_RECIPROCAL,
                               ATT_SR_NORMALIZE, ATT_SR_LOG, ATT_SR_ADD, ATT_SR_EXP2_LSE, ATT_SR_BIAS, ATT_SR_EXP2_BIAS, ATT_SR_SPLIT_SHIFT,
-                              ATT_SR_SPLIT_EXP, ATT_SR_SPLIT_LOG, ATT_SR_SPLIT_ADD, ATT_SR_SPLIT_PRODUCT};
+                              ATT_SR_SPLIT_EXP, ATT_SR_SPLIT_LOG, ATT_SR_SPLIT_ADD, ATT_SR_SPLIT_PRODUCT, ATT_SR_PROBS};
     for (int z = 0; !rc && z < ATT_P_LEANS; z++) rc = lean_of(&g->lean[z], &s->r[leans[z]], flush);
     g->methods = methods;
     if (!rc) *applicable = 1;

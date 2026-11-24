@@ -3369,6 +3369,566 @@ static PyObject *py_matrix_exp_reference_result(PyObject *self, PyObject *args) 
     return Py_BuildValue("(NNNN)", enc, flags, mids, status);
 }
 
+/* g from (shape, axes, ns, full, options) (tuples of ints: the array's shape, the transformed axes in order, their
+   lengths, and the output array's lengths on them or None; and FFT_REAL_PARTS and FFT_WEIGHTED) with kind and the
+   input's parts per element; 0, or -1 with a Python error set */
+static int geom_load(PyObject *shape, PyObject *axes, PyObject *ns, PyObject *full, int options, int kind, int parts, fft_geom *g) {
+    if (!PyTuple_Check(shape) || !PyTuple_Check(axes) || !PyTuple_Check(ns) || (full != Py_None && !PyTuple_Check(full))) {
+        PyErr_SetString(PyExc_TypeError, "fft: shape, axes, ns, and full must be tuples");
+        return -1;
+    }
+    Py_ssize_t ndim = PyTuple_Size(shape), d = PyTuple_Size(axes);
+    size_t shp[FFT_MAX_DIMS], n[FFT_MAX_DIMS], fl[FFT_MAX_DIMS];
+    int axv[FFT_MAX_DIMS], bad = ndim > FFT_MAX_DIMS || d > ndim || PyTuple_Size(ns) != d || (full != Py_None && PyTuple_Size(full) != d);
+    for (Py_ssize_t i = 0; !bad && i < ndim; i++) {
+        Py_ssize_t v = PyLong_AsSsize_t(PyTuple_GetItem(shape, i));
+        bad = v < 0;
+        shp[i] = (size_t)v;
+    }
+    for (Py_ssize_t a = 0; !bad && a < d; a++) {
+        Py_ssize_t x = PyLong_AsSsize_t(PyTuple_GetItem(axes, a)), v = PyLong_AsSsize_t(PyTuple_GetItem(ns, a));
+        bad = x < 0 || v < 1;
+        axv[a] = (int)x;
+        n[a] = (size_t)v;
+        if (!bad && full != Py_None) {
+            Py_ssize_t m = PyLong_AsSsize_t(PyTuple_GetItem(full, a));
+            bad = m < 0;
+            fl[a] = (size_t)m;
+        }
+    }
+    if (PyErr_Occurred()) return -1;
+    if (bad || fft_geom_init(g, (int)ndim, shp, (int)d, axv, n, full != Py_None ? fl : NULL, kind, parts, options)) {
+        PyErr_SetString(PyExc_ValueError, "fft: the geometry");
+        return -1;
+    }
+    return 0;
+}
+
+/* A tuple of n bytes objects copied from (data[k], lengths[k]), then the int last where last >= 0. Built without
+   Py_BuildValue's "y#": a limited-API module built with Python 3.13's or newer headers calls the plain
+   Py_BuildValue, which Python 3.10 to 3.12 refuse for '#' formats. */
+static PyObject *bytes_tuple(int n, const void *const *data, const size_t *lengths, int last) {
+    PyObject *out = PyTuple_New(n + (last >= 0));
+    if (!out) return NULL;
+    for (int k = 0; k < n; k++) {
+        PyObject *b = PyBytes_FromStringAndSize((const char *)data[k], (Py_ssize_t)lengths[k]);
+        if (!b || PyTuple_SetItem(out, k, b)) { /* PyTuple_SetItem takes b's reference, also on failure */
+            Py_DECREF(out);
+            return NULL;
+        }
+    }
+    if (last >= 0) {
+        PyObject *v = PyLong_FromLong(last);
+        if (!v || PyTuple_SetItem(out, n, v)) {
+            Py_DECREF(out);
+            return NULL;
+        }
+    }
+    return out;
+}
+
+/* fft_reference(data, layout, big_endian, shape, axes, ns, full, options, kind, parts, sign, norm, out_layout,
+   rounding, overflow, start, b0, b1): the reference of blocks b0 .. b1 of a transform of kind `kind` (FFT_KIND_*) over
+   the axes `axes` (lengths ns) of an array of shape `shape`, with a backward's output lengths and options (geom_load)
+   (proofs/fft.md): (encodings, entry flags, entry midpoints, status) with the outputs block by block, row-major over
+   the kept sizes, then the parts; status 1 where too few primes exist for the exact pass (no outputs then) */
+static PyObject *py_fft_reference(PyObject *self, PyObject *args) {
+    PyObject *data, *layout, *out_layout, *shape, *axes, *ns, *full;
+    int big_endian, parts, kind, sign, norm, rnd, ovf, options;
+    Py_ssize_t b0, b1;
+    long long start;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "SOpOOOOiiiiiOiiLnn", &data, &layout, &big_endian, &shape, &axes, &ns, &full, &options, &kind, &parts, &sign, &norm,
+                          &out_layout, &rnd, &ovf, &start, &b0, &b1))
+        return NULL;
+    partfmt f, out;
+    bigint nan[4];
+    for (int k = 0; k < 4; k++) big_init(&nan[k]);
+    const unsigned char *src;
+    Py_ssize_t len;
+    unsigned char *enc = NULL, *flags = NULL, *mids = NULL;
+    PyObject *result = NULL;
+    fft_geom g;
+    if (kind < FFT_KIND_C2C || kind > FFT_KIND_REAL || geom_load(shape, axes, ns, full, options, kind, parts, &g) || partfmt_load(layout, &f, nan) ||
+        partfmt_load(out_layout, &out, nan + 2) || data_load(data, &src, &len))
+        goto done;
+    if (b0 < 0 || b1 < b0 || (size_t)b1 > g.B || (sign != 1 && sign != -1) || norm < FFT_NORM_ONE || norm > FFT_NORM_SQRT ||
+        (size_t)len < g.inputs * (size_t)parts * part_size(&f)) {
+        PyErr_SetString(PyExc_ValueError, "fft_reference: the data");
+        goto done;
+    }
+    size_t slots = (size_t)(b1 - b0) * g.kept * (size_t)g.oparts, size = part_size(&out);
+    enc = malloc(slots * size + 1);
+    flags = malloc(slots + 1);
+    mids = malloc(slots * ENTRY_WIDTH + 1);
+    if (!enc || !flags || !mids) {
+        PyErr_NoMemory();
+        goto done;
+    }
+    int rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = fft_reference_blocks(enc, flags, mids, &f, src, big_endian, &g, sign, norm, &out.f, size, rnd, ovf, start, (size_t)b0, (size_t)b1);
+    Py_END_ALLOW_THREADS
+    if (rc == EXACTREF_FFT_PRIMES) {
+        const void *none[3] = {"", "", ""};
+        const size_t zero[3] = {0, 0, 0};
+        result = bytes_tuple(3, none, zero, 1);
+        goto done;
+    }
+    if (rc) {
+        error(rc);
+        goto done;
+    }
+    const void *parts_out[3] = {enc, flags, mids};
+    const size_t lengths[3] = {slots * size, slots, slots * ENTRY_WIDTH};
+    result = bytes_tuple(3, parts_out, lengths, 0);
+done:
+    free(enc);
+    free(flags);
+    free(mids);
+    for (int k = 0; k < 4; k++) big_free(&nan[k]);
+    return result;
+}
+
+/* fft_tolerance(data, layout, big_endian, shape, axes, ns, full, options, kind, parts, radii, radii_layout, radii_big, norm,
+   compute_layout, flush, ulps_num, ulps_den, out_layout, f64_layout, rounding, overflow, entry_flags, entry_mids, refs,
+   b0, b1, o0, o1, sums): the tolerance of blocks b0 .. b1, kept entries o0 .. o1 of each, as fft_reference has them
+   (proofs/fft.md, The tolerance): the stored inputs, their radii (float64 parts, or None), the reference's entries and
+   encodings in the output array's layout, one block's input sums from fft_tolerance_sums (all its ranges, in order)
+   or None, and a named algorithm's plan (fft_tolerance_blocks' codes, a tuple of ints) or None, whose sums carry
+   squares; (tolerances, lows, highs, flags) as bytes, block by block */
+static PyObject *py_fft_tolerance(PyObject *self, PyObject *args) {
+    PyObject *data, *layout, *shape, *axes, *ns, *full, *radii, *radii_layout, *compute_layout, *out_layout, *f64_layout, *eflags, *emids, *refs, *sums,
+        *plan_codes;
+    int big_endian, options, kind, parts, radii_big, norm, flush, rnd, ovf;
+    Py_ssize_t b0, b1, o0, o1;
+    long long ulps_num, ulps_den;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "SOpOOOOiiiOOpiOpLLOOiiSSSnnnnOO", &data, &layout, &big_endian, &shape, &axes, &ns, &full, &options, &kind, &parts, &radii,
+                          &radii_layout, &radii_big, &norm, &compute_layout, &flush, &ulps_num, &ulps_den, &out_layout, &f64_layout, &rnd, &ovf, &eflags,
+                          &emids, &refs, &b0, &b1, &o0, &o1, &sums, &plan_codes))
+        return NULL;
+    int64_t *plan = NULL;
+    size_t plan_len = 0;
+    partfmt f, rf, F, out, f64;
+    bigint nan[10];
+    for (int k = 0; k < 10; k++) big_init(&nan[k]);
+    const unsigned char *src, *rsrc = NULL, *fsrc, *msrc, *esrc;
+    Py_ssize_t len, rlen = 0, flen, mlen, elen;
+    unsigned char *tol = NULL, *low = NULL, *high = NULL, *flags = NULL;
+    fft_sums *given = NULL;
+    size_t ranges = 0;
+    PyObject *result = NULL;
+    fft_geom g;
+    if (kind < FFT_KIND_C2C || kind > FFT_KIND_REAL || geom_load(shape, axes, ns, full, options, kind, parts, &g) || partfmt_load(layout, &f, nan) ||
+        partfmt_load(radii_layout, &rf, nan + 2) || partfmt_load(compute_layout, &F, nan + 4) || partfmt_load(out_layout, &out, nan + 6) ||
+        partfmt_load(f64_layout, &f64, nan + 8) || data_load(data, &src, &len) || (radii != Py_None && data_load(radii, &rsrc, &rlen)) ||
+        data_load(eflags, &fsrc, &flen) || data_load(emids, &msrc, &mlen) || data_load(refs, &esrc, &elen))
+        goto done;
+    if (plan_codes != Py_None) {
+        /* the plan's codes */
+        if (!PyTuple_Check(plan_codes)) {
+            PyErr_SetString(PyExc_TypeError, "fft_tolerance: the plan");
+            goto done;
+        }
+        plan_len = (size_t)PyTuple_Size(plan_codes);
+        if (!(plan = malloc(plan_len * sizeof *plan + 1))) {
+            PyErr_NoMemory();
+            goto done;
+        }
+        for (size_t k = 0; k < plan_len; k++) {
+            long long v = PyLong_AsLongLong(PyTuple_GetItem(plan_codes, (Py_ssize_t)k));
+            if (v == -1 && PyErr_Occurred()) goto done;
+            plan[k] = (int64_t)v;
+        }
+    }
+    if (sums != Py_None) {
+        /* one block's sums, each (M, R, nonfinite, unbounded), and with a plan (.., N2, R2) */
+        if (b1 != b0 + 1 || !PyTuple_Check(sums) || (size_t)PyTuple_Size(sums) != fft_sum_ranges(&g)) {
+            PyErr_SetString(PyExc_ValueError, "fft_tolerance: the sums");
+            goto done;
+        }
+        if (!(given = malloc(fft_sum_ranges(&g) * sizeof *given))) {
+            PyErr_NoMemory();
+            goto done;
+        }
+        for (; ranges < fft_sum_ranges(&g); ranges++) {
+            dyad_init(&given[ranges].M);
+            dyad_init(&given[ranges].R);
+            dyad_init(&given[ranges].N2);
+            dyad_init(&given[ranges].R2);
+        }
+        for (size_t r = 0; r < ranges; r++) {
+            PyObject *item = PyTuple_GetItem(sums, (Py_ssize_t)r);
+            if (!PyTuple_Check(item) || PyTuple_Size(item) != (plan ? 6 : 4) || dyad_load(PyTuple_GetItem(item, 0), &given[r].M) ||
+                dyad_load(PyTuple_GetItem(item, 1), &given[r].R) ||
+                (plan && (dyad_load(PyTuple_GetItem(item, 4), &given[r].N2) || dyad_load(PyTuple_GetItem(item, 5), &given[r].R2)))) {
+                if (!PyErr_Occurred()) PyErr_SetString(PyExc_ValueError, "fft_tolerance: the sums");
+                goto done;
+            }
+            given[r].nonfinite = PyObject_IsTrue(PyTuple_GetItem(item, 2)) == 1;
+            given[r].unbounded = PyObject_IsTrue(PyTuple_GetItem(item, 3)) == 1;
+        }
+    }
+    size_t all = g.outputs * (size_t)g.oparts, size = part_size(&out), inputs = g.inputs * (size_t)parts,
+           slots = (size_t)(b1 > b0 ? b1 - b0 : 0) * (size_t)(o1 > o0 ? o1 - o0 : 0) * (size_t)g.oparts;
+    if (b0 < 0 || b1 < b0 || (size_t)b1 > g.B || o0 < 0 || o1 < o0 || (size_t)o1 > g.kept || norm < FFT_NORM_ONE || norm > FFT_NORM_SQRT || ulps_num < 0 || ulps_den < 1 ||
+        (size_t)len < inputs * part_size(&f) || (rsrc && (size_t)rlen < inputs * part_size(&rf)) || (size_t)flen < all || (size_t)mlen < all * ENTRY_WIDTH ||
+        (size_t)elen < all * size) {
+        PyErr_SetString(PyExc_ValueError, "fft_tolerance: the data");
+        goto done;
+    }
+    tol = malloc(slots * 8 + 1);
+    low = malloc(slots * size + 1);
+    high = malloc(slots * size + 1);
+    flags = malloc(slots + 1);
+    if (!tol || !low || !high || !flags) {
+        PyErr_NoMemory();
+        goto done;
+    }
+    int rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = fft_tolerance_blocks(tol, low, high, flags, &f, src, big_endian, &g, rsrc ? &rf : NULL, rsrc, radii_big, norm, &F.f, flush, ulps_num, ulps_den,
+                              &out.f, size, &f64.f, rnd, ovf, fsrc, msrc, esrc, (size_t)b0, (size_t)b1, (size_t)o0, (size_t)o1, given, plan, plan_len);
+    Py_END_ALLOW_THREADS
+    if (rc) {
+        error(rc);
+        goto done;
+    }
+    const void *parts_out[4] = {tol, low, high, flags};
+    const size_t lengths[4] = {slots * 8, slots * size, slots * size, slots};
+    result = bytes_tuple(4, parts_out, lengths, -1);
+done:
+    free(tol);
+    free(low);
+    free(high);
+    free(flags);
+    for (size_t r = 0; r < ranges; r++) {
+        dyad_free(&given[r].M);
+        dyad_free(&given[r].R);
+        dyad_free(&given[r].N2);
+        dyad_free(&given[r].R2);
+    }
+    free(given);
+    free(plan);
+    for (int k = 0; k < 10; k++) big_free(&nan[k]);
+    return result;
+}
+
+/* fft_tolerance_sums(data, layout, big_endian, shape, axes, ns, full, options, kind, parts, radii, radii_layout, radii_big, compute_layout,
+   flush, out_layout, b, i, per, squares): block b's input sums (proofs/fft.md, The tolerance) over share i of per of its ranges
+   (fft_sum_ranges), for fft_tolerance: a tuple of (M, R, nonfinite, unbounded), and with squares (a named algorithm's)
+   (M, R, nonfinite, unbounded, N2, R2), the sums as pairs (m, e) */
+static PyObject *py_fft_tolerance_sums(PyObject *self, PyObject *args) {
+    PyObject *data, *layout, *shape, *axes, *ns, *full, *radii, *radii_layout, *compute_layout, *out_layout;
+    int big_endian, options, kind, parts, radii_big, flush, squares;
+    Py_ssize_t b, i, per;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "SOpOOOOiiiOOpOpOnnnp", &data, &layout, &big_endian, &shape, &axes, &ns, &full, &options, &kind, &parts, &radii, &radii_layout,
+                          &radii_big, &compute_layout, &flush, &out_layout, &b, &i, &per, &squares))
+        return NULL;
+    partfmt f, rf, F, out;
+    bigint nan[8];
+    for (int k = 0; k < 8; k++) big_init(&nan[k]);
+    const unsigned char *src, *rsrc = NULL;
+    Py_ssize_t len, rlen = 0;
+    fft_sums *sums = NULL;
+    size_t count = 0;
+    PyObject *result = NULL;
+    fft_geom g;
+    if (kind < FFT_KIND_C2C || kind > FFT_KIND_REAL || geom_load(shape, axes, ns, full, options, kind, parts, &g) || partfmt_load(layout, &f, nan) ||
+        partfmt_load(radii_layout, &rf, nan + 2) || partfmt_load(compute_layout, &F, nan + 4) || partfmt_load(out_layout, &out, nan + 6) ||
+        data_load(data, &src, &len) || (radii != Py_None && data_load(radii, &rsrc, &rlen)))
+        goto done;
+    size_t inputs = g.inputs * (size_t)parts, ranges = fft_sum_ranges(&g);
+    if (b < 0 || (size_t)b >= g.B || per < 1 || i < 0 || i >= per || (size_t)len < inputs * part_size(&f) || (rsrc && (size_t)rlen < inputs * part_size(&rf))) {
+        PyErr_SetString(PyExc_ValueError, "fft_tolerance_sums: the data");
+        goto done;
+    }
+    size_t r0 = ranges * (size_t)i / (size_t)per, r1 = ranges * (size_t)(i + 1) / (size_t)per;
+    if (!(sums = malloc((r1 - r0) * sizeof *sums + 1))) {
+        PyErr_NoMemory();
+        goto done;
+    }
+    for (; count < r1 - r0; count++) {
+        dyad_init(&sums[count].M);
+        dyad_init(&sums[count].R);
+        dyad_init(&sums[count].N2);
+        dyad_init(&sums[count].R2);
+    }
+    int rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = fft_tolerance_sums(sums, &f, src, big_endian, &g, rsrc ? &rf : NULL, rsrc, radii_big, &F.f, flush, &out.f, (size_t)b, r0, r1, squares);
+    Py_END_ALLOW_THREADS
+    if (rc) {
+        error(rc);
+        goto done;
+    }
+    if (!(result = PyTuple_New((Py_ssize_t)count))) goto done;
+    for (size_t r = 0; r < count; r++) {
+        PyObject *M = dyad_store(&sums[r].M, 0), *R = M ? dyad_store(&sums[r].R, 0) : NULL, *N2 = NULL, *R2 = NULL, *item = NULL;
+        if (R && squares && (N2 = dyad_store(&sums[r].N2, 0))) R2 = dyad_store(&sums[r].R2, 0);
+        if (R && !squares) item = Py_BuildValue("(OOii)", M, R, sums[r].nonfinite, sums[r].unbounded);
+        else if (R2) item = Py_BuildValue("(OOiiOO)", M, R, sums[r].nonfinite, sums[r].unbounded, N2, R2);
+        Py_XDECREF(M);
+        Py_XDECREF(R);
+        Py_XDECREF(N2);
+        Py_XDECREF(R2);
+        if (!item) {
+            Py_CLEAR(result);
+            goto done;
+        }
+        PyTuple_SetItem(result, (Py_ssize_t)r, item);
+    }
+done:
+    for (size_t r = 0; r < count; r++) {
+        dyad_free(&sums[r].M);
+        dyad_free(&sums[r].R);
+        dyad_free(&sums[r].N2);
+        dyad_free(&sums[r].R2);
+    }
+    free(sums);
+    for (int k = 0; k < 8; k++) big_free(&nan[k]);
+    return result;
+}
+
+/* fft_error_model(lengths, kind, real_in, norm, compute_layout, flush, ulps_num, ulps_den, plan): a named algorithm's error
+   model (proofs/fft.md, Algorithms, The error model) for a transform over axes of these lengths: (relative, absolute),
+   each a pair (m, e), rounded up */
+static PyObject *py_fft_error_model(PyObject *self, PyObject *args) {
+    PyObject *lengths, *compute_layout, *plan_codes;
+    int kind, real_in, norm, flush;
+    long long ulps_num, ulps_den;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "OipiOpLLO", &lengths, &kind, &real_in, &norm, &compute_layout, &flush, &ulps_num, &ulps_den, &plan_codes)) return NULL;
+    partfmt F;
+    bigint nan[2];
+    for (int k = 0; k < 2; k++) big_init(&nan[k]);
+    size_t n[FFT_MAX_DIMS];
+    int64_t *plan = NULL;
+    Py_ssize_t d = PyTuple_Check(lengths) ? PyTuple_Size(lengths) : -1, plan_len = PyTuple_Check(plan_codes) ? PyTuple_Size(plan_codes) : -1;
+    PyObject *result = NULL;
+    dyad relative, absolute;
+    dyad_init(&relative);
+    dyad_init(&absolute);
+    if (d < 0 || d > FFT_MAX_DIMS || plan_len < 0 || kind < FFT_KIND_C2C || kind > FFT_KIND_REAL || norm < FFT_NORM_ONE || norm > FFT_NORM_SQRT ||
+        ulps_num < 0 || ulps_den < 1) {
+        PyErr_SetString(PyExc_ValueError, "fft_error_model: the arguments");
+        goto done;
+    }
+    if (partfmt_load(compute_layout, &F, nan)) goto done;
+    for (Py_ssize_t a = 0; a < d; a++) {
+        Py_ssize_t v = PyLong_AsSsize_t(PyTuple_GetItem(lengths, a));
+        if (v < 1) {
+            if (!PyErr_Occurred()) PyErr_SetString(PyExc_ValueError, "fft_error_model: the lengths");
+            goto done;
+        }
+        n[a] = (size_t)v;
+    }
+    if (!(plan = malloc((size_t)plan_len * sizeof *plan + 1))) {
+        PyErr_NoMemory();
+        goto done;
+    }
+    for (Py_ssize_t k = 0; k < plan_len; k++) {
+        long long v = PyLong_AsLongLong(PyTuple_GetItem(plan_codes, k));
+        if (v == -1 && PyErr_Occurred()) goto done;
+        plan[k] = (int64_t)v;
+    }
+    int rc = fft_error_model(&relative, &absolute, (int)d, n, kind, real_in, norm, &F.f, flush, ulps_num, ulps_den, plan, (size_t)plan_len);
+    if (rc) {
+        error(rc);
+        goto done;
+    }
+    PyObject *r = dyad_store(&relative, 0), *a = r ? dyad_store(&absolute, 0) : NULL;
+    if (a) result = PyTuple_Pack(2, r, a);
+    Py_XDECREF(r);
+    Py_XDECREF(a);
+done:
+    free(plan);
+    dyad_free(&relative);
+    dyad_free(&absolute);
+    for (int k = 0; k < 2; k++) big_free(&nan[k]);
+    return result;
+}
+
+#define FFT_STAGED_CAPSULE "exactref.fft_staged"
+
+static void fft_staged_destroy(PyObject *capsule) { fft_staged_free(PyCapsule_GetPointer(capsule, FFT_STAGED_CAPSULE)); }
+
+/* fft_staged(data, layout, big_endian, shape, axes, ns, full, options, kind, parts, sign, norm, out_layout, rounding,
+   overflow, start, b): block b's reference as stages whose tiles run on several threads (csrc/fft.c, one large block),
+   read and started */
+static PyObject *py_fft_staged(PyObject *self, PyObject *args) {
+    PyObject *data, *layout, *out_layout, *shape, *axes, *ns, *full;
+    int big_endian, parts, kind, sign, norm, rnd, ovf, options;
+    Py_ssize_t b;
+    long long start;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "SOpOOOOiiiiiOiiLn", &data, &layout, &big_endian, &shape, &axes, &ns, &full, &options, &kind, &parts, &sign, &norm,
+                          &out_layout, &rnd, &ovf, &start, &b))
+        return NULL;
+    partfmt f, out;
+    bigint nan[4];
+    for (int k = 0; k < 4; k++) big_init(&nan[k]);
+    const unsigned char *src;
+    Py_ssize_t len;
+    PyObject *result = NULL;
+    fft_geom g;
+    fft_staged *X = NULL;
+    if (kind < FFT_KIND_C2C || kind > FFT_KIND_REAL || geom_load(shape, axes, ns, full, options, kind, parts, &g) || partfmt_load(layout, &f, nan) ||
+        partfmt_load(out_layout, &out, nan + 2) || data_load(data, &src, &len))
+        goto done;
+    if (b < 0 || (size_t)b >= g.B || (sign != 1 && sign != -1) || norm < FFT_NORM_ONE || norm > FFT_NORM_SQRT ||
+        (size_t)len < g.inputs * (size_t)parts * part_size(&f)) {
+        PyErr_SetString(PyExc_ValueError, "fft_staged: the data");
+        goto done;
+    }
+    int rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = fft_staged_new(&X, &f, src, big_endian, &g, sign, norm, &out.f, part_size(&out), rnd, ovf, start, (size_t)b);
+    Py_END_ALLOW_THREADS
+    if (rc) {
+        error(rc);
+        goto done;
+    }
+    if ((result = PyCapsule_New(X, FFT_STAGED_CAPSULE, fft_staged_destroy))) X = NULL;
+done:
+    fft_staged_free(X);
+    for (int k = 0; k < 4; k++) big_free(&nan[k]);
+    return result;
+}
+
+/* fft_staged_next(staged): the tiles of the next stage, 0 when done, or -1 where too few primes exist for the exact
+   pass */
+static PyObject *py_fft_staged_next(PyObject *self, PyObject *args) {
+    PyObject *capsule;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "O", &capsule)) return NULL;
+    fft_staged *X = PyCapsule_GetPointer(capsule, FFT_STAGED_CAPSULE);
+    if (!X) return NULL;
+    size_t tiles = 0;
+    int rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = fft_staged_next(X, &tiles);
+    Py_END_ALLOW_THREADS
+    if (rc == EXACTREF_FFT_PRIMES) return PyLong_FromLong(-1);
+    return rc ? error(rc) : PyLong_FromSize_t(tiles);
+}
+
+/* fft_staged_tile(staged, t): runs tile t of the current stage (its error, if any, comes from the next call to
+   fft_staged_next) */
+static PyObject *py_fft_staged_tile(PyObject *self, PyObject *args) {
+    PyObject *capsule;
+    Py_ssize_t t;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "On", &capsule, &t)) return NULL;
+    fft_staged *X = PyCapsule_GetPointer(capsule, FFT_STAGED_CAPSULE);
+    if (!X) return NULL;
+    if (t < 0) {
+        PyErr_SetString(PyExc_ValueError, "fft_staged_tile: the tile");
+        return NULL;
+    }
+    Py_BEGIN_ALLOW_THREADS
+    fft_staged_tile(X, (size_t)t);
+    Py_END_ALLOW_THREADS
+    return Py_NewRef(Py_None);
+}
+
+/* fft_staged_result(staged): (encodings, entry flags, entry midpoints) of the block's kept outputs, as fft_reference
+   has one block's */
+static PyObject *py_fft_staged_result(PyObject *self, PyObject *args) {
+    PyObject *capsule;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "O", &capsule)) return NULL;
+    fft_staged *X = PyCapsule_GetPointer(capsule, FFT_STAGED_CAPSULE);
+    if (!X) return NULL;
+    size_t slots, size;
+    fft_staged_sizes(X, &slots, &size);
+    PyObject *enc = PyBytes_FromStringAndSize(NULL, (Py_ssize_t)(slots * size));
+    PyObject *flags = enc ? PyBytes_FromStringAndSize(NULL, (Py_ssize_t)slots) : NULL;
+    PyObject *mids = flags ? PyBytes_FromStringAndSize(NULL, (Py_ssize_t)(slots * ENTRY_WIDTH)) : NULL;
+    if (!mids) {
+        Py_XDECREF(enc);
+        Py_XDECREF(flags);
+        return NULL;
+    }
+    fft_staged_result(X, (unsigned char *)PyBytes_AsString(enc), (unsigned char *)PyBytes_AsString(flags), (unsigned char *)PyBytes_AsString(mids));
+    return Py_BuildValue("(NNN)", enc, flags, mids);
+}
+
+/* fft_layout(data, shape, axes, ns, full, options, kind, parts, unit): block-by-block outputs (as fft_reference has
+   them, `parts` parts of `unit` bytes per output) into the output array's layout, zero bytes past the transform's
+   outputs */
+static PyObject *py_fft_layout(PyObject *self, PyObject *args) {
+    PyObject *data, *shape, *axes, *ns, *full;
+    int kind, options;
+    Py_ssize_t parts, unit;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "SOOOOiinn", &data, &shape, &axes, &ns, &full, &options, &kind, &parts, &unit)) return NULL;
+    const unsigned char *src;
+    Py_ssize_t len;
+    fft_geom g;
+    if (kind < FFT_KIND_C2C || kind > FFT_KIND_REAL || geom_load(shape, axes, ns, full, options, kind, 1, &g) || data_load(data, &src, &len)) return NULL;
+    size_t w = (size_t)(parts > 0 ? parts : 0) * (size_t)(unit > 0 ? unit : 0), total = g.outputs * w;
+    if (parts < 1 || parts > 2 || unit < 1 || (size_t)len < g.B * g.kept * w) {
+        PyErr_SetString(PyExc_ValueError, "fft_layout: the data");
+        return NULL;
+    }
+    unsigned char *out = malloc(total + 1);
+    if (!out) return PyErr_NoMemory();
+    Py_BEGIN_ALLOW_THREADS
+    fft_layout_blocks(out, src, &g, (size_t)parts, (size_t)unit);
+    Py_END_ALLOW_THREADS
+    PyObject *result = PyBytes_FromStringAndSize((const char *)out, (Py_ssize_t)total);
+    free(out);
+    return result;
+}
+
+/* fft_radix_defaults(table, f): (D, C, mass in ten-thousandths) of radix f in the butterflies' table (0 the complex
+   passes, 1 the real passes, 2 the backward real passes), or None where f is not one of its radices: the one copy the
+   boundary descriptions read */
+static PyObject *py_fft_radix_defaults(PyObject *self, PyObject *args) {
+    int table;
+    unsigned long long f;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "iK", &table, &f)) return NULL;
+    int64_t D, C, mass;
+    if (!fft_radix_defaults(table, (uint64_t)f, &D, &C, &mass)) return Py_NewRef(Py_None);
+    return Py_BuildValue("(LLL)", (long long)D, (long long)C, (long long)mass);
+}
+
+/* cos_sin_turn(k, N, p): ((cos lo, cos hi), (sin lo, sin hi)) of 2 pi k / N as dyads (m, e), for the tests */
+static PyObject *py_cos_sin_turn(PyObject *self, PyObject *args) {
+    unsigned long long k, N;
+    long long p;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "KKL", &k, &N, &p)) return NULL;
+    if (!N || k >= N || p < 2) {
+        PyErr_SetString(PyExc_ValueError, "cos_sin_turn: 0 <= k < N and p >= 2");
+        return NULL;
+    }
+    dyad c[2], s[2];
+    for (int i = 0; i < 2; i++) {
+        dyad_init(&c[i]);
+        dyad_init(&s[i]);
+    }
+    int rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = cos_sin_turn(c, s, k, N, p);
+    Py_END_ALLOW_THREADS
+    PyObject *out = rc ? error(rc) : NULL;
+    if (!rc) {
+        PyObject *v[4] = {dyad_store(&c[0], 0), dyad_store(&c[1], 0), dyad_store(&s[0], 0), dyad_store(&s[1], 0)};
+        if (v[0] && v[1] && v[2] && v[3]) out = Py_BuildValue("((OO)(OO))", v[0], v[1], v[2], v[3]);
+        for (int i = 0; i < 4; i++) Py_XDECREF(v[i]);
+    }
+    for (int i = 0; i < 2; i++) {
+        dyad_free(&c[i]);
+        dyad_free(&s[i]);
+    }
+    return out;
+}
+
 #define MTOL_CAPSULE "exactref.mtol"
 
 static void mtol_destroy(PyObject *capsule) {
@@ -3649,8 +4209,8 @@ static PyObject *py_attention_settings(PyObject *self, PyObject *args) {
     if (methods != Py_None) {
         PyObject *weights;
         long long block_size, split, query_block, key_block;
-        if (!PyArg_ParseTuple(methods, "ppppLLOpppppLL", &s->online, &s->exp2, &s->reciprocal, &s->fast_log, &block_size, &split, &weights, &s->has_bias,
-                              &s->has_mma, &s->rounded_p, &s->scale_ds, &s->grouped, &query_block, &key_block) ||
+        if (!PyArg_ParseTuple(methods, "ppppLLOpppppLLp", &s->online, &s->exp2, &s->reciprocal, &s->fast_log, &block_size, &split, &weights, &s->has_bias,
+                              &s->has_mma, &s->rounded_p, &s->scale_ds, &s->grouped, &query_block, &key_block, &s->probabilities) ||
             (weights != Py_None && fmt_load(weights, &s->weights)))
             goto fail;
         s->query_block = query_block;
@@ -5422,6 +5982,17 @@ static PyMethodDef methods[] = {
      "entry part widened by box (or None) (for the tests)."},
     {"matrix_exp_rational", py_matrix_exp_rational, METH_VARARGS,
      "matrix_exp_rational(data, layout, big_endian, n, parts, wanted): each wanted entry's exact value (num, den), or None."},
+    {"fft_reference", py_fft_reference, METH_VARARGS, "blocks of a transform's reference: (encodings, entry flags, entry midpoints, status)"},
+    {"fft_tolerance", py_fft_tolerance, METH_VARARGS, "blocks of a transform's tolerance: (tolerances, lows, highs, flags)"},
+    {"fft_tolerance_sums", py_fft_tolerance_sums, METH_VARARGS, "a block's input sums for its tolerance, over a share of its ranges"},
+    {"fft_error_model", py_fft_error_model, METH_VARARGS, "a named algorithm's error model: (relative, absolute)"},
+    {"cos_sin_turn", py_cos_sin_turn, METH_VARARGS, "enclosures of cos and sin of 2 pi k / N (for the tests)"},
+    {"fft_layout", py_fft_layout, METH_VARARGS, "block-by-block transform outputs into the output array's layout"},
+    {"fft_staged", py_fft_staged, METH_VARARGS, "one large block's reference, read and started, as stages run in tiles"},
+    {"fft_staged_next", py_fft_staged_next, METH_VARARGS, "the next stage's tile count, 0 when done, -1 for too few primes"},
+    {"fft_staged_tile", py_fft_staged_tile, METH_VARARGS, "runs one tile of the current stage"},
+    {"fft_staged_result", py_fft_staged_result, METH_VARARGS, "the block's kept outputs: (encodings, entry flags, entry midpoints)"},
+    {"fft_radix_defaults", py_fft_radix_defaults, METH_VARARGS, "a butterflies table's (D, C, mass) for one radix"},
     {"matrix_exp_reference", py_matrix_exp_reference, METH_VARARGS,
      "matrix_exp_reference(a, layout, big_endian, count, n, parts, e, e_big_endian, out_layout, rounding, overflow, start, cap): matrix_exp's "
      "reference."},

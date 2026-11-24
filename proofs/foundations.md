@@ -3,7 +3,8 @@
 The definitions and lemmas every operation's proof builds on: the notation,
 one rounding of an interval (Lemma 1), a sum in any order (Lemma 2), block
 sums carried in a second format (Lemma C), sums by tensor-core steps (Lemma
-T), the final rounding and the tolerance (Lemma 3), how `exact` stores
+T), transforms by passes of butterflies (Lemma N), the final rounding and the
+tolerance (Lemma 3), how `exact` stores
 enclosures and decides a rounding by a sign, directed dyadic arithmetic and
 the enclosures of ln 2, exp, log, pi, cos and sin (Lemmas Q, X, W, W3, Y, M
 and Z), the normal standard (Lemmas S, B, L, O and A, exact terms in Lemma U
@@ -439,6 +440,371 @@ that a small |alpha| scales back into range.)
 
 This is `ops/_mma.py`'s `mma_terms` and `MMAStep` in `accumulation.py`, used by
 `matmul_mma`, `gemm_mma` and the attention method `mma`.
+
+## Lemma N: transforms by passes of butterflies
+
+A fast Fourier transform computes y_k = sum_j omega_jk x_j (|omega_jk| = 1,
+x_0 .. x_(n-1) complex) in m passes, for n = f_1 f_2 ... f_m. Before each
+pass the data are values z_v, each an exact partial transform
+z_v = sum over j in C_v of c_vj x_j over a class C_v of the inputs, with
+|c_vj| = 1. A pass of radix f takes groups of f values z_0 .. z_(f-1) whose
+classes are disjoint, multiplies each by a twiddle tau_q (|tau_q| = 1), and
+applies the f-point butterfly Y_l = sum_q b_lq tau_q z_q (|b_lq| = 1), which
+is again an exact partial transform, over the union of the classes. Every
+Cooley-Tukey ordering has this form, with twiddles in at most m - 1 passes;
+after the last pass each value is an output, over all n inputs, and it is
+multiplied by a scale fct (1, 1/n or 1/sqrt(n)). Write m_v for the sum of
+|x_j| over C_v, so |z_v| <= m_v, and M = sum_j |x_j|.
+
+**The model.** Each rounding to the compute format F rounds both parts of a
+complex value v, which gives fl(v) = v (1 + d) + h with complex |d| <= u and
+|h| <= sqrt(2) eta (Lemma 2's u and eta; with flushing eta = 2**emin):
+
+- **Butterflies.** A radix-f butterfly computes each output Y_l from its
+  inputs t_q by additions, subtractions, exact rotations by +-1 and +-i, and
+  products by real constants held within u of their values. Unrolled as in
+  Lemma 2, Y'_l = sum_q sum over paths P from q to l of
+  w_P t'_q prod over P of (1 + d_i), plus the h terms, where sum_P w_P = b_lq.
+  Its rounding error is at most the largest, over (q, l), of
+  sum_P |w_P| ((1 + u)**r(P) (1 + u)**c(P) - 1) times |t'_q|, r(P) and c(P)
+  the roundings and constants on P, and that sum is at most
+
+      phi_f = mass_f ((1 + u)**(D_f + C_f) - 1),
+
+  with mass_f the largest sum of |w_P| for one (q, l) (at least 1) and D_f
+  and C_f the most roundings and constants on a path. The h terms of at most
+  4f roundings reach each output, each through constants of modulus at most
+  1 and at most D_f later roundings, so they add at most
+  4 sqrt(2) f (1 + u)**D_f eta <= 4 sqrt(2) f (1 + phi_f) eta.
+- **Twiddles.** A twiddle is held as tau' with |tau' - tau| <= eta_tw, and its
+  product with a value is fl(tau' t) = tau' t (1 + d) + h with |d| <= mu and
+  |h| <= 3 sqrt(2) eta: each part is at most two products and a sum,
+  fused or not, so mu = (1 + u)**3 - 1 covers it (Higham, Accuracy and
+  Stability of Numerical Algorithms, 2nd ed., Lemma 3.5, gives
+  sqrt(2) gamma_2).
+- **Scale.** fct is held as fct' with |fct' - fct| <= e_fct |fct|, and its
+  product is rounded once: S = (1 + u)(1 + e_fct), or S = 1 when fct = 1.
+
+**Claim.** The computed outputs obey
+
+    |y'_k - y_k| <= |fct| ((K S - 1) M + 23 n K S eta),
+    K = prod_s (1 + phi_(f_s)) ((1 + mu)(1 + eta_tw))**(m - 1),
+
+and every value the computation holds is at most K M + 23 n K eta in
+modulus (before the scale).
+
+*Proof.* By induction over the passes, every computed value z'_v obeys
+|z'_v - z_v| <= g m_v + A, with g and A the same for all values of a pass:
+g = A = 0 for the inputs. Let T = (1 + mu)(1 + eta_tw), or T = 1 in a pass
+without twiddles. A twiddled value t'_q = fl(tau' z'_q) obeys
+
+    |t'_q - tau z_q| <= |fl(tau' z'_q) - tau' z'_q| + |tau' - tau| |z'_q| + |z'_q - z_q|
+                     <= (T - 1) |z'_q| + g m_q + A + 3 sqrt(2) eta
+                     <= (T (1 + g) - 1) m_q + T A + 3 sqrt(2) eta,
+
+since |tau'| <= 1 + eta_tw and |z'_q| <= (1 + g) m_q + A. Let B be the exact
+butterfly. Its entries have modulus 1, so
+|B(t')_l - B(tau z)_l| <= sum_q |t'_q - tau z_q|, and B(tau z)_l = Y_l. The
+butterfly's roundings add at most phi_f sum_q |t'_q| + 4 sqrt(2) f (1 + phi_f) eta.
+With |t'_q| <= T (1 + g) m_q + T A + 3 sqrt(2) eta and sum_q m_q = m_l (the
+classes are disjoint):
+
+    |Y'_l - Y_l| <= ((1 + phi_f) T (1 + g) - 1) m_l + (1 + phi_f) f (T A + 3 sqrt(2) eta) + 4 sqrt(2) f (1 + phi_f) eta.
+
+So 1 + g grows by (1 + phi_f) T per pass and ends at most K, and A grows by
+(1 + phi_f) T f plus at most 7 sqrt(2) (1 + phi_f) f eta. Summing the latter
+over the passes, a pass s term is multiplied by the later passes'
+(1 + phi) T f, so A <= 7 sqrt(2) K eta sum_s f_s ... f_m, and
+sum_s f_s ... f_m = n (1 + 1/f_1 + 1/(f_1 f_2) + ...) <= 2n. So every value
+is within (K - 1) m_v + 14 sqrt(2) n K eta of its exact value, and at most
+K m_v + 14 sqrt(2) n K eta in modulus. The scale: with Y' the last pass's
+value, |fl(fct' Y') - fct Y| <= |fct| ((S - 1) |Y'| + |Y' - Y|) + sqrt(2) eta,
+and |Y'| <= K M + 14 sqrt(2) n K eta. Since |fct| n >= 1 for the three scales,
+sqrt(2) eta <= 2 sqrt(2) n |fct| eta, and 14 sqrt(2) + 2 sqrt(2) < 23. []
+
+The order of the passes does not change the bound: K is a product. Where
+the scale comes changes only the absolute part: the claim's |fct| 23 n K S eta
+takes the scale after the last pass, as the model does; a scale anywhere else
+is bounded under Several axes, below. A pass whose twiddles are all 1 takes
+T = 1, which only lowers K.
+
+**Inputs not exactly known.** If each input may lie anywhere within r_j of
+x_j (a radius per part, so at most r_j = r_re + r_im in modulus), the
+computed outputs from the stored inputs are within the claim's bound for
+M' = M + R of the exact transform of the stored inputs, which lies within
+|fct| R of y_k, R = sum_j r_j: so |y'_k - y_k| <= |fct| (K S (M + R) - M +
+23 n K S eta). With flushing, an input below 2**emin may be read as zero:
+such an input part counts its magnitude in r_j.
+
+**Packed real forms.** For even n = 2N and a real input x, an implementation
+may pack z_j = x_(2j) + i x_(2j+1) (exactly), transform z at length N in the
+form above without a scale, and recombine. With Z the exact transform of z
+and w = e(sigma / n) the transform's root of unity (sigma = -1 forward, +1
+inverse), the outputs k = 0 .. N are
+
+    X_k = alpha_k Z_k + beta_k conj(Z_(N-k)),   alpha_k = (1 - i w**k) / 2,   beta_k = (1 + i w**k) / 2
+
+(indices mod N), since Z_k = E_k + i O_k with E and O the transforms of the
+even and the odd inputs, real sequences, so conj(Z_(N-k)) = E_k - i O_k, and
+X_k = E_k + w**k O_k. The other outputs are their conjugates, exactly.
+|alpha_k| and |beta_k| are |cos| and |sin| of one angle, so
+|alpha_k| + |beta_k| <= sqrt(2). Let r = (1 + u)**2 T - 1, T = (1 + mu)(1 +
+eta_tw). The recombination's model is
+
+    X'_k = c_1 Z'_k + c_2 conj(Z'_(N-k)) + h,   |c_1 - alpha_k| + |c_2 - beta_k| <= sqrt(2) r,   |h| <= 10 eta,
+
+which covers both ways to compute it:
+
+- the sum A and the difference B of Z'_k and conj(Z'_(N-k)) (one rounding
+  each), B's product by the twiddle -i w**k / 2 (mu, and eta_tw on the
+  twiddle), A halved (exact but for subnormal results), and their sum (one
+  rounding). Writing each rounded value as the exact value times a complex
+  factor, c_1 - alpha_k = (rho_A - 1)/2 + tau (rho_B - 1) and c_2 - beta_k =
+  (rho_A - 1)/2 - tau (rho_B - 1), with |tau| = 1/2, |rho_A - 1| <=
+  (1 + u)**2 - 1, and |rho_B - 1| <= r. So |c_1 - alpha_k| + |c_2 - beta_k|
+  <= (1 + u)**2 - 1 + r <= sqrt(2) r, since r >= 5u gives (1 + u)**2 - 1 <=
+  (sqrt(2) - 1) r. The h terms (Lemma N's model: sqrt(2) eta per rounding,
+  3 sqrt(2) eta per twiddle product, through factors at most 1 + u) add at
+  most (1/2 + 1 + 1/2 (1 + mu)(1 + eta_tw) + 3)(1 + u) sqrt(2) eta +
+  sqrt(2) eta <= 8.5 eta;
+- the products of Z'_k and conj(Z'_(N-k)) by alpha_k and beta_k, each held
+  within eta_tw (mu each), and their sum: c_1 - alpha_k = alpha_k ((1 +
+  eps)(1 + d)(1 + d') - 1) with |eps| <= eta_tw, |d| <= mu, and |d'| <= u, and
+  the same for c_2, so the sum is at most sqrt(2) (T (1 + u) - 1) <=
+  sqrt(2) r; h <= (6 (1 + u) + 1) sqrt(2) eta <= 10 eta.
+
+*Claim.* The packed form obeys Lemma N's claim with
+
+    K_pack = 1 + sqrt(2) ((1 + r) K(N) - 1)
+
+in place of K, K(N) the length-N transform's K, and every value it holds is
+at most K_h M + 23 n K_h eta in modulus (before the scale), K_h =
+2 (1 + u) K(N).
+
+*Proof.* |Z_k| <= sum_j |z_j| <= M, and by Lemma N's proof |Z'_k - Z_k| <=
+(K(N) - 1) M + a with a = 14 sqrt(2) N K(N) eta. Then
+
+    X'_k - X_k = (c_1 - alpha_k) Z_k + (c_2 - beta_k) conj(Z_(N-k)) + c_1 (Z'_k - Z_k) + c_2 conj(Z'_(N-k) - Z_(N-k)) + h,
+
+and |c_1| + |c_2| <= sqrt(2) (1 + r), so
+
+    |X'_k - X_k| <= sqrt(2) r M + sqrt(2) (1 + r) ((K(N) - 1) M + a) + 10 eta = (K_pack - 1) M + b,
+
+b = sqrt(2) (1 + r) a + 10 eta = 14 n (1 + r) K(N) eta + 10 eta. The scale,
+as in Lemma N's proof: |fl(fct' X') - fct X| <= |fct| ((K_pack S - 1) M +
+S b) + sqrt(2) eta. With K_pack >= sqrt(2) (1 + r) K(N) - (sqrt(2) - 1),
+S >= 1, (1 + r) K(N) >= 1, and |fct| n >= 1,
+
+    23 n K_pack S eta - S b - sqrt(2) eta / |fct| >= ((23 sqrt(2) - 14) n - 23 (sqrt(2) - 1) n - 10 - sqrt(2) n) eta >= (7.5 n - 10) eta > 0
+
+for n >= 2, so the claim's absolute term covers b and the scale's rounding.
+The values held: A' and B' are at most (1 + u) (|Z'_k| + |Z'_(N-k)|) +
+sqrt(2) eta <= 2 (1 + u) (K(N) M + a) + sqrt(2) eta, and the twiddle's product
+and X' are smaller; 2 (1 + u) a + sqrt(2) eta <= 23 n K_h eta. []
+
+An input radius enters as in Lemma N (M + R for M).
+
+*The real-output form.* For y_j = Re(sum_k W_k e(sigma j k / n)) with W the
+weighted half spectrum X_0 .. X_N (irfft and hfft), an implementation may
+pre-process
+
+    Z_k = a_k X_k + b_k conj(X_(N-k)),   a_k = 1 + i e(sigma k / n),   b_k = 1 - i e(sigma k / n),   k < N,
+
+with X_0 and X_N taken by their real parts (a Hermitian input has them so;
+using their imaginary parts this way would compute another function), transform
+Z at length N in Lemma N's form without a scale, and unpack y_(2j) +
+i y_(2j+1) = z_j exactly: y_(2j) + i y_(2j+1) = sum_(k<N) Z_k e(sigma j k / N),
+since y_(2j) and y_(2j+1) take W's Hermitian completion at k and k + N, whose
+sum and difference (times e(sigma k / n)) give Z_k. With M_W = |X_0| + |X_N| +
+2 sum_(0<k<N) |X_k| (at most the sum over W's parts' moduli), the claim's form
+holds against M_W with
+
+    K_pack_c2r = 1 + sqrt(2) (K(N) - 1) + 2 r K(N),
+
+and every value held is at most K_h M_W + 23 n K_h eta, K_h = 2 (1 + u) K(N).
+
+*Proof.* |a_k| + |b_(N-k)| = |1 + i v| + |1 - i v| <= 2 sqrt(2) for v =
+e(sigma k / n) (b_(N-k) = 1 + i conj(v)), and X_0 and X_N enter Z_0 with
+moduli |1 + i| = |1 - i| = sqrt(2), so sum_k |Z_k| <= sqrt(2) M_W. The
+pre-processing, as for the real input (sum A and difference B of X_k and
+conj(X_(N-k)), B's product by i e(sigma k / n), their sum; or the two
+products and a sum), gives |Z'_k - Z_k| <= r (|A_k| + |B_k|) + h_k with
+|h_k| <= (5 (1 + u) + 1) sqrt(2) eta <= 10 eta (the twiddle has modulus 1,
+and nothing is halved), and sum_k (|A_k| + |B_k|) <= 2 M_W, each X_m (0 < m < N)
+entering A_m, B_m, A_(N-m), and B_(N-m) once and X_0 and X_N entering A_0 and
+B_0. So the transform's inputs lie within radii summing to 2 r M_W + 10 N eta
+of Z, whose mass is at most sqrt(2) M_W, and Lemma N (inputs not exactly
+known) gives |z'_j - z_j| <= (K(N) - 1) sqrt(2) M_W + K(N) (2 r M_W +
+10 N eta) + 14 sqrt(2) N K(N) eta. Each y'_m is a part of z'_j, so
+|y'_m - y_m| <= (K_pack_c2r - 1) M_W + 15 n K(N) eta. The scale and the
+absolute term as for the real input: K_pack_c2r >= sqrt(2) K(N) - (sqrt(2) -
+1), so 23 n K_pack_c2r S eta exceeds S 15 n K(N) eta + sqrt(2) n eta for
+n >= 2 (by at least 6.6 n eta). The held values: the transform's are at most K(N) (sqrt(2) + 2 r)
+M_W plus its absolute part, within K_h M_W + 23 n K_h eta; A, B, and Z' are
+smaller. []
+
+**Several axes.** An N-D transform y_k = s sum_j x_j e(sigma sum_a j_a k_a /
+n_a) over axes a = 1 .. d of sizes n_a (V = n_1 ... n_d) is computed axis by
+axis: each axis's transform runs on its lines, every line by one of the
+one-axis forms above (passes; and for a real input or real outputs, the real
+passes or the packed forms) without a scale, and the scale fct, the product
+of at most d stage factors fct_t, each |fct_t| <= 1, is applied in at most d
+stages, each between two axes or after the last. Each stage holds its factor
+within e_fct and rounds its product once: S_t = (1 + u)(1 + e_fct), and S =
+S_1 ... S_t.
+
+*Claim.* With K_a the one-axis factor of axis a's form and K = K_1 ... K_d,
+
+    |y'_k - y_k| <= |s| (K S - 1) M + (46 + 2d) V K S eta,
+
+and every value held is at most K_h M + (46 + 2d) V K_h eta in modulus, K_h
+the product of the axes' factors with a packed axis's K_h in place of its
+K_a. With inputs within radii summing to R, M + R takes M's place in K's
+terms, as in Lemma N.
+
+*Proof.* Each one-axis form obeys Lemma N's claim with fct = 1 and its own
+factor: with exact inputs, |Y' - Y| <= (K_a - 1) m + 23 n_a K_a eta for each
+line of mass m, and with inputs within radii summing to r, (K_a (m + r) - m) +
+23 n_a K_a eta (inputs not exactly known). Every value after the axes done so
+far is an exact partial transform over a class of the inputs (the lines
+through it), with unit-modulus coefficients, and an axis's lines combine
+disjoint classes. So if every value before axis a is within g m_v + A of its
+exact value, every value after it is within (K_a (1 + g) - 1) m_v + K_a n_a A
++ 23 n_a K_a eta: 1 + g grows by K_a, and A by K_a n_a plus 23 n_a K_a eta. A
+stage multiplies by fct_t' within (S_t - 1) of fct_t and adds at most
+sqrt(2) eta: in units of the scaled values, 1 + g grows by S_t and A by
+|fct_t| S_t <= S_t, plus sqrt(2) eta. Summing, a term added before axis a is
+multiplied by at most K_a n_a ... K_d n_d S, so A ends at most
+
+    23 K S eta sum_a n_a ... n_d + sqrt(2) eta d K V S <= (46 + 1.5 d) V K S eta,
+
+as an axis of length 1 has no passes and leaves its values exact, so it adds
+no term, and over the other axes sum_a n_a ... n_d <= 2V: in the order they
+run, the t-th of them has n_a ... n_d <= V / 2**(t - 1). 1 + g ends at most
+K S against the scaled mass |s| M. The values held are those of the one-axis
+forms, at most K_a times their inputs' bound, so at most K M plus the
+absolute part before the stages' scaling (|fct_t| <= 1). []
+
+With one axis and the scale after it this is looser than the claim above
+(no |s| on the absolute part), which is why one axis keeps the claim's form.
+
+**Other passes.** The proof uses two facts about a pass of radix f: the
+exact pass applies the butterfly (entries of modulus 1) to the twiddled
+values, and the pass's own roundings move each output from the butterfly of
+its computed inputs t' by at most phi_f sum_q |t'_q| plus an absolute part.
+So the claim holds for a pass computed any other way (a Bluestein pass,
+`fft.md`, Algorithms) whose own roundings move each output by at most
+phi_s sum_q |t'_q| + a_s: K takes phi_s in its product, and the absolute
+part 14 sqrt(2) n K eta becomes
+
+    A_end = K eta sum_s c_s f_s f_(s+1) ... f_m,   c_s = 3 sqrt(2) + a_s / ((1 + phi_s) f_s eta),
+
+the passes s = 1 .. m in the order they run (`fft.md`, Algorithms, The bound,
+takes the order that makes the sum largest), so |y'_k - y_k| <= |fct|
+((K S - 1) M + S A_end) + sqrt(2) eta. A
+butterfly's c_s is 7 sqrt(2) (a_s = 4 sqrt(2) f (1 + phi_f) eta), and
+sum_s f_s ... f_m <= 2n gives Lemma N's term back.
+
+*Proof.* In the induction, pass s adds (1 + phi_s) f_s 3 sqrt(2) eta (the
+twiddles' h through the butterfly and the pass's own roundings) and a_s to
+A, and the later passes multiply it by prod_(r > s) (1 + phi_r) T f_r, at
+most K / (1 + phi_s) times f_(s+1) ... f_m: K holds every (1 + phi_r) and
+m - 1 >= m - s factors T. []
+
+A pass may also fold its outputs' twiddles into its last product: a value v
+times one constant fl(c' tau') formed from c' and tau', each held within
+eta_tw of c and tau (|c| = |tau| = 1), and rounded once. That product is
+v c tau times at most (1 + eta_tw)**2 (1 + mu)**2 = T**2 in factors, with
+two h terms at most, as the two products v c' and then tau' would give, so
+the pass's bound with its last product followed by the next pass's twiddle
+product covers it.
+
+**Masses in the 2-norm.** Let nu_v = (|C_v| sum over j in C_v of
+|x_j|**2)**(1/2), so |z_v| <= m_v <= nu_v (Cauchy-Schwarz), and nu = nu of
+all n inputs = sqrt(n) ||x||_2. In every Cooley-Tukey ordering the classes a
+pass combines have equal sizes, so for a group z_0 .. z_(f-1) giving Y_l,
+sum_q nu_q <= nu_l (Cauchy-Schwarz) and (f sum_q nu_q**2)**(1/2) = nu_l.
+
+*Claim.* If each pass s moves each output from the butterfly of its computed
+inputs by at most phi_s sum_q |t'_q| + a_s, or by at most
+phi_s sqrt(f_s) (sum_q |t'_q|**2)**(1/2) + a_s (the 2-norm form), then
+
+    |y'_k - y_k| <= |fct| ((K S - 1) nu + S A_end) + sqrt(2) eta,
+
+K = prod_s (1 + phi_s) T**(m - 1) and A_end as in Other passes.
+
+*Proof.* Lemma N's induction with nu_v for m_v: let |z'_v - z_v| <= g nu_v +
+A. The twiddled values obey |t'_q - tau z_q| <= (T (1 + g) - 1) nu_q + T A +
+3 sqrt(2) eta as before, since |z'_q| <= (1 + g) nu_q + A. The exact
+butterfly moves these errors by at most their sum, at most (T (1 + g) - 1)
+nu_l + f (T A + 3 sqrt(2) eta). The pass's own roundings: sum_q |t'_q| <=
+T (1 + g) sum_q nu_q + f (T A + 3 sqrt(2) eta), and sqrt(f) (sum_q
+|t'_q|**2)**(1/2) <= T (1 + g) (f sum_q nu_q**2)**(1/2) + f (T A +
+3 sqrt(2) eta) (Minkowski), each at most T (1 + g) nu_l + f (T A +
+3 sqrt(2) eta). So |Y'_l - Y_l| <= ((1 + phi_s) T (1 + g) - 1) nu_l +
+(1 + phi_s) f (T A + 3 sqrt(2) eta) + a_s: Lemma N's step with nu for m.
+The scale as in Lemma N's proof, with |Y_k| <= M <= nu. []
+
+A butterfly's phi_f serves in both forms. The first form holds in both
+claims (against M, and against nu); the 2-norm form only against nu. As M <=
+nu, a plan of butterflies alone is bounded better by Lemma N's claim.
+
+*Inputs not exactly known.* The stored inputs x~ have nu~ <= nu + sqrt(n)
+R_2, R_2 = (sum_j r_j**2)**(1/2), and their transform is within |fct| R of y,
+so |y'_k - y_k| <= |fct| ((K S - 1) (nu + sqrt(n) R_2) + R + S A_end) +
+sqrt(2) eta.
+
+*Packed real forms.* The real-input form's proof holds with
+nu_z = sqrt(N) ||z||_2 = nu / sqrt(2) for M: |Z_k| <= nu_z, and the length-N
+transform is within (K(N) - 1) nu_z + a of Z by this claim, so the form obeys
+its claim with nu / sqrt(2) for M, K(N) this claim's. The real-output form:
+with omega the 2-norm of W's Hermitian completion and nu_W = sqrt(n) omega,
+|a_k|**2 + |b_k|**2 = 4 gives ||Z||_2 <= 2 omega (Cauchy-Schwarz, and
+sum_(k<N) (|X_k|**2 + |X_(N-k)|**2) = omega**2), so nu_Z <= sqrt(2) nu_W. The
+pre-processing's radii r (|A_k| + |B_k|) + h_k have 2-norm at most
+2 sqrt(2) r omega + 10 sqrt(N) eta (|A_k| + |B_k| <= 2 (|X_k| + |X_(N-k)|))
+and sum at most sqrt(N) times that. So, as inputs not exactly known,
+|z'_j - z_j| <= (K(N) - 1) (sqrt(2) + 2 r) nu_W + 2 r nu_W + absolute part =
+(K_pack_c2r - 1) nu_W + absolute part, the absolute part as in its proof.
+
+*Several axes.* The induction of Several axes holds with nu for M: a line's
+inputs are values over classes of equal size, and their sum of moduli and
+sqrt(n_a) times their 2-norm are both at most (1 + g) nu_out + n_a A, nu_out
+the nu of the line's outputs' class. So each axis may take its one-axis
+factor in either form (against M, or against nu), the smaller. In both
+claims an axis whose plan has other passes adds its own absolute part A_a
+in place of 23 n_a K_a eta, so the absolute part becomes
+S sum_a A_a K_(a+1) n_(a+1) ... K_d n_d + 1.5 d V K S eta (a term added at
+axis a is multiplied by at most K_b n_b for each axis b after it, and S),
+the axes in the order they run (`fft.md`, Algorithms, The bound, takes the
+order that makes the sum largest).
+
+**The error's 2-norm.** For a plan of butterflies, the computed outputs
+before the scale are Y' = Y + e + b with
+
+    ||e||_2 <= (K^(2) - 1) ||Y||_2,   |b_k| <= 14 sqrt(2) n K eta,   K^(2) = prod_s (1 + sqrt(f_s) phi_(f_s)) T**(m - 1),
+
+and ||Y||_2 = sqrt(n) ||x||_2.
+
+*Proof.* By induction over the passes, with the computed values z' = z + e +
+b, ||e||_2 <= g ||z||_2 over all n values and |b_v| <= A each; each pass
+multiplies the exact values' 2-norm by sqrt(f) (a butterfly is sqrt(f)
+times a unitary map; the twiddles have modulus 1). The twiddled values:
+t' - tau z = tau e + ((tau' - tau) + tau' d) (z + e) + [tau b + ((tau' - tau)
++ tau' d) b + h], with |tau' (1 + d) - tau| <= T - 1: the first part has
+2-norm at most (T (1 + g) - 1) ||z||_2, the bracket is at most T A +
+3 sqrt(2) eta each. The exact butterfly maps the first part to 2-norm
+sqrt(f) times as much, at most (T (1 + g) - 1) ||Y||_2, and the bracket to
+at most f (T A + 3 sqrt(2) eta) each. A butterfly's own roundings: its part
+from the values tau z + (the first part), phi_f times their sum over the
+group, at most phi_f sqrt(f) times their 2-norm over the group, is for the f
+outputs of the group at most f phi_f times that 2-norm, so over all groups
+at most f phi_f T (1 + g) ||z||_2 = sqrt(f) phi_f T (1 + g) ||Y||_2; its
+part from the brackets, and its h terms, are Lemma N's (each output's
+rounding error splits into two parts in proportion to its bound's two
+parts, the first joining e and the second b). So 1 + g grows by
+(1 + sqrt(f) phi_f) T per pass (by 1 + sqrt(f) phi_f where it has no
+twiddles), and A as in Lemma N. []
 
 ## Lemma 3: the final rounding and the bounds
 
@@ -889,6 +1255,17 @@ j modulo 4, and cos' = -sin at the even ones, where cos is 1 or -1. Between
 consecutive critical points each is monotone, so on [lo, hi] its extremes
 lie at lo, at hi or at a critical point inside, and every critical point
 x = j pi / 2 inside has j = 2x / pi in [u_lo, u_hi]. []
+
+A fraction of a turn: for integers N >= 1 and 0 <= k < N, `cos_sin_turn(k, N,
+p)` (`fft.c`) encloses cos(2 pi k / N) and sin(2 pi k / N). With k' = N - k
+where 2k > N, cos is unchanged and sin changes sign, both exactly, so the
+angle t = 2 pi k' / N lies in [0, pi]. Where 12 k' is a multiple of N (t a
+multiple of pi / 6), each part that is rational (Niven: 0, +-1/2 or +-1, as
+cos and sin take at those angles) is set exactly, by the angle's table.
+Every other part is `cos_sin_range` over [2 k' pi_lo / N, 2 k' pi_hi / N],
+the products and the division rounded outward, with Lemma M's pi_lo <= pi <=
+pi_hi at p + 8 bits, so the interval contains t and the enclosure contains the
+part. []
 
 ### Lemma Y: log
 

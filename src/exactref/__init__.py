@@ -8,7 +8,8 @@ JAX), without needing NumPy.
 
 Operations live under their category, such as
 ``exactref.linalg.products.matmul``, with top-level shortcuts such as
-``exactref.matmul``. Each returns a ``Result``: ``rounded`` (the exact answer
+``exactref.matmul`` (the Fourier transforms under ``exactref.fft``, such as
+``exactref.fft.fft``). Each returns a ``Result``: ``rounded`` (the exact answer
 rounded once to the output format), ``exact`` (certified enclosures of the
 exact answer) and ``tolerance()`` (a proven bound on how far a correct
 implementation's output can be from ``rounded`` on those inputs). Named
@@ -18,7 +19,7 @@ array, and ``any_of`` covers an implementation that computes one of several
 expressions.
 """
 
-from . import arithmetic, linalg, nn, reduction
+from . import arithmetic, fft, linalg, nn, reduction
 from .accumulation import MMAStep
 from .algorithm import Algorithm, ErrorModel
 from .array import Array, MutableArray
@@ -95,6 +96,7 @@ __all__ = [
     "ErrorModel",
     "MMAStep",
     "arithmetic",
+    "fft",
     "linalg",
     "nn",
     "reduction",

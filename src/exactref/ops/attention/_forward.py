@@ -120,11 +120,11 @@ def scaled_dot_product_attention(
     rounding, materialized probabilities, casting the weights to the input
     dtype before the value product (FlashAttention does this for bf16 and
     fp16), online-softmax rescaling, or a reciprocal of the row sum; named
-    algorithms (``AttentionAlgorithm``) budget all of these except
-    materialized probabilities (P normalized and rounded before the product
-    with V, as PyTorch's math path does), which no tolerance budgets.
-    Pre-scaling Q and K changes the inputs: a consumer that wants it passes
-    the pre-scaled values with ``scale=1``. An implementation that adds such roundings can exceed
+    algorithms (``AttentionAlgorithm``) budget all of these, materialized
+    probabilities (P normalized and rounded before the product with V, as
+    PyTorch's math path does) with ``probabilities``. Pre-scaling Q and K
+    changes the inputs: a consumer that wants it passes the pre-scaled
+    values with ``scale=1``. An implementation that adds such roundings can exceed
     the tolerance.
 
     Every input, the mask included, may also be an earlier result, as

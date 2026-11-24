@@ -111,8 +111,12 @@ def _matmul_backward(A, B, grad, *, dtype: Format | str | None = None, rounding:
     ``exact``, ``tolerance()`` and ``normal()`` are that matmul's. PyTorch
     folds the same way except when both operands keep batch dimensions that
     broadcast against each other; then it rounds each batch's product to the
-    dtype before summing the copies, an extra rounding this tolerance does
-    not budget. ``grad`` must have the output's shape and the inputs' dtype.
+    dtype before summing the copies. That extra rounding is the chain
+    ``sum(matmul(A^H, grad), axes, keepdims=True)`` for ``grad_B`` (and
+    ``sum(matmul(grad, B^H), axes, keepdims=True)`` for ``grad_A``), ``axes``
+    the batch dimensions along which the operand was broadcast and ``A^H``
+    formed exactly by the caller; its tolerance bounds PyTorch's gradient.
+    ``grad`` must have the output's shape and the inputs' dtype.
     ``A``, ``B`` and ``grad`` may also be earlier results.
     """
     A, B = _operands(A, B)

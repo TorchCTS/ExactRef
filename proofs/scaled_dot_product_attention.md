@@ -278,8 +278,8 @@ skipping the masked ones, is covered by `standard="any_order"`. Not covered: rou
 done elsewhere, such as rounding the mask separately, materializing the
 probabilities, casting the weights to the input format before the value product
 (FlashAttention does this for bf16 and fp16), rescaling in an online softmax, or
-a reciprocal of the row sum (named algorithms cover all but materializing the
-probabilities, `attention_algorithms.md`). Pre-scaling Q and K changes the inputs; a consumer
+a reciprocal of the row sum (named algorithms cover all of these, materialized
+probabilities with `probabilities`, `attention_algorithms.md`). Pre-scaling Q and K changes the inputs; a consumer
 that wants it passes the pre-scaled values with scale 1.
 
 **Claim.** For each output element, `tolerance()` is at least |output - ref| for

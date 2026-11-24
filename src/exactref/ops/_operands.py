@@ -126,16 +126,17 @@ class Operand:
 
         return Operand(values(self.array), None if source is None else mapped_bounds, None if normal is None else mapped_normal)
 
-def grad_operand(op: str, grad, shape: tuple, fmt) -> Operand:
+def grad_operand(op: str, grad, shape: tuple, fmt, kind: str | None = None) -> Operand:
     """A backward's output gradient ``grad`` as an operand, for inputs of format ``fmt``: the
-    inputs must be floating-point or complex, and ``grad`` of their kind with ``shape``."""
+    inputs must be floating-point or complex, and ``grad`` of the output's kind (``kind``, by
+    default the inputs') with ``shape``."""
     if fmt.kind not in ("float", "complex"):
         raise TypeError(f"{op} backward needs floating-point or complex inputs, got {fmt.name}")
     G = operand(grad)
     if G.array.shape != shape:
         raise ValueError(f"grad must have the output's shape {shape}, got {G.array.shape}")
-    if G.array.dtype.kind != fmt.kind:
-        raise TypeError(f"grad must be of the inputs' kind, got {G.array.dtype.name}")
+    if G.array.dtype.kind != (kind or fmt.kind):
+        raise TypeError(f"grad must be of the output's kind, got {G.array.dtype.name}")
     return G
 
 

@@ -64,6 +64,17 @@ class AttentionAlgorithm(Algorithm):
       format.
     - ``bias``: float-mask values rounded to this format before they are added
       (a kernel computing ALiBi biases in lower precision).
+    - ``probabilities``: the forward forms each probability, the weight
+      divided by the row sum (or times its reciprocal with ``reciprocal``),
+      rounds it in the compute format (and to ``weights`` if given), and
+      then sums the probabilities times the values, with no division after:
+      PyTorch's math path, which computes ``softmax`` and then its product
+      with the values, with ``reciprocal`` on the CPU (its softmax multiplies
+      by the row sum's reciprocal) and without it on CUDA. That path computes
+      half-precision inputs in float32 (``compute="float32"``) and pre-scales
+      Q and K by the square root of the scale (pass the pre-scaled values
+      with scale 1). Not with ``online_softmax`` (or ``split_kv``); the
+      backward is unchanged, as its model already forms and rounds P.
     - ``reciprocal``: normalization by multiplying with the row sum's
       reciprocal, rounded once, instead of dividing: for the output, and for
       the backward's probabilities (PyTorch's CPU softmax and its CPU flash
@@ -156,6 +167,7 @@ class AttentionAlgorithm(Algorithm):
         grouped_heads: bool = False,
         split_kv: int | None = None,
         fast_log: bool = False,
+        probabilities: bool = False,
     ) -> None:
         if block_size is not None and type(block_size) is not int:
             raise TypeError("block_size must be an int")
@@ -169,6 +181,8 @@ class AttentionAlgorithm(Algorithm):
             raise ValueError("split_kv must be positive")
         if split_kv is not None and not online_softmax:
             raise ValueError("split_kv needs online_softmax: each split is an online softmax")
+        if probabilities and online_softmax:
+            raise ValueError("probabilities does not combine with online_softmax: an online softmax never forms P before the value sums")
         if backward_blocks is not None:
             if not isinstance(backward_blocks, (tuple, list)) or any(type(b) is not int for b in backward_blocks):
                 raise TypeError("backward_blocks must be (query_block, key_block), two ints")
@@ -190,7 +204,7 @@ class AttentionAlgorithm(Algorithm):
         if rounded_p and formats["weights"] is None:
             raise ValueError("rounded_p needs weights: dS is formed from P rounded to that format")
         self.methods = Methods(online_softmax, block_size, exp2, formats["weights"], formats["bias"], bool(reciprocal), backward_blocks, mma,
-                               bool(scale_ds), bool(rounded_p), bool(grouped_heads), split_kv, bool(fast_log))
+                               bool(scale_ds), bool(rounded_p), bool(grouped_heads), split_kv, bool(fast_log), bool(probabilities))
         self.accumulate: FloatFormat | None = formats["accumulate"]
         weights, accumulation, bias = formats["weights"], formats["accumulate"], formats["bias"]
         # (name part, description) of each method in use, in order; a method not in use is falsy and dropped
@@ -201,6 +215,7 @@ class AttentionAlgorithm(Algorithm):
             weights is not None and (f"weights_{weights.name}", f"weights rounded to {weights.name}"),
             accumulation is not None and (f"accumulate_{accumulation.name}", f"accumulation in {accumulation.name}"),
             bias is not None and (f"bias_{bias.name}", f"mask values rounded to {bias.name}"),
+            probabilities and ("probabilities", "probabilities normalized and rounded before the value product"),
             reciprocal and ("reciprocal", "normalization by a rounded reciprocal"),
             backward_blocks is not None and ("backward_blocks{}x{}".format(*backward_blocks),
                                              "backward sums carried in the output format over blocks of {} queries and {} keys".format(*backward_blocks)),
@@ -247,6 +262,9 @@ class AttentionAlgorithm(Algorithm):
                 settings[path] = RoundTo(fmt, ulps=c)
         if m.reciprocal:
             settings["reciprocal" if op == "scaled_dot_product_attention" else "softmax.reciprocal"] = RoundTo(fmt)
+        if m.probabilities and op == "scaled_dot_product_attention":  # P rounded before the value product; no normalize after
+            settings["softmax.probabilities"] = RoundTo(fmt)
+            del settings["normalize"]
         if m.scale_ds and op != "scaled_dot_product_attention":
             settings["scale_ds"] = RoundTo(fmt)
         if self.exp_ulps is not None and op == "scaled_dot_product_attention":  # the forward's own exponentials only
