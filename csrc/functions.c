@@ -848,3 +848,155 @@ int log_end(dyad *r, const dyad *x, int64_t p, int up) {
     big_free(&e);
     return rc;
 }
+
+/* Lemma K, step 1: a bound of atan c for a dyadic 0 <= c <= 1, from below (!up) or above (up): three halvings
+   t -> t / (1 + sqrt(1 + t**2)) where c >= 1/8, then the alternating series of t < 1/8 in fixed point at
+   G = w + 8 - top(t) fractional bits, through the first term below one unit, and one unit for the rest. */
+static int atan_core(dyad *out, const dyad *c, int64_t p, int64_t w, int up) {
+    if (!dyad_sign(c)) return dyad_set_si(out, 0, 0);
+    int64_t top = c->e + big_bits(&c->m);
+    dyad t, u, v, one;
+    bigint l, h, qlo, qhi, lower, upper, tl, th, unit;
+    bigint *bigs[] = {&l, &h, &qlo, &qhi, &lower, &upper, &tl, &th, &unit};
+    dyad_init(&t);
+    dyad_init(&u);
+    dyad_init(&v);
+    dyad_init(&one);
+    for (size_t i = 0; i < sizeof bigs / sizeof *bigs; i++) big_init(bigs[i]);
+    int rc = 0, k = 0;
+    if (top <= -(p + 4)) {
+        /* atan c between c - c**3 / 3 and c, and c**2 / 3 < 2**-(2p + 8) */
+        if (up) {
+            rc = dyad_copy(out, c);
+        } else if (!(rc = dyad_neg(&t, c)) && !(rc = dyad_shift(&t, -(2 * p + 8))) && !(rc = dyad_add_exact(&t, c, &t))) {
+            rc = dyad_rnd(out, &t, w, 0);
+        }
+        goto done;
+    }
+    if ((rc = dyad_copy(&t, c)) || (rc = dyad_set_si(&one, 1, 0))) goto done;
+    if (top >= -2) {
+        /* c >= 1/8: the denominator rounded against the bound's side, the quotient toward it */
+        k = 3;
+        for (int step = 0; !rc && step < 3; step++) {
+            if ((rc = dyad_mul(&u, &t, &t, w, !up)) || (rc = dyad_add(&v, &one, &u, w, !up)) || (rc = dyad_sqrt(&u, &v, w, !up)) ||
+                (rc = dyad_add(&v, &one, &u, w, !up)) || (rc = dyad_div(&u, &t, &v, w, up)))
+                break;
+            rc = dyad_copy(&t, &u);
+        }
+        if (!rc && t.e + big_bits(&t.m) > -3) rc = EXACTREF_INTERNAL; /* the lemma has t < 1/8 here */
+        if (rc) goto done;
+    }
+    {
+        int64_t G = w + 8 - (t.e + big_bits(&t.m));
+        if ((rc = dyad_to_fixed(&l, &t, G, 0)) || (rc = dyad_to_fixed(&h, &t, G, 1)) || (rc = big_mul(&qlo, &l, &l)) || (rc = big_shr(&qlo, &qlo, G, 0)) ||
+            (rc = big_mul(&qhi, &h, &h)) || (rc = big_shr(&qhi, &qhi, G, 1)) || (rc = big_copy(&lower, &l)) || (rc = big_copy(&upper, &h)) ||
+            (rc = big_set_word(&unit, 1, 0)))
+            goto done;
+        for (int64_t j = 1; !rc; j++) {
+            if (j > G + 2) { /* the lemma ends the terms by j = w / 6 + 3 */
+                rc = EXACTREF_INTERNAL;
+                break;
+            }
+            uint64_t odd = (uint64_t)(2 * j + 1);
+            if ((rc = big_mul(&l, &l, &qlo)) || (rc = big_shr(&l, &l, G, 0)) || (rc = big_mul(&h, &h, &qhi)) || (rc = big_shr(&h, &h, G, 1))) break;
+            if (!h.n || (h.n == 1 && h.w[0] <= odd)) break; /* h_j <= 2j + 1: the term left out is at most one unit */
+            if ((rc = big_div_word(&tl, &l, odd, 0)) || (rc = big_div_word(&th, &h, odd, 1))) break;
+            int minus = j % 2 != 0;
+            if ((rc = add_signed(&lower, minus ? &th : &tl, minus))) break;
+            rc = add_signed(&upper, minus ? &tl : &th, minus);
+        }
+        if (!rc) rc = up ? add_signed(&upper, &unit, 0) : add_signed(&lower, &unit, 1);
+        if (!rc) rc = dyad_from_big(out, up ? &upper : &lower, k - G);
+    }
+done:
+    dyad_free(&t);
+    dyad_free(&u);
+    dyad_free(&v);
+    dyad_free(&one);
+    for (size_t i = 0; i < sizeof bigs / sizeof *bigs; i++) big_free(bigs[i]);
+    return rc;
+}
+
+/* Lemma K: atan2(b, a) in [lo, hi], at most p bits each, for dyadics a and b that are not both zero. The angle of a
+   negative b is that of |b| negated; a caller that holds b = -0 negates the two ends itself. */
+int atan2_bounds(dyad *lo, dyad *hi, const dyad *b, const dyad *a, int64_t p) {
+    int sa = dyad_sign(a), sb = dyad_sign(b), rc;
+    if (!sa && !sb) return EXACTREF_INTERNAL;
+    if (!sb && sa > 0) {
+        if ((rc = dyad_set_si(lo, 0, 0))) return rc;
+        return dyad_set_si(hi, 0, 0);
+    }
+    int64_t w = p + 16 + word_bits((uint64_t)p);
+    dyad ax, bx, q[2], c[2], pl, ph, t[2], u;
+    dyad *all[] = {&ax, &bx, &q[0], &q[1], &c[0], &c[1], &pl, &ph, &t[0], &t[1], &u};
+    for (size_t i = 0; i < sizeof all / sizeof *all; i++) dyad_init(all[i]);
+    if ((rc = dyad_abs(&ax, a)) || (rc = dyad_abs(&bx, b))) goto done;
+    int steep = dyad_cmp(&bx, &ax) > 0; /* |b| > |a|: the angle from the vertical */
+    const dyad *x = steep ? &ax : &bx, *y = steep ? &bx : &ax;
+    if (dyad_sign(x)) {
+        if ((rc = dyad_div(&q[0], x, y, w, 0)) || (rc = dyad_div(&q[1], x, y, w, 1))) goto done;
+    }
+    if ((rc = atan_core(&c[0], &q[0], p, w, 0)) || (rc = atan_core(&c[1], &q[1], p, w, 1))) goto done;
+    if ((steep || sa < 0) && (rc = pi_bounds(&pl, &ph, w))) goto done;
+    if (steep) {
+        /* pi / 2 - atan(|a| / |b|) */
+        for (int side = 0; side < 2; side++) {
+            if ((rc = dyad_copy(&u, side ? &ph : &pl)) || (rc = dyad_shift(&u, -1)) || (rc = dyad_neg(&t[side], &c[!side])) ||
+                (rc = dyad_add_exact(&t[side], &u, &t[side])))
+                goto done;
+        }
+    } else if ((rc = dyad_copy(&t[0], &c[0])) || (rc = dyad_copy(&t[1], &c[1]))) {
+        goto done;
+    }
+    if (sa < 0) {
+        /* pi - the angle from the positive axis */
+        if ((rc = dyad_neg(&u, &t[1])) || (rc = dyad_add_exact(&c[0], &pl, &u)) || (rc = dyad_neg(&u, &t[0])) || (rc = dyad_add_exact(&c[1], &ph, &u)) ||
+            (rc = dyad_copy(&t[0], &c[0])) || (rc = dyad_copy(&t[1], &c[1])))
+            goto done;
+    }
+    if (sb < 0) {
+        if ((rc = dyad_neg(&u, &t[1])) || (rc = dyad_neg(&t[1], &t[0])) || (rc = dyad_copy(&t[0], &u))) goto done;
+    }
+    if (!(rc = dyad_rnd(lo, &t[0], p, 0))) rc = dyad_rnd(hi, &t[1], p, 1);
+done:
+    for (size_t i = 0; i < sizeof all / sizeof *all; i++) dyad_free(all[i]);
+    return rc;
+}
+
+/* Lemma K over a box: atan2(b, a) for a in [a_lo, a_hi], which keeps one sign, and b in [b_lo, b_hi] with
+   b_lo >= 0. A box that holds the origin gets its quadrant's whole range; any other the hull of its corners'. */
+int atan2_range(dyad *lo, dyad *hi, const dyad *a_lo, const dyad *a_hi, const dyad *b_lo, const dyad *b_hi, int64_t p) {
+    int rc;
+    if (!dyad_sign(b_lo) && dyad_sign(a_lo) <= 0 && dyad_sign(a_hi) >= 0) {
+        dyad pl, ph;
+        dyad_init(&pl);
+        dyad_init(&ph);
+        if (!(rc = pi_bounds(&pl, &ph, p))) {
+            if (dyad_sign(a_lo) < 0) {
+                /* a <= 0: [pi / 2, pi] */
+                if (!(rc = dyad_copy(lo, &pl)) && !(rc = dyad_shift(lo, -1))) rc = dyad_copy(hi, &ph);
+            } else if (!(rc = dyad_set_si(lo, 0, 0)) && !(rc = dyad_copy(hi, &ph))) {
+                rc = dyad_shift(hi, -1);
+            }
+        }
+        dyad_free(&pl);
+        dyad_free(&ph);
+        return rc;
+    }
+    dyad l, h;
+    dyad_init(&l);
+    dyad_init(&h);
+    int first = 1, wide_a = dyad_cmp(a_lo, a_hi) != 0, wide_b = dyad_cmp(b_lo, b_hi) != 0;
+    rc = 0;
+    for (int ia = 0; !rc && ia < 1 + wide_a; ia++) {
+        for (int ib = 0; !rc && ib < 1 + wide_b; ib++) {
+            if ((rc = atan2_bounds(&l, &h, ib ? b_hi : b_lo, ia ? a_hi : a_lo, p))) break;
+            if (first || dyad_cmp(&l, lo) < 0) rc = dyad_copy(lo, &l);
+            if (!rc && (first || dyad_cmp(&h, hi) > 0)) rc = dyad_copy(hi, &h);
+            first = 0;
+        }
+    }
+    dyad_free(&l);
+    dyad_free(&h);
+    return rc;
+}

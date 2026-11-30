@@ -405,7 +405,7 @@ int operand_parts(operand *re, operand *im, const operand *b, int coefficients) 
     return 0;
 }
 
-/* Arrays' elements as Python scalars and as truth values (array.py's Array.scalars, all and any). */
+/* Arrays' elements as Python scalars and as truth values (_array.py's Array.scalars, all and any). */
 
 /* The bits of part i of the parts at data, in p's format (at most 64 bits) and the given byte order. */
 uint64_t part_bits(const partfmt *p, const unsigned char *data, size_t i, int big_endian) {

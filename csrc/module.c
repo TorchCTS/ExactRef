@@ -435,6 +435,44 @@ static PyObject *py_cos_sin_range(PyObject *self, PyObject *args) {
     return out;
 }
 
+/* atan2(b, a, p), or with six arguments atan2 over the box a_lo .. a_hi, b_lo .. b_hi (b_lo >= 0): (lo, hi). */
+static PyObject *py_atan2(PyObject *self, PyObject *args) {
+    PyObject *o[4] = {NULL, NULL, NULL, NULL};
+    long long p;
+    int box;
+    (void)self;
+    if (PyTuple_Size(args) == 3) {
+        box = 0;
+        if (!PyArg_ParseTuple(args, "OOL", &o[0], &o[1], &p)) return NULL;
+    } else {
+        box = 1;
+        if (!PyArg_ParseTuple(args, "OOOOL", &o[0], &o[1], &o[2], &o[3], &p)) return NULL;
+    }
+    dyad x[4], lo, hi;
+    for (int k = 0; k < 4; k++) dyad_init(&x[k]);
+    dyad_init(&lo);
+    dyad_init(&hi);
+    PyObject *out = NULL;
+    int bad = 0;
+    for (int k = 0; !bad && k < (box ? 4 : 2); k++) bad = dyad_load(o[k], &x[k]);
+    if (bad > 0) {
+        PyErr_SetString(PyExc_OverflowError, "atan2 of a dyadic with an exponent beyond 2**61");
+    } else if (!bad) {
+        int rc;
+        if (!box) {
+            rc = !dyad_sign(&x[0]) && !dyad_sign(&x[1]) ? EXACTREF_DOMAIN : atan2_bounds(&lo, &hi, &x[0], &x[1], p);
+        } else {
+            int ok = dyad_cmp(&x[0], &x[1]) <= 0 && dyad_cmp(&x[2], &x[3]) <= 0 && dyad_sign(&x[2]) >= 0 && (dyad_sign(&x[0]) >= 0 || dyad_sign(&x[1]) <= 0);
+            rc = ok ? atan2_range(&lo, &hi, &x[0], &x[1], &x[2], &x[3], p) : EXACTREF_DOMAIN;
+        }
+        out = pair_of_dyads(&lo, &hi, rc);
+    }
+    for (int k = 0; k < 4; k++) dyad_free(&x[k]);
+    dyad_free(&lo);
+    dyad_free(&hi);
+    return out;
+}
+
 /* An exponent as a 64-bit integer, clamped to [-EXP_CROSS, EXP_CROSS]: a format's encodings and
    roundings need no more, since every format lies within 2**+-EXACT_LIMIT and a significand has
    far fewer than 2**60 bits. -1 with a Python error on failure. */
@@ -903,10 +941,11 @@ static PyObject *bounds_store(const bigint *tol, const bigint *low, const bigint
 
 static PyObject *py_final_bounds(PyObject *self, PyObject *args) {
     PyObject *layout, *f64_layout, *lo_obj, *hi_obj, *ref_obj;
-    int rnd, ovf, possible;
-    long long w;
+    int rnd, ovf, possible, flush;
+    long long w, compute_emin;
     (void)self;
-    if (!PyArg_ParseTuple(args, "OOiiOOOLi", &layout, &f64_layout, &rnd, &ovf, &lo_obj, &hi_obj, &ref_obj, &w, &possible)) return NULL;
+    if (!PyArg_ParseTuple(args, "OOiipLOOOLi", &layout, &f64_layout, &rnd, &ovf, &flush, &compute_emin, &lo_obj, &hi_obj, &ref_obj, &w, &possible))
+        return NULL;
     floatfmt f, f64;
     bigint nan[2], f64_nan[2], ref, tol, low, high;
     dyad lo, hi;
@@ -918,7 +957,7 @@ static PyObject *py_final_bounds(PyObject *self, PyObject *args) {
     int bounded = lo_obj != Py_None;
     if (!layout_load(layout, &f, nan) && !layout_load(f64_layout, &f64, f64_nan) && !int_load(ref_obj, &ref) &&
         (!bounded || (!dyad_load_clamped(lo_obj, &lo) && !dyad_load_clamped(hi_obj, &hi)))) {
-        int flags, rc = final_bounds(&tol, &low, &high, &flags, &f, &f64, rnd, ovf, bounded ? &lo : NULL, bounded ? &hi : NULL, &ref, w, possible);
+        int flags, rc = final_bounds(&tol, &low, &high, &flags, &f, &f64, rnd, ovf, flush, compute_emin, bounded ? &lo : NULL, bounded ? &hi : NULL, &ref, w, possible);
         out = bounds_store(&tol, &low, &high, flags, rc);
     }
     for (size_t i = 0; i < sizeof bigs / sizeof *bigs; i++) big_free(bigs[i]);
@@ -1171,6 +1210,7 @@ static PyObject *py_radius_packed(PyObject *self, PyObject *args) {
     b->x.values_big = values_big;
     b->x.radii_big = radii_big;
     b->x.has_emin = emin_obj != Py_None;
+    if (b->x.has_emin) b->x.emin = part_flush_emin(&b->x.p, b->x.emin); /* the values' read threshold */
     if (!(b->vv = PyBytes_FromStringAndSize(NULL, (Py_ssize_t)(16 * part))) || !(b->vr = PyBytes_FromStringAndSize(NULL, (Py_ssize_t)(16 * part))) ||
         !(b->unb = PyBytes_FromStringAndSize(NULL, (Py_ssize_t)part)) || !(b->keep = PyTuple_Pack(2, values, radii)))
         goto done;
@@ -1337,6 +1377,58 @@ static PyObject *py_recode(PyObject *self, PyObject *args) {
     return out;
 }
 
+/* flush_emin(layout, compute_emin): the exponent of a format's flush threshold under a compute format (operands.c). */
+static PyObject *py_flush_emin(PyObject *self, PyObject *args) {
+    PyObject *layout, *emin_obj;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "OO", &layout, &emin_obj)) return NULL;
+    partfmt p;
+    bigint nan[2];
+    big_init(&nan[0]);
+    big_init(&nan[1]);
+    int64_t emin = 0;
+    PyObject *out = NULL;
+    if (!exp_load(emin_obj, &emin) && !partfmt_load(layout, &p, nan)) out = PyLong_FromLongLong((long long)part_flush_emin(&p, emin));
+    big_free(&nan[0]);
+    big_free(&nan[1]);
+    return out;
+}
+
+/* flush_parts(data, big_endian, layout, emin): the parts with those below 2**emin as zeros of their sign (little-endian). */
+static PyObject *py_flush_parts(PyObject *self, PyObject *args) {
+    PyObject *data, *layout, *emin_obj;
+    int big_endian;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "SpOO", &data, &big_endian, &layout, &emin_obj)) return NULL;
+    partfmt p;
+    bigint nan[2];
+    value x;
+    big_init(&nan[0]);
+    big_init(&nan[1]);
+    value_init(&x);
+    PyObject *out = NULL;
+    const unsigned char *src;
+    Py_ssize_t len;
+    int64_t emin = 0;
+    if (!exp_load(emin_obj, &emin) && !partfmt_load(layout, &p, nan) && !data_load(data, &src, &len)) {
+        size_t size = part_size(&p), parts = (size_t)len / size;
+        if ((out = PyBytes_FromStringAndSize(NULL, (Py_ssize_t)(parts * size)))) {
+            unsigned char *dst = (unsigned char *)PyBytes_AsString(out); /* a new object: still ours to fill */
+            int rc = 0;
+            for (size_t k = 0; !rc && k < parts; k++)
+                if (!(rc = part_read(&x, &p, src, k, big_endian)) && !(rc = value_flush(&x, !p.is_int, emin))) rc = part_write(dst, k, &p, &x);
+            if (rc) {
+                Py_CLEAR(out);
+                error(rc);
+            }
+        }
+    }
+    big_free(&nan[0]);
+    big_free(&nan[1]);
+    value_free(&x);
+    return out;
+}
+
 /* Whether a C double is binary64 stored as a uint64_t holding its encoding: then memcpy makes a float64 encoding its
    double, the float struct.unpack("<d") reads from it (FloatValue.__float__). */
 static int binary64_doubles(void) {
@@ -1465,11 +1557,12 @@ static PyObject *py_binary_holding(PyObject *self, PyObject *args) {
 }
 
 static PyObject *py_radius_parts(PyObject *self, PyObject *args) {
-    PyObject *layout, *values, *radii, *emin_obj, *f64_layout;
+    PyObject *layout, *values, *radii, *emin_obj, *f64_layout, *exact_obj = Py_None;
     int values_big, radii_big;
     Py_ssize_t start, count;
     (void)self;
-    if (!PyArg_ParseTuple(args, "OSpOSpnnO", &layout, &values, &values_big, &f64_layout, &radii, &radii_big, &start, &count, &emin_obj)) return NULL;
+    if (!PyArg_ParseTuple(args, "OSpOSpnnO|O", &layout, &values, &values_big, &f64_layout, &radii, &radii_big, &start, &count, &emin_obj, &exact_obj))
+        return NULL;
     partfmt p, f64;
     bigint nan[2], f64_nan[2], bits;
     value x, r;
@@ -1483,16 +1576,22 @@ static PyObject *py_radius_parts(PyObject *self, PyObject *args) {
     PyObject *out = NULL;
     const unsigned char *vd, *rd;
     Py_ssize_t vlen, rlen;
-    int64_t emin = 0;
-    if ((emin_obj == Py_None || !exp_load(emin_obj, &emin)) && !partfmt_load(layout, &p, nan) && !partfmt_load(f64_layout, &f64, f64_nan) &&
-        !data_load(values, &vd, &vlen) && !data_load(radii, &rd, &rlen) && (out = PyBytes_FromStringAndSize(NULL, 8 * count))) {
+    int64_t emin = 0, exact_emin = 0;
+    if ((emin_obj == Py_None || !exp_load(emin_obj, &emin)) && (exact_obj == Py_None || !exp_load(exact_obj, &exact_emin)) && !partfmt_load(layout, &p, nan) &&
+        !partfmt_load(f64_layout, &f64, f64_nan) && !data_load(values, &vd, &vlen) && !data_load(radii, &rd, &rlen) &&
+        (out = PyBytes_FromStringAndSize(NULL, 8 * count))) {
         unsigned char *dst = (unsigned char *)PyBytes_AsString(out); /* a new object: still ours to fill */
         int rc = 0;
+        emin = part_flush_emin(&p, emin); /* the values' read threshold under a compute format with that emin */
         for (Py_ssize_t i = 0; !rc && i < count; i++) {
             size_t k = (size_t)(start + i);
             bigint a;
             if ((rc = part_read(&r, &f64, rd, k, radii_big)) || (rc = part_read(&x, &p, vd, k, values_big)) ||
                 (rc = part_radius(&r, &x, emin_obj != Py_None ? &emin : NULL)))
+                break;
+            /* an exact part read through a conversion: at or above 2**exact_emin and below 2**emin it may be read as zero */
+            if (exact_obj != Py_None && emin_obj != Py_None && r.kind == VALUE_FINITE && !r.v.m.n && x.kind == VALUE_FINITE && x.v.m.n &&
+                flush_below(top_bit(&x.v), emin) && !flush_below(top_bit(&x.v), exact_emin) && (rc = dyad_abs(&r.v, &x.v)))
                 break;
             /* the radius as a float64, rounded up: exact unless a wider format's |x| has more bits */
             a = r.v.m;
@@ -2125,6 +2224,18 @@ static int epilogue_load(epilogue *x, PyObject *obj) {
     dyad_init(&x->beta);
     for (int k = 0; k < 4; k++) big_init(&x->nan[k]);
     x->c = x->c_radius = x->c_marks = NULL;
+    x->divisor = 0;
+    if (PyLong_Check(obj)) {
+        /* a divisor in the epilogue's place: the sums divided by a count */
+        x->on = 0;
+        x->divisor = PyLong_AsLongLong(obj);
+        if (PyErr_Occurred()) return -1;
+        if (x->divisor < -1) {
+            PyErr_SetString(PyExc_ValueError, "product: the divisor");
+            return -1;
+        }
+        return 0;
+    }
     x->on = obj != Py_None;
     if (!x->on) return 0;
     PyObject *alpha, *beta, *c, *layout, *radius, *marks, *f64;
@@ -3490,6 +3601,920 @@ done:
     return result;
 }
 
+/* The operands of a quotient call: x and y (bytes, layout, big-endian), which must hold at least `count` parts each.
+   -1 with a Python error on failure. */
+static int quotient_operands(PyObject *x, PyObject *xl, PyObject *y, PyObject *yl, partfmt *px, partfmt *py, bigint nan[4],
+                             const unsigned char **xs, const unsigned char **ys, size_t count) {
+    Py_ssize_t xn, yn;
+    if (partfmt_load(xl, px, nan) || partfmt_load(yl, py, nan + 2) || data_load(x, xs, &xn) || data_load(y, ys, &yn)) return -1;
+    if ((size_t)xn < count * part_size(px) || (size_t)yn < count * part_size(py)) {
+        PyErr_SetString(PyExc_ValueError, "quotient: the operands' data");
+        return -1;
+    }
+    return 0;
+}
+
+/* quotient_reference(x, x_layout, x_big, y, y_layout, y_big, out_layout, rounding, overflow, parts, i0, i1): the
+   reference of elements i0 .. i1 - 1 of x / y (proofs/divide.md), elementwise over real or integer values (parts 1) or
+   over complex ones, whose two parts are read in turn (parts 2): (encodings, entry flags, entry midpoints), per part */
+static PyObject *py_quotient_reference(PyObject *self, PyObject *args) {
+    PyObject *x, *xl, *y, *yl, *out_layout;
+    int x_big, y_big, rnd, ovf, parts;
+    Py_ssize_t i0, i1;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "SOpSOpOiiinn", &x, &xl, &x_big, &y, &yl, &y_big, &out_layout, &rnd, &ovf, &parts, &i0, &i1)) return NULL;
+    partfmt px, py, out;
+    bigint nan[6];
+    for (int k = 0; k < 6; k++) big_init(&nan[k]);
+    const unsigned char *xs, *ys;
+    unsigned char *enc = NULL, *flags = NULL, *mids = NULL;
+    PyObject *result = NULL;
+    if (i0 < 0 || i1 < i0 || parts < 1 || parts > 2) {
+        PyErr_SetString(PyExc_ValueError, "quotient_reference: the range");
+        goto done;
+    }
+    if (partfmt_load(out_layout, &out, nan + 4) || quotient_operands(x, xl, y, yl, &px, &py, nan, &xs, &ys, (size_t)i1 * (size_t)parts)) goto done;
+    size_t n = (size_t)(i1 - i0) * (size_t)parts, size = part_size(&out);
+    enc = malloc(n * size + 1);
+    flags = malloc(n + 1);
+    mids = malloc(n * ENTRY_WIDTH + 1);
+    if (!enc || !flags || !mids) {
+        PyErr_NoMemory();
+        goto done;
+    }
+    int rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = (parts == 2 ? complex_quotient_reference : quotient_reference)(enc, flags, mids, &px, xs, x_big, &py, ys, y_big, (size_t)i0, (size_t)i1, &out.f,
+                                                                          size, rnd, ovf);
+    Py_END_ALLOW_THREADS
+    if (rc) {
+        error(rc);
+        goto done;
+    }
+    const void *parts_out[3] = {enc, flags, mids};
+    const size_t lengths[3] = {n * size, n, n * ENTRY_WIDTH};
+    result = bytes_tuple(3, parts_out, lengths, -1);
+done:
+    free(enc);
+    free(flags);
+    free(mids);
+    for (int k = 0; k < 6; k++) big_free(&nan[k]);
+    return result;
+}
+
+/* data = the bytes of obj, which must hold at least `need` bytes, or NULL for None. -1 with a Python error on failure. */
+static int optional_data(PyObject *obj, const unsigned char **data, size_t need, const char *what) {
+    *data = NULL;
+    if (obj == Py_None) return 0;
+    Py_ssize_t len;
+    if (data_load(obj, data, &len)) return -1;
+    if ((size_t)len < need) {
+        PyErr_SetString(PyExc_ValueError, what);
+        return -1;
+    }
+    return 0;
+}
+
+/* quotient_backward_reference(which, parts, g, g_layout, g_big, x, y, layout, big, width, reduction, out_layout,
+   rounding, overflow, i0, i1): the reference of elements i0 .. i1 - 1 of a gradient of divide (which 0: grad_x, 1:
+   grad_y) or of reciprocal (which 2), each the exact sum over its `width` consecutive copies in g, x and y (x None
+   where the term has none; x and y share layout and byte order), a sum of `width` terms with reduction (proofs/divide.md,
+   The backward): (encodings, entry flags, entry midpoints), per part */
+static PyObject *py_quotient_backward_reference(PyObject *self, PyObject *args) {
+    PyObject *g, *gl, *x, *y, *layout, *out_layout;
+    int which, parts, g_big, big, reduction, rnd, ovf;
+    Py_ssize_t width, i0, i1;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "iiSOpOSOpnpOiinn", &which, &parts, &g, &gl, &g_big, &x, &y, &layout, &big, &width, &reduction, &out_layout, &rnd, &ovf,
+                          &i0, &i1))
+        return NULL;
+    partfmt pg, pf, out;
+    bigint nan[6];
+    for (int k = 0; k < 6; k++) big_init(&nan[k]);
+    const unsigned char *gs, *xs, *ys;
+    unsigned char *enc = NULL, *flags = NULL, *mids = NULL;
+    PyObject *result = NULL;
+    if (i0 < 0 || i1 < i0 || width < 0 || parts < 1 || parts > 2 || which < 0 || which > 2 || (which == 1) != (x != Py_None)) {
+        PyErr_SetString(PyExc_ValueError, "quotient_backward_reference: the arguments");
+        goto done;
+    }
+    size_t count = (size_t)i1 * (size_t)width * (size_t)parts;
+    if (partfmt_load(out_layout, &out, nan + 4) || quotient_operands(g, gl, y, layout, &pg, &pf, nan, &gs, &ys, count) ||
+        optional_data(x, &xs, count * part_size(&pf), "quotient_backward_reference: x's data"))
+        goto done;
+    size_t n = (size_t)(i1 - i0) * (size_t)parts, size = part_size(&out);
+    enc = malloc(n * size + 1);
+    flags = malloc(n + 1);
+    mids = malloc(n * ENTRY_WIDTH + 1);
+    if (!enc || !flags || !mids) {
+        PyErr_NoMemory();
+        goto done;
+    }
+    int rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = quotient_backward_reference(enc, flags, mids, which, parts, &pg, gs, g_big, &pf, xs, big, ys, big, (size_t)width, reduction, (size_t)i0,
+                                     (size_t)i1, &out.f, size, rnd, ovf);
+    Py_END_ALLOW_THREADS
+    if (rc) {
+        error(rc);
+        goto done;
+    }
+    const void *parts_out[3] = {enc, flags, mids};
+    const size_t lengths[3] = {n * size, n, n * ENTRY_WIDTH};
+    result = bytes_tuple(3, parts_out, lengths, -1);
+done:
+    free(enc);
+    free(flags);
+    free(mids);
+    for (int k = 0; k < 6; k++) big_free(&nan[k]);
+    return result;
+}
+
+/* quotient_bounds(x, x_layout, x_big, y, y_layout, y_big, x_radii, x_radii_big, y_radii, y_radii_big, x_marks, y_marks,
+   compute_layout, held_layout, flush, out_layout, f64_layout, rounding, overflow, refs, w, parts, i0, i1,
+   own_x_layout=None, own_y_layout=None): the bounds of elements i0 .. i1 - 1 (proofs/divide.md, The model), of real
+   values (parts 1) or complex ones (parts 2): radii as float64 values and marks as a byte, one per part, each None for
+   an exact operand; held_layout the format integer operands are converted to first, or None; refs the reference's
+   encodings (little-endian); own_x_layout and own_y_layout the formats the operands were held in before a promotion,
+   whose flush thresholds their reads take (None: the layouts they are passed in). (tolerances, lows, highs, flags) as
+   bytes, per part */
+static PyObject *py_quotient_bounds(PyObject *self, PyObject *args) {
+    PyObject *x, *xl, *y, *yl, *rx, *ry, *mx, *my, *compute_layout, *held_layout, *out_layout, *f64_layout, *refs, *own_x = Py_None, *own_y = Py_None;
+    int x_big, y_big, rx_big, ry_big, flush, rnd, ovf, parts;
+    long long w;
+    Py_ssize_t i0, i1;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "SOpSOpOpOpOOOOpOOiiSLinn|OO", &x, &xl, &x_big, &y, &yl, &y_big, &rx, &rx_big, &ry, &ry_big, &mx, &my, &compute_layout,
+                          &held_layout, &flush, &out_layout, &f64_layout, &rnd, &ovf, &refs, &w, &parts, &i0, &i1, &own_x, &own_y))
+        return NULL;
+    partfmt px, py, own[2];
+    bigint own_nan[4];
+    for (int k = 0; k < 4; k++) big_init(&own_nan[k]);
+    floatfmt compute, held, out, f64;
+    bigint nan[12];
+    for (int k = 0; k < 12; k++) big_init(&nan[k]);
+    const unsigned char *xs, *ys, *rxs, *rys, *mxs, *mys, *rs;
+    unsigned char *tols = NULL, *lows = NULL, *highs = NULL, *flags = NULL;
+    PyObject *result = NULL;
+    Py_ssize_t rn;
+    if (i0 < 0 || i1 < i0 || parts < 1 || parts > 2) {
+        PyErr_SetString(PyExc_ValueError, "quotient_bounds: the range");
+        goto done;
+    }
+    size_t count = (size_t)i1 * (size_t)parts, n = (size_t)(i1 - i0) * (size_t)parts;
+    if (layout_load(compute_layout, &compute, nan + 4) || layout_load(out_layout, &out, nan + 6) || layout_load(f64_layout, &f64, nan + 8) ||
+        (held_layout != Py_None && layout_load(held_layout, &held, nan + 10)) || quotient_operands(x, xl, y, yl, &px, &py, nan, &xs, &ys, count) ||
+        optional_data(rx, &rxs, count * 8, "quotient_bounds: x's radii") || optional_data(ry, &rys, count * 8, "quotient_bounds: y's radii") ||
+        optional_data(mx, &mxs, count, "quotient_bounds: x's marks") || optional_data(my, &mys, count, "quotient_bounds: y's marks") ||
+        data_load(refs, &rs, &rn))
+        goto done;
+    size_t size = (size_t)(1 + out.exp_bits + out.man_bits) / 8;
+    if ((size_t)rn < count * size) {
+        PyErr_SetString(PyExc_ValueError, "quotient_bounds: the reference");
+        goto done;
+    }
+    tols = malloc(n * 8 + 1);
+    lows = malloc(n * size + 1);
+    highs = malloc(n * size + 1);
+    flags = malloc(n + 1);
+    if (!tols || !lows || !highs || !flags) {
+        PyErr_NoMemory();
+        goto done;
+    }
+    /* the read thresholds of operands held in other formats than they are passed in (promoted ones) */
+    if ((own_x != Py_None && partfmt_load(own_x, &own[0], own_nan)) || (own_y != Py_None && partfmt_load(own_y, &own[1], own_nan + 2))) goto done;
+    const int64_t read_emin[2] = {part_flush_emin(own_x != Py_None ? &own[0] : &px, compute.emin), part_flush_emin(own_y != Py_None ? &own[1] : &py, compute.emin)};
+    int rc;
+    Py_BEGIN_ALLOW_THREADS
+    if (parts == 2) {
+        rc = complex_quotient_bounds(tols, lows, highs, flags, &px, xs, x_big, &py, ys, y_big, rxs, rx_big, rys, ry_big, mxs, mys, (size_t)i0, (size_t)i1,
+                                     &compute, flush, &out, &f64, size, rnd, ovf, rs, w, read_emin);
+    } else {
+        rc = quotient_bounds(tols, lows, highs, flags, &px, xs, x_big, &py, ys, y_big, rxs, rx_big, rys, ry_big, mxs, mys, (size_t)i0, (size_t)i1, &compute,
+                             held_layout != Py_None ? &held : NULL, flush, &out, &f64, size, rnd, ovf, rs, w, read_emin);
+    }
+    Py_END_ALLOW_THREADS
+    if (rc) {
+        error(rc);
+        goto done;
+    }
+    const void *parts_out[4] = {tols, lows, highs, flags};
+    const size_t lengths[4] = {n * 8, n * size, n * size, n};
+    result = bytes_tuple(4, parts_out, lengths, -1);
+done:
+    free(tols);
+    free(lows);
+    free(highs);
+    free(flags);
+    for (int k = 0; k < 12; k++) big_free(&nan[k]);
+    for (int k = 0; k < 4; k++) big_free(&own_nan[k]);
+    return result;
+}
+
+/* quotient_normal(x, x_layout, x_big, y, y_layout, y_big, compute_layout, held_layout, flush, out_layout, rounding,
+   overflow, parts, i0, i1): the normal answer of elements i0 .. i1 - 1 (proofs/divide.md, The normal answer), of real
+   values (parts 1) or complex ones (parts 2), as bytes */
+static PyObject *py_quotient_normal(PyObject *self, PyObject *args) {
+    PyObject *x, *xl, *y, *yl, *compute_layout, *held_layout, *out_layout;
+    int x_big, y_big, flush, rnd, ovf, parts;
+    Py_ssize_t i0, i1;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "SOpSOpOOpOiiinn", &x, &xl, &x_big, &y, &yl, &y_big, &compute_layout, &held_layout, &flush, &out_layout, &rnd, &ovf,
+                          &parts, &i0, &i1))
+        return NULL;
+    partfmt px, py;
+    floatfmt compute, held, out;
+    bigint nan[10];
+    for (int k = 0; k < 10; k++) big_init(&nan[k]);
+    const unsigned char *xs, *ys;
+    unsigned char *enc = NULL;
+    PyObject *result = NULL;
+    if (i0 < 0 || i1 < i0 || parts < 1 || parts > 2) {
+        PyErr_SetString(PyExc_ValueError, "quotient_normal: the range");
+        goto done;
+    }
+    if (layout_load(compute_layout, &compute, nan + 4) || layout_load(out_layout, &out, nan + 6) ||
+        (held_layout != Py_None && layout_load(held_layout, &held, nan + 8)) ||
+        quotient_operands(x, xl, y, yl, &px, &py, nan, &xs, &ys, (size_t)i1 * (size_t)parts))
+        goto done;
+    size_t n = (size_t)(i1 - i0) * (size_t)parts, size = (size_t)(1 + out.exp_bits + out.man_bits) / 8;
+    enc = malloc(n * size + 1);
+    if (!enc) {
+        PyErr_NoMemory();
+        goto done;
+    }
+    int rc;
+    Py_BEGIN_ALLOW_THREADS
+    if (parts == 2) {
+        rc = complex_quotient_normal(enc, &px, xs, x_big, &py, ys, y_big, (size_t)i0, (size_t)i1, &compute, flush, &out, size, rnd, ovf);
+    } else {
+        rc = quotient_normal(enc, &px, xs, x_big, &py, ys, y_big, (size_t)i0, (size_t)i1, &compute, held_layout != Py_None ? &held : NULL, flush, &out,
+                             size, rnd, ovf);
+    }
+    Py_END_ALLOW_THREADS
+    if (rc) {
+        error(rc);
+        goto done;
+    }
+    result = PyBytes_FromStringAndSize((const char *)enc, (Py_ssize_t)(n * size));
+done:
+    free(enc);
+    for (int k = 0; k < 10; k++) big_free(&nan[k]);
+    return result;
+}
+
+/* The arguments every root call shares after its operands: the output buffers of n elements. */
+typedef struct {
+    unsigned char *a, *b, *c, *d;
+} root_buffers;
+
+static int root_alloc(root_buffers *o, size_t na, size_t nb, size_t nc, size_t nd) {
+    o->a = malloc(na + 1);
+    o->b = nb ? malloc(nb + 1) : NULL;
+    o->c = nc ? malloc(nc + 1) : NULL;
+    o->d = nd ? malloc(nd + 1) : NULL;
+    if (!o->a || (nb && !o->b) || (nc && !o->c) || (nd && !o->d)) {
+        PyErr_NoMemory();
+        return -1;
+    }
+    return 0;
+}
+
+static void root_release(root_buffers *o) {
+    free(o->a);
+    free(o->b);
+    free(o->c);
+    free(o->d);
+}
+
+/* One operand of a root call: its bytes (at least count parts) and its parts' format. -1 with a Python error on failure. */
+static int root_operand(PyObject *x, PyObject *layout, partfmt *px, bigint *nan, const unsigned char **xs, size_t count) {
+    Py_ssize_t xn;
+    if (partfmt_load(layout, px, nan) || data_load(x, xs, &xn)) return -1;
+    if ((size_t)xn < count * part_size(px)) {
+        PyErr_SetString(PyExc_ValueError, "root: the operand's data");
+        return -1;
+    }
+    return 0;
+}
+
+/* root_reference(op, g, g_layout, g_big, x, x_layout, x_big, out_layout, rounding, overflow, i0, i1): the reference
+   of elements i0 .. i1 - 1 of sqrt(x) (op 0) or 1 / sqrt(x) (op 1), with g None, or of that operation's backward
+   (proofs/sqrt.md, proofs/rsqrt.md): (encodings, entry flags, entry midpoints) */
+static PyObject *py_root_reference(PyObject *self, PyObject *args) {
+    PyObject *g, *gl, *x, *xl, *out_layout;
+    int op, g_big, x_big, rnd, ovf;
+    Py_ssize_t i0, i1;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "iOOpSOpOiinn", &op, &g, &gl, &g_big, &x, &xl, &x_big, &out_layout, &rnd, &ovf, &i0, &i1)) return NULL;
+    partfmt pg, px, out;
+    bigint nan[6];
+    for (int k = 0; k < 6; k++) big_init(&nan[k]);
+    const unsigned char *gs = NULL, *xs;
+    root_buffers o = {NULL, NULL, NULL, NULL};
+    PyObject *result = NULL;
+    if (i0 < 0 || i1 < i0 || op < ROOT_SQRT || op > ROOT_RSQRT) {
+        PyErr_SetString(PyExc_ValueError, "root_reference: the range or the operation");
+        goto done;
+    }
+    if (partfmt_load(out_layout, &out, nan + 4) || root_operand(x, xl, &px, nan, &xs, (size_t)i1) ||
+        (g != Py_None && root_operand(g, gl, &pg, nan + 2, &gs, (size_t)i1)))
+        goto done;
+    size_t n = (size_t)(i1 - i0), size = part_size(&out);
+    if (root_alloc(&o, n * size, n, n * ENTRY_WIDTH, 0)) goto done;
+    int rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = gs ? root_backward_reference(o.a, o.b, o.c, op, &pg, gs, g_big, &px, xs, x_big, (size_t)i0, (size_t)i1, &out.f, size, rnd, ovf)
+            : root_reference(o.a, o.b, o.c, op, &px, xs, x_big, (size_t)i0, (size_t)i1, &out.f, size, rnd, ovf);
+    Py_END_ALLOW_THREADS
+    if (rc) {
+        error(rc);
+        goto done;
+    }
+    const void *parts_out[3] = {o.a, o.b, o.c};
+    const size_t lengths[3] = {n * size, n, n * ENTRY_WIDTH};
+    result = bytes_tuple(3, parts_out, lengths, -1);
+done:
+    root_release(&o);
+    for (int k = 0; k < 6; k++) big_free(&nan[k]);
+    return result;
+}
+
+/* complex_root_reference: root_reference for complex arrays, whose layouts are their parts'; two parts per element */
+static PyObject *py_complex_root_reference(PyObject *self, PyObject *args) {
+    PyObject *g, *gl, *x, *xl, *out_layout;
+    int op, g_big, x_big, rnd, ovf;
+    Py_ssize_t i0, i1;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "iOOpSOpOiinn", &op, &g, &gl, &g_big, &x, &xl, &x_big, &out_layout, &rnd, &ovf, &i0, &i1)) return NULL;
+    partfmt pg, px, out;
+    bigint nan[6];
+    for (int k = 0; k < 6; k++) big_init(&nan[k]);
+    const unsigned char *gs = NULL, *xs;
+    root_buffers o = {NULL, NULL, NULL, NULL};
+    PyObject *result = NULL;
+    if (i0 < 0 || i1 < i0 || op < ROOT_SQRT || op > ROOT_RSQRT) {
+        PyErr_SetString(PyExc_ValueError, "complex_root_reference: the range or the operation");
+        goto done;
+    }
+    if (partfmt_load(out_layout, &out, nan + 4) || root_operand(x, xl, &px, nan, &xs, 2 * (size_t)i1) ||
+        (g != Py_None && root_operand(g, gl, &pg, nan + 2, &gs, 2 * (size_t)i1)))
+        goto done;
+    size_t n = 2 * (size_t)(i1 - i0), size = part_size(&out);
+    if (root_alloc(&o, n * size, n, n * ENTRY_WIDTH, 0)) goto done;
+    int rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = gs ? complex_root_backward_reference(o.a, o.b, o.c, op, &pg, gs, g_big, &px, xs, x_big, (size_t)i0, (size_t)i1, &out.f, size, rnd, ovf)
+            : complex_root_reference(o.a, o.b, o.c, op, &px, xs, x_big, (size_t)i0, (size_t)i1, &out.f, size, rnd, ovf);
+    Py_END_ALLOW_THREADS
+    if (rc) {
+        error(rc);
+        goto done;
+    }
+    const void *parts_out[3] = {o.a, o.b, o.c};
+    const size_t lengths[3] = {n * size, n, n * ENTRY_WIDTH};
+    result = bytes_tuple(3, parts_out, lengths, -1);
+done:
+    root_release(&o);
+    for (int k = 0; k < 6; k++) big_free(&nan[k]);
+    return result;
+}
+
+/* root_bounds(op, g, g_layout, g_big, x, x_layout, x_big, g_radii, g_radii_big, x_radii, x_radii_big, g_marks,
+   x_marks, compute_layout, held_layout, flush, ulps_num, ulps_den, out_layout, f64_layout, rounding, overflow, refs,
+   w, i0, i1): the bounds of elements i0 .. i1 - 1 of sqrt(x) (op 0), 1 / sqrt(x) in two steps (op 1) or by one
+   library function (op 2), with g None, or of that model's backward (proofs/sqrt.md, proofs/rsqrt.md): radii as float64
+   values and marks as a byte per element, each None for an exact operand; held_layout the format an integer x is
+   converted to first, or None; refs the reference's encodings. (tolerances, lows, highs, flags) as bytes */
+static PyObject *py_root_bounds(PyObject *self, PyObject *args) {
+    PyObject *g, *gl, *x, *xl, *rg, *rx, *mg, *mx, *compute_layout, *held_layout, *out_layout, *f64_layout, *refs;
+    int op, g_big, x_big, rg_big, rx_big, flush, rnd, ovf;
+    long long w, un, ud;
+    Py_ssize_t i0, i1;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "iOOpSOpOpOpOOOOpLLOOiiSLnn", &op, &g, &gl, &g_big, &x, &xl, &x_big, &rg, &rg_big, &rx, &rx_big, &mg, &mx, &compute_layout,
+                          &held_layout, &flush, &un, &ud, &out_layout, &f64_layout, &rnd, &ovf, &refs, &w, &i0, &i1))
+        return NULL;
+    partfmt pg, px;
+    floatfmt compute, held, out, f64;
+    bigint nan[12];
+    for (int k = 0; k < 12; k++) big_init(&nan[k]);
+    const unsigned char *gs = NULL, *xs, *rgs, *rxs, *mgs, *mxs, *rs;
+    root_buffers o = {NULL, NULL, NULL, NULL};
+    PyObject *result = NULL;
+    Py_ssize_t rn;
+    if (i0 < 0 || i1 < i0 || un < 1 || ud < 1 || op < ROOT_SQRT || op > ROOT_RSQRT_DIRECT) {
+        PyErr_SetString(PyExc_ValueError, "root_bounds: the range, the ulps or the operation");
+        goto done;
+    }
+    size_t count = (size_t)i1, n = (size_t)(i1 - i0);
+    if (layout_load(compute_layout, &compute, nan + 4) || layout_load(out_layout, &out, nan + 6) || layout_load(f64_layout, &f64, nan + 8) ||
+        (held_layout != Py_None && layout_load(held_layout, &held, nan + 10)) || root_operand(x, xl, &px, nan, &xs, count) ||
+        (g != Py_None && root_operand(g, gl, &pg, nan + 2, &gs, count)) || optional_data(rg, &rgs, count * 8, "root_bounds: g's radii") ||
+        optional_data(rx, &rxs, count * 8, "root_bounds: x's radii") || optional_data(mg, &mgs, count, "root_bounds: g's marks") ||
+        optional_data(mx, &mxs, count, "root_bounds: x's marks") || data_load(refs, &rs, &rn))
+        goto done;
+    size_t size = (size_t)(1 + out.exp_bits + out.man_bits) / 8;
+    if ((size_t)rn < count * size) {
+        PyErr_SetString(PyExc_ValueError, "root_bounds: the reference");
+        goto done;
+    }
+    if (root_alloc(&o, n * 8, n * size, n * size, n)) goto done;
+    int rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = gs ? root_backward_bounds(o.a, o.b, o.c, o.d, op, &pg, gs, g_big, &px, xs, x_big, rgs, rg_big, rxs, rx_big, mgs, mxs, (size_t)i0, (size_t)i1, &compute,
+                                   flush, un, ud, &out, &f64, size, rnd, ovf, rs, w)
+            : root_bounds(o.a, o.b, o.c, o.d, op, &px, xs, x_big, rxs, rx_big, mxs, (size_t)i0, (size_t)i1, &compute, held_layout != Py_None ? &held : NULL,
+                          flush, un, ud, &out, &f64, size, rnd, ovf, rs, w);
+    Py_END_ALLOW_THREADS
+    if (rc) {
+        error(rc);
+        goto done;
+    }
+    const void *parts_out[4] = {o.a, o.b, o.c, o.d};
+    const size_t lengths[4] = {n * 8, n * size, n * size, n};
+    result = bytes_tuple(4, parts_out, lengths, -1);
+done:
+    root_release(&o);
+    for (int k = 0; k < 12; k++) big_free(&nan[k]);
+    return result;
+}
+
+/* root_normal(op, g, g_layout, g_big, x, x_layout, x_big, compute_layout, held_layout, flush, out_layout, rounding,
+   overflow, i0, i1): the normal answer of elements i0 .. i1 - 1 of sqrt(x) (op 0) or 1 / sqrt(x) (op 1), with g None,
+   or of that operation's backward (proofs/sqrt.md, proofs/rsqrt.md), as bytes */
+static PyObject *py_root_normal(PyObject *self, PyObject *args) {
+    PyObject *g, *gl, *x, *xl, *compute_layout, *held_layout, *out_layout;
+    int op, g_big, x_big, flush, rnd, ovf;
+    Py_ssize_t i0, i1;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "iOOpSOpOOpOiinn", &op, &g, &gl, &g_big, &x, &xl, &x_big, &compute_layout, &held_layout, &flush, &out_layout, &rnd,
+                          &ovf, &i0, &i1))
+        return NULL;
+    partfmt pg, px;
+    floatfmt compute, held, out;
+    bigint nan[10];
+    for (int k = 0; k < 10; k++) big_init(&nan[k]);
+    const unsigned char *gs = NULL, *xs;
+    root_buffers o = {NULL, NULL, NULL, NULL};
+    PyObject *result = NULL;
+    if (i0 < 0 || i1 < i0 || op < ROOT_SQRT || op > ROOT_RSQRT) {
+        PyErr_SetString(PyExc_ValueError, "root_normal: the range or the operation");
+        goto done;
+    }
+    if (layout_load(compute_layout, &compute, nan + 4) || layout_load(out_layout, &out, nan + 6) ||
+        (held_layout != Py_None && layout_load(held_layout, &held, nan + 8)) || root_operand(x, xl, &px, nan, &xs, (size_t)i1) ||
+        (g != Py_None && root_operand(g, gl, &pg, nan + 2, &gs, (size_t)i1)))
+        goto done;
+    size_t n = (size_t)(i1 - i0), size = (size_t)(1 + out.exp_bits + out.man_bits) / 8;
+    if (root_alloc(&o, n * size, 0, 0, 0)) goto done;
+    int rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = gs ? root_backward_normal(o.a, op, &pg, gs, g_big, &px, xs, x_big, (size_t)i0, (size_t)i1, &compute, flush, &out, size, rnd, ovf)
+            : root_normal(o.a, op, &px, xs, x_big, (size_t)i0, (size_t)i1, &compute, held_layout != Py_None ? &held : NULL, flush, &out, size, rnd, ovf);
+    Py_END_ALLOW_THREADS
+    if (rc) {
+        error(rc);
+        goto done;
+    }
+    result = PyBytes_FromStringAndSize((const char *)o.a, (Py_ssize_t)(n * size));
+done:
+    root_release(&o);
+    for (int k = 0; k < 10; k++) big_free(&nan[k]);
+    return result;
+}
+
+/* complex_root_bounds(model, x, x_layout, x_big, x_radii, x_radii_big, x_marks, compute_layout, flush, units, out_layout,
+   f64_layout, rounding, overflow, refs, w, i0, i1): the bounds of elements i0 .. i1 - 1 of a complex sqrt(x) (model 0),
+   1 / sqrt(x) (model 1) or sqrt(x) by the polar method (model 3) (proofs/sqrt.md, proofs/rsqrt.md): two parts per
+   element in the data, the radii (float64), the marks, the reference refs and every output; layouts are the parts';
+   units the ulps of the hypot, the square root, atan2, and cos and sin, as eight integers (numerators and
+   denominators). (tolerances, lows, highs, flags) as bytes */
+static PyObject *py_complex_root_bounds(PyObject *self, PyObject *args) {
+    PyObject *x, *xl, *rx, *mx, *compute_layout, *units, *out_layout, *f64_layout, *refs;
+    int op, x_big, rx_big, flush, rnd, ovf;
+    long long w;
+    Py_ssize_t i0, i1;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "iSOpOpOOpO!OOiiSLnn", &op, &x, &xl, &x_big, &rx, &rx_big, &mx, &compute_layout, &flush, &PyTuple_Type, &units, &out_layout,
+                          &f64_layout, &rnd, &ovf, &refs, &w, &i0, &i1))
+        return NULL;
+    partfmt px;
+    floatfmt compute, out, f64;
+    bigint nan[8];
+    for (int k = 0; k < 8; k++) big_init(&nan[k]);
+    const unsigned char *xs, *rxs, *mxs, *rs;
+    root_buffers o = {NULL, NULL, NULL, NULL};
+    PyObject *result = NULL;
+    Py_ssize_t rn;
+    int64_t u[8];
+    int ok = (op == ROOT_SQRT || op == ROOT_RSQRT || op == ROOT_SQRT_POLAR) && i0 >= 0 && i1 >= i0 && PyTuple_Size(units) == 8;
+    for (int k = 0; ok && k < 8; k++) {
+        u[k] = PyLong_AsLongLong(PyTuple_GetItem(units, k));
+        if (PyErr_Occurred()) goto done;
+        ok = u[k] >= 1;
+    }
+    if (!ok) {
+        PyErr_SetString(PyExc_ValueError, "complex_root_bounds: the range, the ulps or the model");
+        goto done;
+    }
+    size_t count = 2 * (size_t)i1, n = 2 * (size_t)(i1 - i0);
+    if (layout_load(compute_layout, &compute, nan + 2) || layout_load(out_layout, &out, nan + 4) || layout_load(f64_layout, &f64, nan + 6) ||
+        root_operand(x, xl, &px, nan, &xs, count) || optional_data(rx, &rxs, count * 8, "complex_root_bounds: x's radii") ||
+        optional_data(mx, &mxs, count, "complex_root_bounds: x's marks") || data_load(refs, &rs, &rn))
+        goto done;
+    size_t size = (size_t)(1 + out.exp_bits + out.man_bits) / 8;
+    if ((size_t)rn < count * size) {
+        PyErr_SetString(PyExc_ValueError, "complex_root_bounds: the reference");
+        goto done;
+    }
+    if (root_alloc(&o, n * 8, n * size, n * size, n)) goto done;
+    int rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = complex_root_bounds(o.a, o.b, o.c, o.d, op, &px, xs, x_big, rxs, rx_big, mxs, (size_t)i0, (size_t)i1, &compute, flush, u, &out, &f64, size, rnd, ovf,
+                             rs, w);
+    Py_END_ALLOW_THREADS
+    if (rc) {
+        error(rc);
+        goto done;
+    }
+    const void *parts_out[4] = {o.a, o.b, o.c, o.d};
+    const size_t lengths[4] = {n * 8, n * size, n * size, n};
+    result = bytes_tuple(4, parts_out, lengths, -1);
+done:
+    root_release(&o);
+    for (int k = 0; k < 8; k++) big_free(&nan[k]);
+    return result;
+}
+
+/* complex_root_normal(op, x, x_layout, x_big, compute_layout, flush, out_layout, rounding, overflow, i0, i1): the
+   normal answer of elements i0 .. i1 - 1 of a complex sqrt(x) (op 0) or 1 / sqrt(x) (op 1), two parts per element, as
+   bytes */
+static PyObject *py_complex_root_normal(PyObject *self, PyObject *args) {
+    PyObject *x, *xl, *compute_layout, *out_layout;
+    int op, x_big, flush, rnd, ovf;
+    Py_ssize_t i0, i1;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "iSOpOpOiinn", &op, &x, &xl, &x_big, &compute_layout, &flush, &out_layout, &rnd, &ovf, &i0, &i1)) return NULL;
+    partfmt px;
+    floatfmt compute, out;
+    bigint nan[6];
+    for (int k = 0; k < 6; k++) big_init(&nan[k]);
+    const unsigned char *xs;
+    root_buffers o = {NULL, NULL, NULL, NULL};
+    PyObject *result = NULL;
+    if (i0 < 0 || i1 < i0 || op < ROOT_SQRT || op > ROOT_RSQRT) {
+        PyErr_SetString(PyExc_ValueError, "complex_root_normal: the range or the operation");
+        goto done;
+    }
+    if (layout_load(compute_layout, &compute, nan + 2) || layout_load(out_layout, &out, nan + 4) || root_operand(x, xl, &px, nan, &xs, 2 * (size_t)i1))
+        goto done;
+    size_t n = 2 * (size_t)(i1 - i0), size = (size_t)(1 + out.exp_bits + out.man_bits) / 8;
+    if (root_alloc(&o, n * size, 0, 0, 0)) goto done;
+    int rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = complex_root_normal(o.a, op, &px, xs, x_big, (size_t)i0, (size_t)i1, &compute, flush, &out, size, rnd, ovf);
+    Py_END_ALLOW_THREADS
+    if (rc) {
+        error(rc);
+        goto done;
+    }
+    result = PyBytes_FromStringAndSize((const char *)o.a, (Py_ssize_t)(n * size));
+done:
+    root_release(&o);
+    for (int k = 0; k < 6; k++) big_free(&nan[k]);
+    return result;
+}
+
+/* var's operand sets from a tuple of 1 or 2 tuples (a1, b1, a_bases1, b_bases1, m1, n1, a2, b2, a_bases2, b_bases2,
+   m2, n2): the product kernel's operands and addressing of the rows times ones and of each row times itself, per real
+   part of the input. */
+static int var_parts_load(var_part *parts, int *nparts, PyObject *obj) {
+    if (!PyTuple_Check(obj) || PyTuple_Size(obj) < 1 || PyTuple_Size(obj) > 2) {
+        PyErr_SetString(PyExc_TypeError, "var: one or two operand sets");
+        return -1;
+    }
+    *nparts = (int)PyTuple_Size(obj);
+    for (int p = 0; p < *nparts; p++) {
+        PyObject *a1, *b1, *ab1, *bb1, *a2, *b2, *ab2, *bb2;
+        Py_ssize_t m1, n1, m2, n2;
+        if (!PyArg_ParseTuple(PyTuple_GetItem(obj, p), "OOOOnnOOOOnn", &a1, &b1, &ab1, &bb1, &m1, &n1, &a2, &b2, &ab2, &bb2, &m2, &n2)) return -1;
+        parts[p].a1 = operand_get(a1);
+        parts[p].b1 = operand_get(b1);
+        parts[p].a2 = operand_get(a2);
+        parts[p].b2 = operand_get(b2);
+        if (!parts[p].a1 || !parts[p].b1 || !parts[p].a2 || !parts[p].b2 || addressing_load(&parts[p].w1, ab1, bb1, m1, n1) ||
+            addressing_load(&parts[p].w2, ab2, bb2, m2, n2))
+            return -1;
+    }
+    return 0;
+}
+
+static int var_counts_check(long long n, long long cn, long long cd, Py_ssize_t o0, Py_ssize_t o1) {
+    if (n < 0 || cd < 1 || o0 < 0 || o1 < o0 || n > (1LL << 40) || cd > (1LL << 20) || cn > (1LL << 60) || cn < -(1LL << 60)) {
+        PyErr_SetString(PyExc_ValueError, "var: the count, the correction or the range");
+        return -1;
+    }
+    return 0;
+}
+
+/* var_reference(parts, n, correction_num, correction_den, out_layout, rounding, overflow, o0, o1): the exact variance
+   of outputs o0 .. o1 - 1 rounded once (proofs/var.md): (encodings, entry flags, entry midpoints) */
+static PyObject *py_var_reference(PyObject *self, PyObject *args) {
+    PyObject *parts_obj, *out_layout;
+    long long n, cn, cd;
+    int rnd, ovf, nparts;
+    Py_ssize_t o0, o1;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "OLLLOiinn", &parts_obj, &n, &cn, &cd, &out_layout, &rnd, &ovf, &o0, &o1)) return NULL;
+    var_part parts[2];
+    floatfmt out;
+    bigint nan[2];
+    big_init(&nan[0]);
+    big_init(&nan[1]);
+    root_buffers o = {NULL, NULL, NULL, NULL};
+    PyObject *result = NULL;
+    if (var_counts_check(n, cn, cd, o0, o1) || var_parts_load(parts, &nparts, parts_obj) || layout_load(out_layout, &out, nan)) goto done;
+    size_t count = (size_t)(o1 - o0), size = (size_t)(1 + out.exp_bits + out.man_bits) / 8;
+    if (root_alloc(&o, count * size, count, count * ENTRY_WIDTH, 0)) goto done;
+    int rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = var_reference_run(o.a, o.b, o.c, parts, nparts, n, cn, cd, &out, rnd, ovf, (size_t)o0, count);
+    Py_END_ALLOW_THREADS
+    if (rc) {
+        error(rc);
+        goto done;
+    }
+    const void *parts_out[3] = {o.a, o.b, o.c};
+    const size_t lengths[3] = {count * size, count, count * ENTRY_WIDTH};
+    result = bytes_tuple(3, parts_out, lengths, -1);
+done:
+    root_release(&o);
+    big_free(&nan[0]);
+    big_free(&nan[1]);
+    return result;
+}
+
+/* var_welford(parts, radii, marks, n, correction_num, correction_den, compute_layout, flush, out_layout, f64_layout,
+   rounding, overflow, w, refs, o0, o1): var_welford's bounds of outputs o0 .. o1 - 1 (proofs/var.md): radii a tuple
+   of each part's radii operand (the rows') or None, marks a byte per output or None, refs the reference's encodings
+   of those outputs. (tolerances, lows, highs, flags) as bytes */
+static PyObject *py_var_welford(PyObject *self, PyObject *args) {
+    PyObject *parts_obj, *radii, *marks, *compute_layout, *out_layout, *f64_layout, *refs, *means_obj = Py_None, *mean_layout = Py_None;
+    long long n, cn, cd, w;
+    int flush, rnd, ovf, nparts;
+    Py_ssize_t o0, o1;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "OOOLLLOpOOiiLSnn|OO", &parts_obj, &radii, &marks, &n, &cn, &cd, &compute_layout, &flush, &out_layout, &f64_layout, &rnd,
+                          &ovf, &w, &refs, &o0, &o1, &means_obj, &mean_layout))
+        return NULL;
+    var_part parts[2];
+    const operand *ras[2] = {NULL, NULL};
+    var_means means[2];
+    partfmt pm;
+    floatfmt compute, out, f64;
+    bigint nan[8];
+    for (int k = 0; k < 8; k++) big_init(&nan[k]);
+    const unsigned char *ms, *rs;
+    Py_ssize_t rn;
+    root_buffers o = {NULL, NULL, NULL, NULL};
+    PyObject *result = NULL;
+    if (var_counts_check(n, cn, cd, o0, o1) || var_parts_load(parts, &nparts, parts_obj) || layout_load(compute_layout, &compute, nan) ||
+        layout_load(out_layout, &out, nan + 2) || layout_load(f64_layout, &f64, nan + 4) || optional_data(marks, &ms, (size_t)o1, "var_welford: the marks") ||
+        data_load(refs, &rs, &rn))
+        goto done;
+    if (radii != Py_None) {
+        if (!PyTuple_Check(radii) || PyTuple_Size(radii) != nparts) {
+            PyErr_SetString(PyExc_TypeError, "var_welford: a radii operand per part");
+            goto done;
+        }
+        for (int p = 0; p < nparts; p++)
+            if (!(ras[p] = operand_get(PyTuple_GetItem(radii, p)))) goto done;
+    }
+    size_t count = (size_t)(o1 - o0), size = (size_t)(1 + out.exp_bits + out.man_bits) / 8;
+    if ((size_t)rn < count * size) {
+        PyErr_SetString(PyExc_ValueError, "var_welford: the reference");
+        goto done;
+    }
+    if (means_obj != Py_None) {
+        /* the two-pass method: per part (lows, highs, flags or None) of the means, in mean_layout's format */
+        if (!PyTuple_Check(means_obj) || PyTuple_Size(means_obj) != nparts || partfmt_load(mean_layout, &pm, nan + 6)) {
+            if (!PyErr_Occurred()) PyErr_SetString(PyExc_TypeError, "var_welford: the means of each part");
+            goto done;
+        }
+        for (int p = 0; p < nparts; p++) {
+            PyObject *lo, *hi, *fl;
+            Py_ssize_t len;
+            if (!PyArg_ParseTuple(PyTuple_GetItem(means_obj, p), "SSO", &lo, &hi, &fl) || data_load(lo, &means[p].low, &len) ||
+                (size_t)len < (size_t)o1 * part_size(&pm) || data_load(hi, &means[p].high, &len) || (size_t)len < (size_t)o1 * part_size(&pm) ||
+                optional_data(fl, &means[p].flags, (size_t)o1, "var_welford: the means' flags")) {
+                if (!PyErr_Occurred()) PyErr_SetString(PyExc_ValueError, "var_welford: the means' data");
+                goto done;
+            }
+        }
+    }
+    if (root_alloc(&o, count * 8, count * size, count * size, count)) goto done;
+    int rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = var_welford_run(o.a, o.b, o.c, o.d, parts, radii != Py_None ? ras : NULL, nparts, ms, n, cn, cd, &compute, flush, &out, &f64, rnd, ovf, w, rs,
+                         (size_t)o0, count, means_obj != Py_None ? means : NULL, &pm);
+    Py_END_ALLOW_THREADS
+    if (rc) {
+        error(rc);
+        goto done;
+    }
+    const void *parts_out[4] = {o.a, o.b, o.c, o.d};
+    const size_t lengths[4] = {count * 8, count * size, count * size, count};
+    result = bytes_tuple(4, parts_out, lengths, -1);
+done:
+    root_release(&o);
+    for (int k = 0; k < 8; k++) big_free(&nan[k]);
+    return result;
+}
+
+/* var_backward_reference(part, g, g_layout, g_big, n, correction_num, correction_den, out_layout, rounding, overflow,
+   o0, o1): the reference of var's gradient for the rows of outputs o0 .. o1 - 1 of one real part, k entries per
+   output (proofs/var.md, The backward): (encodings, entry flags, entry midpoints) */
+static PyObject *py_var_backward_reference(PyObject *self, PyObject *args) {
+    PyObject *part_obj, *g, *gl, *out_layout;
+    long long n, cn, cd;
+    int g_big, rnd, ovf, nparts;
+    Py_ssize_t o0, o1;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "OSOpLLLOiinn", &part_obj, &g, &gl, &g_big, &n, &cn, &cd, &out_layout, &rnd, &ovf, &o0, &o1)) return NULL;
+    var_part parts[2];
+    partfmt pg;
+    floatfmt out;
+    bigint nan[4];
+    for (int k = 0; k < 4; k++) big_init(&nan[k]);
+    const unsigned char *gs;
+    root_buffers o = {NULL, NULL, NULL, NULL};
+    PyObject *result = NULL;
+    if (var_counts_check(n, cn, cd, o0, o1) || var_parts_load(parts, &nparts, part_obj) || nparts != 1 || layout_load(out_layout, &out, nan) ||
+        root_operand(g, gl, &pg, nan + 2, &gs, (size_t)o1)) {
+        if (!PyErr_Occurred()) PyErr_SetString(PyExc_TypeError, "var_backward_reference: one operand set");
+        goto done;
+    }
+    size_t count = (size_t)(o1 - o0) * parts[0].a1->cols, size = (size_t)(1 + out.exp_bits + out.man_bits) / 8;
+    if (root_alloc(&o, count * size, count, count * ENTRY_WIDTH, 0)) goto done;
+    int rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = var_backward_reference_run(o.a, o.b, o.c, &parts[0], &pg, gs, g_big, n, cn, cd, &out, rnd, ovf, (size_t)o0, (size_t)(o1 - o0));
+    Py_END_ALLOW_THREADS
+    if (rc) {
+        error(rc);
+        goto done;
+    }
+    const void *parts_out[3] = {o.a, o.b, o.c};
+    const size_t lengths[3] = {count * size, count, count * ENTRY_WIDTH};
+    result = bytes_tuple(3, parts_out, lengths, -1);
+done:
+    root_release(&o);
+    for (int k = 0; k < 4; k++) big_free(&nan[k]);
+    return result;
+}
+
+/* running_reference(x, x_layout, x_big, n, out_layout, rounding, overflow, r0, r1): every prefix sum of rows r0 .. r1 - 1
+   of a rows x n array, exact and rounded once (proofs/cumulative_sum.md): (encodings, entry flags, entry midpoints),
+   or (None, position, exact value) for an integer prefix outside its format with overflow "error" */
+static PyObject *py_running_reference(PyObject *self, PyObject *args) {
+    PyObject *x, *xl, *out_layout;
+    int x_big, rnd, ovf;
+    Py_ssize_t n, r0, r1;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "SOpnOiinn", &x, &xl, &x_big, &n, &out_layout, &rnd, &ovf, &r0, &r1)) return NULL;
+    partfmt px, out;
+    bigint nan[4], bad_value;
+    for (int k = 0; k < 4; k++) big_init(&nan[k]);
+    big_init(&bad_value);
+    const unsigned char *xs;
+    root_buffers o = {NULL, NULL, NULL, NULL};
+    PyObject *result = NULL;
+    if (n < 0 || r0 < 0 || r1 < r0) {
+        PyErr_SetString(PyExc_ValueError, "running_reference: the range");
+        goto done;
+    }
+    if (partfmt_load(out_layout, &out, nan + 2) || root_operand(x, xl, &px, nan, &xs, (size_t)r1 * (size_t)n)) goto done;
+    size_t count = (size_t)(r1 - r0) * (size_t)n, size = part_size(&out), bad = 0;
+    if (root_alloc(&o, count * size, count, count * ENTRY_WIDTH, 0)) goto done;
+    int rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = running_reference_run(o.a, o.b, o.c, &px, xs, x_big, (size_t)r0, (size_t)r1, (size_t)n, &out, rnd, ovf, &bad, &bad_value);
+    Py_END_ALLOW_THREADS
+    if (rc == EXACTREF_INT_OVERFLOW) {
+        result = Py_BuildValue("(OnN)", Py_None, (Py_ssize_t)bad, int_store(&bad_value));
+        goto done;
+    }
+    if (rc) {
+        error(rc);
+        goto done;
+    }
+    const void *parts_out[3] = {o.a, o.b, o.c};
+    const size_t lengths[3] = {count * size, count, count * ENTRY_WIDTH};
+    result = bytes_tuple(3, parts_out, lengths, -1);
+done:
+    root_release(&o);
+    for (int k = 0; k < 4; k++) big_free(&nan[k]);
+    big_free(&bad_value);
+    return result;
+}
+
+/* running_bounds(x, x_layout, x_big, radii, radii_big, marks, n, compute_layout, flush, normal, out_layout, f64_layout,
+   rounding, overflow, refs, w, r0, r1): the bounds of every prefix of rows r0 .. r1 - 1 (proofs/cumulative_sum.md);
+   radii as float64 values and marks a byte per element, each None for exact inputs; refs the reference's encodings of
+   those rows. (tolerances, lows, highs, flags) as bytes */
+static PyObject *py_running_bounds(PyObject *self, PyObject *args) {
+    PyObject *x, *xl, *rx, *mx, *compute_layout, *out_layout, *f64_layout, *refs;
+    int x_big, rx_big, flush, normal, rnd, ovf;
+    long long w;
+    Py_ssize_t n, r0, r1;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "SOpOpOnOppOOiiSLnn", &x, &xl, &x_big, &rx, &rx_big, &mx, &n, &compute_layout, &flush, &normal, &out_layout, &f64_layout,
+                          &rnd, &ovf, &refs, &w, &r0, &r1))
+        return NULL;
+    partfmt px, pc;
+    floatfmt compute, out, f64;
+    bigint nan[8];
+    for (int k = 0; k < 8; k++) big_init(&nan[k]);
+    const unsigned char *xs, *rxs, *mxs, *rs;
+    Py_ssize_t rn;
+    root_buffers o = {NULL, NULL, NULL, NULL};
+    PyObject *result = NULL;
+    if (n < 0 || r0 < 0 || r1 < r0) {
+        PyErr_SetString(PyExc_ValueError, "running_bounds: the range");
+        goto done;
+    }
+    size_t total = (size_t)r1 * (size_t)n, count = (size_t)(r1 - r0) * (size_t)n;
+    if (layout_load(compute_layout, &compute, nan + 2) || layout_load(out_layout, &out, nan + 4) || layout_load(f64_layout, &f64, nan + 6) ||
+        root_operand(x, xl, &px, nan, &xs, total) || optional_data(rx, &rxs, total * 8, "running_bounds: the radii") ||
+        optional_data(mx, &mxs, total, "running_bounds: the marks") || data_load(refs, &rs, &rn))
+        goto done;
+    size_t size = (size_t)(1 + out.exp_bits + out.man_bits) / 8;
+    if ((size_t)rn < count * size) {
+        PyErr_SetString(PyExc_ValueError, "running_bounds: the reference");
+        goto done;
+    }
+    if (root_alloc(&o, count * 8, count * size, count * size, count)) goto done;
+    int rc, holds = 0;
+    pc.is_int = 0;
+    pc.f = compute;
+    Py_BEGIN_ALLOW_THREADS
+    rc = px.is_int ? 0 : format_holds(&holds, &pc, &px);
+    if (!rc)
+        rc = running_bounds_run(o.a, o.b, o.c, o.d, &px, xs, x_big, rxs, rx_big, mxs, (size_t)r0, (size_t)r1, (size_t)n, &compute, flush, normal, holds, &out,
+                                &f64, rnd, ovf, rs, w);
+    Py_END_ALLOW_THREADS
+    if (rc) {
+        error(rc);
+        goto done;
+    }
+    const void *parts_out[4] = {o.a, o.b, o.c, o.d};
+    const size_t lengths[4] = {count * 8, count * size, count * size, count};
+    result = bytes_tuple(4, parts_out, lengths, -1);
+done:
+    root_release(&o);
+    for (int k = 0; k < 8; k++) big_free(&nan[k]);
+    return result;
+}
+
+/* running_normal(x, x_layout, x_big, n, compute_layout, flush, out_layout, rounding, overflow, r0, r1): the normal
+   answer of every prefix of rows r0 .. r1 - 1 (proofs/cumulative_sum.md), as bytes */
+static PyObject *py_running_normal(PyObject *self, PyObject *args) {
+    PyObject *x, *xl, *compute_layout, *out_layout;
+    int x_big, flush, rnd, ovf;
+    Py_ssize_t n, r0, r1;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "SOpnOpOiinn", &x, &xl, &x_big, &n, &compute_layout, &flush, &out_layout, &rnd, &ovf, &r0, &r1)) return NULL;
+    partfmt px;
+    floatfmt compute, out;
+    bigint nan[6];
+    for (int k = 0; k < 6; k++) big_init(&nan[k]);
+    const unsigned char *xs;
+    root_buffers o = {NULL, NULL, NULL, NULL};
+    PyObject *result = NULL;
+    if (n < 0 || r0 < 0 || r1 < r0) {
+        PyErr_SetString(PyExc_ValueError, "running_normal: the range");
+        goto done;
+    }
+    if (layout_load(compute_layout, &compute, nan + 2) || layout_load(out_layout, &out, nan + 4) || root_operand(x, xl, &px, nan, &xs, (size_t)r1 * (size_t)n))
+        goto done;
+    size_t count = (size_t)(r1 - r0) * (size_t)n, size = (size_t)(1 + out.exp_bits + out.man_bits) / 8;
+    if (root_alloc(&o, count * size, 0, 0, 0)) goto done;
+    int rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = running_normal_run(o.a, &px, xs, x_big, (size_t)r0, (size_t)r1, (size_t)n, &compute, flush, &out, rnd, ovf);
+    Py_END_ALLOW_THREADS
+    if (rc) {
+        error(rc);
+        goto done;
+    }
+    result = PyBytes_FromStringAndSize((const char *)o.a, (Py_ssize_t)(count * size));
+done:
+    root_release(&o);
+    for (int k = 0; k < 6; k++) big_free(&nan[k]);
+    return result;
+}
+
 /* fft_tolerance(data, layout, big_endian, shape, axes, ns, full, options, kind, parts, radii, radii_layout, radii_big, norm,
    compute_layout, flush, ulps_num, ulps_den, out_layout, f64_layout, rounding, overflow, entry_flags, entry_mids, refs,
    b0, b1, o0, o1, sums): the tolerance of blocks b0 .. b1, kept entries o0 .. o1 of each, as fft_reference has them
@@ -3987,7 +5012,7 @@ static PyObject *py_matrix_exp_tolerance(PyObject *self, PyObject *args) {
         goto done;
     }
     Py_BEGIN_ALLOW_THREADS
-    rc = mtol_init(x, (size_t)count, M, parts, radii, 0, N, block ? N : 0, M, &F.f, flush, &anum, &aden, &out.f, part_size(&out), rnd, ovf, &f64.f, rsrc);
+    rc = mtol_init(x, (size_t)count, M, parts, radii, 0, N, block ? N : 0, M, &F.f, flush, part_flush_emin(&f, F.f.emin), &anum, &aden, &out.f, part_size(&out), rnd, ovf, &f64.f, rsrc);
     for (size_t m = 0; !rc && m < (size_t)count; m++) {
         x->finite[m] = x->bounded[m] = 1;
         for (size_t i = 0; !rc && i < N; i++)
@@ -5087,7 +6112,7 @@ static PyObject *py_attention_gnorm_call(PyObject *self, PyObject *args) {
         error(rc);
         goto done;
     }
-    femu_read(&c->nm.sigma, &c->nm.x, skind, sneg, sm.n ? sm.w[0] : 0, se);
+    femu_read(&c->nm.sigma, &c->nm.x, skind, sneg, sm.n ? sm.w[0] : 0, se, c->nm.x.emin);
     c->a.sign = c->nm.sigma.kind == VALUE_FINITE && !c->nm.sigma.sig ? 0 : c->nm.sigma.neg ? -1 : 1;
     if (mask_obj != Py_None) c->a.mask = mask_data;
     if (mask_load(mask_layout, &c->a)) goto done;
@@ -5752,7 +6777,7 @@ static PyObject *py_attention_normal(PyObject *self, PyObject *args) {
             goto done;
         }
     }
-    femu_read(&nm.sigma, &nm.x, skind, sneg, sm.n ? sm.w[0] : 0, se);
+    femu_read(&nm.sigma, &nm.x, skind, sneg, sm.n ? sm.w[0] : 0, se, nm.x.emin);
     a.sign = nm.sigma.kind == VALUE_FINITE && !nm.sigma.sig ? 0 : nm.sigma.neg ? -1 : 1;
     if (mask_obj != Py_None) a.mask = mask_data;
     if (mask_load(mask_layout, &a)) goto done;
@@ -5923,6 +6948,7 @@ static PyMethodDef methods[] = {
     {"log", py_log, METH_VARARGS, "log(m, e, p): (lo, hi) enclosing log(m * 2**e), for m > 0."},
     {"pi", py_pi, METH_VARARGS, "pi(p): (lo, hi) enclosing pi, at most p bits each."},
     {"cos_sin", py_cos_sin, METH_VARARGS, "cos_sin(x, p): ((lo, hi), (lo, hi)) enclosing cos(x) and sin(x), at most p bits each."},
+    {"atan2", py_atan2, METH_VARARGS, "atan2(b, a, p), or atan2(a_lo, a_hi, b_lo, b_hi, p) over a box: (lo, hi), at most p bits each."},
     {"cos_sin_range", py_cos_sin_range, METH_VARARGS,
      "cos_sin_range(lo, hi, p): ((lo, hi), (lo, hi)) enclosing cos and sin over [lo, hi], at most p bits each."},
     {"float_layout", py_float_layout, METH_VARARGS,
@@ -5949,7 +6975,11 @@ static PyMethodDef methods[] = {
     {"radius_packed_tile", py_radius_packed_tile, METH_VARARGS, "radius_packed_tile(call, t): runs tile t of the current pass."},
     {"radius_packed_result", py_radius_packed_result, METH_VARARGS, "radius_packed_result(call): (values, radii, e0, unbounded)."},
     {"radius_parts", py_radius_parts, METH_VARARGS,
-     "radius_parts(layout, values, big, f64_layout, radii, big, start, count, emin): earlier results' radii as float64 bytes, rounded up."},
+     "radius_parts(layout, values, big, f64_layout, radii, big, start, count, emin, exact_emin=None): earlier results' radii as float64 bytes, "
+     "rounded up, widened for a flush below the values' read threshold under a compute format with that emin; with exact_emin an exact part "
+     "from 2**exact_emin up to that threshold gets its magnitude."},
+    {"flush_emin", py_flush_emin, METH_VARARGS, "flush_emin(layout, compute_emin): the exponent of a format's flush threshold."},
+    {"flush_parts", py_flush_parts, METH_VARARGS, "flush_parts(data, big_endian, layout, emin): parts below 2**emin as zeros of their sign."},
     {"marks", py_marks, METH_VARARGS, "marks(layout, f64_layout, values, big, low, big, tolerance, big, flags, components): Bounds.marks per part."},
     {"covers", py_covers, METH_VARARGS, "covers(layout, f64_layout, output, big, low, big, high, big, flags, components): Bounds.covers per part."},
     {"recode", py_recode, METH_VARARGS,
@@ -5968,7 +6998,8 @@ static PyMethodDef methods[] = {
      "widest(layout, center, big_endian, f64_layout, found, components): any_of's (tolerance, low, high, flags) bytes from each result's "
      "(tolerance, big, low, big, high, big, flags)."},
     {"final_bounds", py_final_bounds, METH_VARARGS,
-     "final_bounds(layout, f64_layout, rounding, overflow, lo, hi, reference, w, possible): Lemma 3's (tolerance, low, high, flags)."},
+     "final_bounds(layout, f64_layout, rounding, overflow, flush, compute_emin, lo, hi, reference, w, possible): Lemma 3's (tolerance, low, high, "
+     "flags), with flush a zero where a value is below the output's flush threshold."},
     {"int_bounds", py_int_bounds, METH_VARARGS,
      "int_bounds(itemsize, signed, overflow, f64_layout, lo, hi, reference): an integer output's (tolerance, low, high) for exact values in [lo, hi]."},
     {"lemma1_ends", py_lemma1_ends, METH_VARARGS, "lemma1_ends(round item, flush, lo, hi, w): Lemma 1 on [lo, hi], or None (for the tests)."},
@@ -5982,6 +7013,23 @@ static PyMethodDef methods[] = {
      "entry part widened by box (or None) (for the tests)."},
     {"matrix_exp_rational", py_matrix_exp_rational, METH_VARARGS,
      "matrix_exp_rational(data, layout, big_endian, n, parts, wanted): each wanted entry's exact value (num, den), or None."},
+    {"quotient_reference", py_quotient_reference, METH_VARARGS, "elements of a quotient's reference: (encodings, entry flags, entry midpoints)"},
+    {"quotient_bounds", py_quotient_bounds, METH_VARARGS, "elements of a quotient's bounds: (tolerances, lows, highs, flags)"},
+    {"quotient_normal", py_quotient_normal, METH_VARARGS, "elements of a quotient's normal answer, as bytes"},
+    {"running_reference", py_running_reference, METH_VARARGS, "every prefix sum of a range of rows, exact and rounded once"},
+    {"running_bounds", py_running_bounds, METH_VARARGS, "the bounds of every prefix sum of a range of rows"},
+    {"running_normal", py_running_normal, METH_VARARGS, "the normal answer of every prefix sum of a range of rows"},
+    {"var_reference", py_var_reference, METH_VARARGS, "the exact variance of a range of outputs, rounded once"},
+    {"var_welford", py_var_welford, METH_VARARGS, "var_welford's bounds of a range of outputs"},
+    {"var_backward_reference", py_var_backward_reference, METH_VARARGS, "the reference of var's gradient for a range of outputs' rows"},
+    {"complex_root_reference", py_complex_root_reference, METH_VARARGS, "root_reference for complex arrays: two parts per element."},
+    {"complex_root_bounds", py_complex_root_bounds, METH_VARARGS, "the bounds of a complex square root or reciprocal square root"},
+    {"complex_root_normal", py_complex_root_normal, METH_VARARGS, "the normal answer of a complex square root or reciprocal square root"},
+    {"root_reference", py_root_reference, METH_VARARGS, "elements of a square root's reference, or of its backward's"},
+    {"root_bounds", py_root_bounds, METH_VARARGS, "elements of a square root's bounds, or of its backward's"},
+    {"root_normal", py_root_normal, METH_VARARGS, "elements of a square root's normal answer, or of its backward's"},
+    {"quotient_backward_reference", py_quotient_backward_reference, METH_VARARGS,
+     "elements of a quotient's gradient reference: (encodings, entry flags, entry midpoints)"},
     {"fft_reference", py_fft_reference, METH_VARARGS, "blocks of a transform's reference: (encodings, entry flags, entry midpoints, status)"},
     {"fft_tolerance", py_fft_tolerance, METH_VARARGS, "blocks of a transform's tolerance: (tolerances, lows, highs, flags)"},
     {"fft_tolerance_sums", py_fft_tolerance_sums, METH_VARARGS, "a block's input sums for its tolerance, over a share of its ranges"},

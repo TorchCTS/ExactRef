@@ -45,6 +45,35 @@ static void special(fvalue *r, int kind, int neg) {
 /* The overflow result: an infinity, or NaN in a format without one. */
 static void overflowed(fvalue *r, const femu *x, int neg) { special(r, x->has_infinity ? VALUE_INFINITE : VALUE_NAN, neg); }
 
+/* Whether a flush to zero makes a zero of a nonzero value whose highest set bit has the exponent
+   top: the value is below 2**emin (foundations.md, Flush to zero between formats). Every flush of
+   a normal answer is this test, on the exact value before its rounding (R3). */
+int flush_below(int64_t top, int64_t emin) { return top < emin; }
+
+/* *below: whether the nonzero ratio num / den is below 2**emin in magnitude (flush_below for a value known as a ratio). */
+int ratio_flush_below(int *below, const bigint *num, const bigint *den, int64_t emin) {
+    bigint t;
+    big_init(&t);
+    int rc = emin < 0 ? big_shl(&t, num, -emin) : big_shl(&t, den, emin);
+    *below = !rc && num->n && (emin < 0 ? big_cmp_mag(&t, den) < 0 : big_cmp_mag(num, &t) < 0);
+    big_free(&t);
+    return rc;
+}
+
+/* v, with flush a zero of its sign where it is finite, nonzero and below 2**emin. */
+int value_flush(value *v, int flush, int64_t emin) {
+    if (!flush || v->kind != VALUE_FINITE || !v->v.m.n || !flush_below(top_bit(&v->v), emin)) return 0;
+    return dyad_set_si(&v->v, 0, 0);
+}
+
+/* v, with x's flush a zero of its sign where it is finite, nonzero and below 2**emin. */
+void femu_flush(fvalue *v, const femu *x, int64_t emin) {
+    if (x->flush && v->kind == VALUE_FINITE && v->sig && flush_below(v->e + word_bits(v->sig) - 1, emin)) {
+        v->sig = 0;
+        v->e = 0;
+    }
+}
+
 /* r = (-1)**neg (hi 2**64 + lo + a fraction in (0, 1) where sticky) * 2**e, rounded. */
 void femu_round(fvalue *r, const femu *x, int neg, uint64_t hi, uint64_t lo, int64_t e, int sticky) {
     if (!hi && !lo && !sticky) {
@@ -52,6 +81,11 @@ void femu_round(fvalue *r, const femu *x, int neg, uint64_t hi, uint64_t lo, int
         return;
     }
     int64_t bits = hi ? 64 + word_bits(hi) : word_bits(lo), top = e + bits;
+    /* flush: a result whose exact value is below 2**emin becomes a zero of its sign */
+    if (x->flush && flush_below(top - 1, x->emin)) {
+        zero(r, neg);
+        return;
+    }
     /* the unit of the result: p bits below its top, no finer than the subnormal spacing */
     int64_t q = top - x->p > x->emin - x->p + 1 ? top - x->p : x->emin - x->p + 1, shift = q - e;
     uint64_t sig;
@@ -96,8 +130,6 @@ void femu_round(fvalue *r, const femu *x, int neg, uint64_t hi, uint64_t lo, int
     r->neg = neg;
     r->sig = sig;
     r->e = q;
-    /* flush: a result below 2**emin becomes a zero of its sign */
-    if (x->flush && sig && q + word_bits(sig) <= x->emin) r->sig = 0;
     if (!r->sig) r->e = 0;
 }
 
@@ -207,9 +239,9 @@ void femu_add(fvalue *r, const femu *x, const fvalue *a, const fvalue *b) {
 
 /* r = the value a slot of an operand holds (a slot's integer at the operand's exponent, or a
    flagged value's encoding), read in the emulated format's terms: with flush, an input below
-   2**emin is a zero of its sign. Integers wider than the format stay exact here: the callers
-   round them when they enter the arithmetic. */
-void femu_read(fvalue *r, const femu *x, int kind, int neg, uint64_t sig, int64_t e) {
+   its read threshold 2**emin (part_flush_emin of its format) is a zero of its sign. Integers
+   wider than the format stay exact here: the callers round them when they enter the arithmetic. */
+void femu_read(fvalue *r, const femu *x, int kind, int neg, uint64_t sig, int64_t e, int64_t emin) {
     if (kind != VALUE_FINITE) {
         special(r, kind, neg);
         return;
@@ -218,10 +250,7 @@ void femu_read(fvalue *r, const femu *x, int kind, int neg, uint64_t sig, int64_
     r->neg = neg;
     r->sig = sig;
     r->e = sig ? e : 0;
-    if (x->flush && sig && e + word_bits(sig) <= x->emin) {
-        r->sig = 0;
-        r->e = 0;
-    }
+    femu_flush(r, x, emin);
 }
 
 static int finite_value(const fvalue *v) { return v->kind == VALUE_FINITE; }
@@ -375,13 +404,18 @@ static int round_exact(fvalue *r, const femu *x, const floatfmt *f, const dyad *
     big_init(&bits);
     big_init(&sig);
     int kind, neg, rc;
+    if (x->flush && flush_below(top_bit(s), x->emin)) { /* R3: the exact sum is below 2**emin */
+        zero(r, s->m.neg);
+        big_free(&bits);
+        big_free(&sig);
+        return 0;
+    }
     if (!(rc = floatfmt_encode(&bits, f, VALUE_FINITE, s->m.neg, &mag, s->e, x->rnd, OVERFLOW_NAN)) &&
         !(rc = floatfmt_decode(&kind, &neg, &sig, &r->e, f, &bits))) {
         r->kind = kind;
         r->neg = neg;
         r->sig = sig.n ? sig.w[0] : 0;
         if (kind != VALUE_FINITE) r->e = 0;
-        if (x->flush && r->kind == VALUE_FINITE && r->sig && r->e + word_bits(r->sig) <= x->emin) r->sig = 0;
         if (r->kind == VALUE_FINITE && !r->sig) r->e = 0;
     }
     big_free(&bits);

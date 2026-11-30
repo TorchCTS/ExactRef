@@ -596,6 +596,9 @@ int dyad_div(dyad *r, const dyad *x, const dyad *y, int64_t p, int up) {
     return rc;
 }
 
+/* For a >= 0: s = floor(sqrt(a)) and whether a is a perfect square; s may be a. */
+int big_isqrt(bigint *s, int *exact, const bigint *a) { return isqrt_mag(s, exact, a); }
+
 /* r = sqrt(x) rounded. */
 int dyad_sqrt(dyad *r, const dyad *x, int64_t p, int up) {
     if (x->m.neg) return EXACTREF_DOMAIN;

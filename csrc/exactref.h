@@ -79,6 +79,7 @@ int big_div(bigint *q, const bigint *a, const bigint *b, int up);
 int big_copy(bigint *r, const bigint *a);
 int big_divmod(bigint *q, int *exact, const bigint *a, const bigint *b);
 int big_cmp_mag(const bigint *a, const bigint *b);
+int big_isqrt(bigint *s, int *exact, const bigint *a);
 /* A read-only view of a's magnitude: shares a's words, and is never freed or grown. */
 static inline bigint big_magnitude(const bigint *a) {
     bigint v = *a;
@@ -313,6 +314,8 @@ int log_bounds(dyad *lo, dyad *hi, const bigint *m, const bigint *e, int64_t p);
 int pi_bounds(dyad *lo, dyad *hi, int64_t p);
 int cos_sin_bounds(dyad *c, dyad *s, const dyad *x, int64_t p);
 int cos_sin_range(dyad *c, dyad *s, const dyad *lo, const dyad *hi, int64_t p);
+int atan2_bounds(dyad *lo, dyad *hi, const dyad *b, const dyad *a, int64_t p);
+int atan2_range(dyad *lo, dyad *hi, const dyad *a_lo, const dyad *a_hi, const dyad *b_lo, const dyad *b_hi, int64_t p);
 int exp_end(dyad *r, const dyad *x, int64_t p, int up);
 int exp_clamped(dyad *r, const dyad *x, int64_t p, int up);
 int log_end(dyad *r, const dyad *x, int64_t p, int up);
@@ -388,7 +391,7 @@ int bytes_load(bigint *b, const unsigned char *s, size_t n, int big_endian);
 void bytes_store(unsigned char *s, size_t n, const bigint *b);
 int part_read(value *x, const partfmt *p, const unsigned char *data, size_t i, int big_endian);
 int part_write(unsigned char *data, size_t i, const partfmt *p, const value *x);
-/* arrays' elements as Python scalars' encodings and as truth values (array.py) */
+/* arrays' elements as Python scalars' encodings and as truth values (_array.py) */
 uint64_t part_bits(const partfmt *p, const unsigned char *data, size_t i, int big_endian);
 int part_float64(uint64_t *w, const floatfmt *f, const floatfmt *f64, int held, uint64_t bits);
 int elements_nonzero(const partfmt *p, const unsigned char *data, size_t n, size_t components, int big_endian, int every);
@@ -436,6 +439,8 @@ int operand_parts(operand *re, operand *im, const operand *b, int coefficients);
 
 /* operands.c: earlier results as operands, and formats holding others */
 int part_radius(value *r, const value *x, const int64_t *emin);
+int64_t flush_emin(const floatfmt *moved, int64_t compute_emin);
+int64_t part_flush_emin(const partfmt *moved, int64_t compute_emin);
 int part_marks(int flags, const value *v, const value *low, const value *tol);
 int part_covers(const value *o, const value *lo, const value *hi, int flags);
 int format_holds(int *holds, const partfmt *f, const partfmt *g);
@@ -533,15 +538,97 @@ int lean_error(dyad *err, const dyad *lo, const dyad *hi, const round_bound *b, 
 #define FLAG_ALL 7
 #define FLAG_ANY 8
 
-int final_bounds(bigint *tol, bigint *low, bigint *high, int *flags, const floatfmt *out, const floatfmt *f64, int rnd, int ovf,
+int final_bounds(bigint *tol, bigint *low, bigint *high, int *flags, const floatfmt *out, const floatfmt *f64, int rnd, int ovf, int flush, int64_t compute_emin,
                  const dyad *x_lo, const dyad *x_hi, const bigint *reference, int64_t w, int possible);
-int candidate_bounds(bigint *tol, bigint *low, bigint *high, int *flags, const floatfmt *out, const floatfmt *f64, int rnd, int ovf,
+int candidate_bounds(bigint *tol, bigint *low, bigint *high, int *flags, const floatfmt *out, const floatfmt *f64, int rnd, int ovf, int flush, int64_t compute_emin,
                      size_t n, const int *kinds, const int *negs, const bigint *nums, const bigint *dens, const bigint *reference);
 int rounding_interval(dyad *lo, dyad *hi, int *flags, const floatfmt *f, int64_t w);
 int int_bounds(bigint *tol, bigint *low, bigint *high, const floatfmt *f64, int64_t itemsize, int is_signed, int ovf, const bigint *lo,
                const bigint *hi, const bigint *ref);
 int widest_part(bigint *tol, value *lo, value *hi, int *empty, int *flags, const floatfmt *f64, const value *c, size_t n,
                 const value *tols, const value *los, const value *his, const int *part_flags);
+
+/* quotient.c: divide's reference, bounds and normal answer, for real, integer and complex operands (proofs/divide.md) */
+int quotient_reference(unsigned char *enc, unsigned char *flags, unsigned char *mids, const partfmt *px, const unsigned char *x, int x_big,
+                       const partfmt *py, const unsigned char *y, int y_big, size_t i0, size_t i1, const floatfmt *out, size_t size, int rnd,
+                       int ovf);
+int quotient_bounds(unsigned char *tols, unsigned char *lows, unsigned char *highs, unsigned char *flags, const partfmt *px, const unsigned char *x,
+                    int x_big, const partfmt *py, const unsigned char *y, int y_big, const unsigned char *rx, int rx_big, const unsigned char *ry,
+                    int ry_big, const unsigned char *mx, const unsigned char *my, size_t i0, size_t i1, const floatfmt *compute,
+                    const floatfmt *held, int flush, const floatfmt *out, const floatfmt *f64, size_t size, int rnd, int ovf,
+                    const unsigned char *refs, int64_t w,
+                    const int64_t *read_emin);
+int quotient_normal(unsigned char *enc, const partfmt *px, const unsigned char *x, int x_big, const partfmt *py, const unsigned char *y, int y_big,
+                    size_t i0, size_t i1, const floatfmt *compute, const floatfmt *held, int flush, const floatfmt *out, size_t size, int rnd,
+                    int ovf);
+int complex_quotient_reference(unsigned char *enc, unsigned char *flags, unsigned char *mids, const partfmt *px, const unsigned char *x, int x_big,
+                               const partfmt *py, const unsigned char *y, int y_big, size_t i0, size_t i1, const floatfmt *out, size_t size,
+                               int rnd, int ovf);
+int complex_quotient_bounds(unsigned char *tols, unsigned char *lows, unsigned char *highs, unsigned char *flags, const partfmt *px,
+                            const unsigned char *x, int x_big, const partfmt *py, const unsigned char *y, int y_big, const unsigned char *rx,
+                            int rx_big, const unsigned char *ry, int ry_big, const unsigned char *mx, const unsigned char *my, size_t i0, size_t i1,
+                            const floatfmt *compute, int flush, const floatfmt *out, const floatfmt *f64, size_t size, int rnd, int ovf,
+                            const unsigned char *refs, int64_t w,
+                    const int64_t *read_emin);
+int complex_quotient_normal(unsigned char *enc, const partfmt *px, const unsigned char *x, int x_big, const partfmt *py, const unsigned char *y,
+                            int y_big, size_t i0, size_t i1, const floatfmt *compute, int flush, const floatfmt *out, size_t size, int rnd, int ovf);
+int quotient_backward_reference(unsigned char *enc, unsigned char *flags, unsigned char *mids, int which, int parts, const partfmt *pg,
+                                const unsigned char *g, int g_big, const partfmt *pf, const unsigned char *x, int x_big, const unsigned char *y,
+                                int y_big, size_t width, int reduction, size_t i0, size_t i1, const floatfmt *out, size_t size, int rnd, int ovf);
+/* The values one element can take before its final rounding, for candidate_bounds: at most three
+   readings of each operand (as given, converted, flushed), each pair's exact value, its two
+   roundings and a flushed zero. */
+#define QUOTIENT_CANDIDATES 36
+typedef struct {
+    size_t n;
+    int kinds[QUOTIENT_CANDIDATES], negs[QUOTIENT_CANDIDATES];
+    bigint nums[QUOTIENT_CANDIDATES], dens[QUOTIENT_CANDIDATES];
+} candidates;
+int exact_quotient(int *kind, int *neg, bigint *num, bigint *den, const value *x, const value *y);
+int encode_quotient(bigint *bits, const floatfmt *f, int kind, int neg, const bigint *num, const bigint *den, int rnd, int ovf);
+int quotient_decode_value(value *x, const floatfmt *f, const bigint *bits);
+int quotient_operand_readings(value *v, int *count, const value *x, const floatfmt *held, int64_t emin, int flush);
+int quotient_add_candidate(candidates *c, int kind, int neg, const bigint *num, const bigint *den);
+int quotient_add_rounded(candidates *c, const floatfmt *compute, int neg, const bigint *num, const bigint *den, int flush);
+int complex_gradient_special(int *kinds, int *negs, int *zeros, int which, const value *g, const value *w);
+int smith_normal_parts(unsigned char *enc, const value *z, const floatfmt *compute, int flush, const int64_t *emin, const floatfmt *out, size_t size,
+                       int rnd, int ovf);
+
+/* root.c: sqrt's and rsqrt's reference, bounds and normal answer, and their backwards' (proofs/sqrt.md, proofs/rsqrt.md) */
+#define ROOT_SQRT 0
+#define ROOT_RSQRT 1        /* 1 / sqrt(x) in two rounded steps */
+#define ROOT_RSQRT_DIRECT 2 /* one library function: bounds only */
+int root_reference(unsigned char *enc, unsigned char *flags, unsigned char *mids, int op, const partfmt *px, const unsigned char *x, int x_big,
+                   size_t i0, size_t i1, const floatfmt *out, size_t size, int rnd, int ovf);
+int root_bounds(unsigned char *tols, unsigned char *lows, unsigned char *highs, unsigned char *flags, int op, const partfmt *px,
+                const unsigned char *x, int x_big, const unsigned char *rx, int rx_big, const unsigned char *mx, size_t i0, size_t i1,
+                const floatfmt *compute, const floatfmt *held, int flush, int64_t ulps_num, int64_t ulps_den, const floatfmt *out,
+                const floatfmt *f64, size_t size, int rnd, int ovf, const unsigned char *refs, int64_t w);
+int root_normal(unsigned char *enc, int op, const partfmt *px, const unsigned char *x, int x_big, size_t i0, size_t i1, const floatfmt *compute,
+                const floatfmt *held, int flush, const floatfmt *out, size_t size, int rnd, int ovf);
+int root_backward_reference(unsigned char *enc, unsigned char *flags, unsigned char *mids, int op, const partfmt *pg, const unsigned char *g,
+                            int g_big, const partfmt *px, const unsigned char *x, int x_big, size_t i0, size_t i1, const floatfmt *out, size_t size,
+                            int rnd, int ovf);
+int root_backward_bounds(unsigned char *tols, unsigned char *lows, unsigned char *highs, unsigned char *flags, int op, const partfmt *pg,
+                         const unsigned char *g, int g_big, const partfmt *px, const unsigned char *x, int x_big, const unsigned char *rg,
+                         int rg_big, const unsigned char *rx, int rx_big, const unsigned char *mg, const unsigned char *mx, size_t i0, size_t i1,
+                         const floatfmt *compute, int flush, int64_t ulps_num, int64_t ulps_den, const floatfmt *out, const floatfmt *f64,
+                         size_t size, int rnd, int ovf, const unsigned char *refs, int64_t w);
+int root_backward_normal(unsigned char *enc, int op, const partfmt *pg, const unsigned char *g, int g_big, const partfmt *px,
+                         const unsigned char *x, int x_big, size_t i0, size_t i1, const floatfmt *compute, int flush, const floatfmt *out,
+                         size_t size, int rnd, int ovf);
+#define ROOT_SQRT_POLAR 3 /* the polar method for a complex square root: bounds only */
+int complex_root_reference(unsigned char *enc, unsigned char *flags, unsigned char *mids, int op, const partfmt *px, const unsigned char *x,
+                           int x_big, size_t i0, size_t i1, const floatfmt *out, size_t size, int rnd, int ovf);
+int complex_root_backward_reference(unsigned char *enc, unsigned char *flags, unsigned char *mids, int op, const partfmt *pg, const unsigned char *g,
+                                    int g_big, const partfmt *px, const unsigned char *x, int x_big, size_t i0, size_t i1, const floatfmt *out,
+                                    size_t size, int rnd, int ovf);
+int complex_root_bounds(unsigned char *tols, unsigned char *lows, unsigned char *highs, unsigned char *flags, int op, const partfmt *px,
+                        const unsigned char *x, int x_big, const unsigned char *rx, int rx_big, const unsigned char *mx, size_t i0, size_t i1,
+                        const floatfmt *compute, int flush, const int64_t *units, const floatfmt *out, const floatfmt *f64, size_t size, int rnd,
+                        int ovf, const unsigned char *refs, int64_t w);
+int complex_root_normal(unsigned char *enc, int op, const partfmt *px, const unsigned char *x, int x_big, size_t i0, size_t i1,
+                        const floatfmt *compute, int flush, const floatfmt *out, size_t size, int rnd, int ovf);
 
 /* fft.c: discrete Fourier transforms' reference and tolerance (proofs/fft.md). The scale codes: 1, 1/n, 1/sqrt(n). */
 #define FFT_NORM_ONE 0
@@ -713,7 +800,7 @@ typedef struct {
     int normal, flush, has_p, has_c, has_infinity, operand_ok;
     int64_t K, kappa, kappa_c, edges, c_factor, c_extra, inverse;
     dyad half_r, constant, g; /* B = X2 half_r + constant + moved g */
-    dyad theta, tiny;         /* the overflow threshold, and 2**emin, below which a c part may flush */
+    dyad theta, tiny;         /* the overflow threshold, and C's read threshold, below which a c part may flush */
 } gemm_bounds;
 
 int gemm_channels_set(gemm_channels *x, const dyad *alpha, const dyad *beta, int parts);
@@ -724,7 +811,7 @@ int gemm_fold_set(gemm_fold *x, const gemm_channels *ch, const floatfmt *f, int 
 void gemm_fold_free(gemm_fold *x);
 int gemm_fold_bound(dyad *r, const gemm_fold *x, int part, const dyad *X, int64_t w);
 int gemm_bounds_init(gemm_bounds *g, const floatfmt *f, int flush, int normal, int64_t K, const gemm_channels *ch, const gemm_fold *fold, int c_terms,
-                     const dyad *W, int64_t w);
+                     int64_t c_emin, const dyad *W, int64_t w);
 void gemm_bounds_free(gemm_bounds *g);
 int gemm_box(dyad *lo, dyad *hi, int *checked, int *flags, const gemm_bounds *g, int normal_flags, int part, const product_sums *const P[2],
              const dyad *const c[2], const dyad *const rc_c[2]);
@@ -762,6 +849,8 @@ typedef struct {
     partfmt cf, f64;
     bigint nan[4];
     gemm_fold fold; /* alpha's fold into an operand element in the compute format, set per tolerance call (gemm_fold_set) */
+    int64_t divisor; /* without gemm's epilogue (!on): a count n >= 1 that each sum is divided by (mean: proofs/mean.md), -1
+                        for an empty mean (0 / 0), 0 for no division */
 } epilogue;
 
 void epilogue_free(epilogue *x);
@@ -785,6 +874,36 @@ int product_reference_run(unsigned char *enc, unsigned char *fl, unsigned char *
 int product_int_bounds_run(unsigned char *t, unsigned char *lo_out, unsigned char *hi_out, unsigned char *fl, const operand *a, const operand *b,
                            const operand *ra, const operand *rb, const addressing *where, const epilogue *epi, const partfmt *pf, const floatfmt *f64,
                            int ovf, const unsigned char *refs, size_t o0, size_t count);
+/* running.c: running sums along the rows of a rows x n array of real parts (proofs/cumulative_sum.md) */
+int running_reference_run(unsigned char *enc, unsigned char *fl, unsigned char *mid, const partfmt *px, const unsigned char *x, int x_big,
+                          size_t r0, size_t r1, size_t n, const partfmt *pf_out, int rnd, int ovf, size_t *bad, bigint *bad_value);
+int running_bounds_run(unsigned char *t, unsigned char *lo_out, unsigned char *hi_out, unsigned char *fl, const partfmt *px, const unsigned char *x,
+                       int x_big, const unsigned char *rx, int rx_big, const unsigned char *mx, size_t r0, size_t r1, size_t n,
+                       const floatfmt *compute, int flush, int normal, int held, const floatfmt *f, const floatfmt *f64, int rnd, int ovf,
+                       const unsigned char *refs, int64_t w);
+int running_normal_run(unsigned char *enc, const partfmt *px, const unsigned char *x, int x_big, size_t r0, size_t r1, size_t n,
+                       const floatfmt *compute, int flush, const floatfmt *f, int rnd, int ovf);
+
+/* var's operands for one real part of the input (product.c): the rows times ones for S1, and each row times itself
+   for S2, as two product calls address them */
+typedef struct {
+    const operand *a1, *b1, *a2, *b2;
+    addressing w1, w2;
+} var_part;
+int var_reference_run(unsigned char *enc, unsigned char *fl, unsigned char *mid, const var_part *parts, int nparts, int64_t n, int64_t cn, int64_t cd,
+                      const floatfmt *f, int rnd, int ovf, size_t o0, size_t count);
+/* the means the two-pass method's implementations may hold for one part, per output: the lowest and highest finite
+   ones (little-endian, in a part format) and the mean's flags (NULL: none) */
+typedef struct {
+    const unsigned char *low, *high, *flags;
+} var_means;
+int var_welford_run(unsigned char *t, unsigned char *lo_out, unsigned char *hi_out, unsigned char *fl, const var_part *parts,
+                    const operand *const *ras, int nparts, const unsigned char *marks, int64_t n, int64_t cn, int64_t cd, const floatfmt *compute,
+                    int flush, const floatfmt *f, const floatfmt *f64, int rnd, int ovf, int64_t w, const unsigned char *refs, size_t o0, size_t count,
+                    const var_means *means, const partfmt *pm);
+int var_backward_reference_run(unsigned char *enc, unsigned char *fl, unsigned char *mid, const var_part *part, const partfmt *pg,
+                               const unsigned char *g, int g_big, int64_t n, int64_t cn, int64_t cd, const floatfmt *f, int rnd, int ovf, size_t o0,
+                               size_t count);
 int product_normal_run(unsigned char *enc, const operand *a, const operand *const bs[2], const addressing *where, const epilogue *epi,
                        const floatfmt *compute, int flush, int exact_terms, const floatfmt *f, int rnd, int ovf, size_t o0, size_t count);
 int product_algorithm_run(unsigned char *enc, const operand *a, const operand *b, const addressing *where, const floatfmt *acc, int acc_rnd,
@@ -813,7 +932,11 @@ void femu_round(fvalue *r, const femu *x, int neg, uint64_t hi, uint64_t lo, int
 void femu_mul(fvalue *r, const femu *x, const fvalue *a, const fvalue *b);
 void femu_add(fvalue *r, const femu *x, const fvalue *a, const fvalue *b);
 void femu_add_exact(fvalue *r, const femu *x, const fvalue *a, const fvalue *b);
-void femu_read(fvalue *r, const femu *x, int kind, int neg, uint64_t sig, int64_t e);
+void femu_read(fvalue *r, const femu *x, int kind, int neg, uint64_t sig, int64_t e, int64_t emin);
+int flush_below(int64_t top, int64_t emin);
+int ratio_flush_below(int *below, const bigint *num, const bigint *den, int64_t emin);
+int value_flush(value *v, int flush, int64_t emin);
+void femu_flush(fvalue *v, const femu *x, int64_t emin);
 void femu_slot_sum(fvalue *r, const femu *x, fvalue *v, size_t n);
 typedef struct {      /* a named algorithm's term */
     fvalue v;         /* the product's kind and sign by IEEE's rules; with rounded products, its rounding to the accumulator */
@@ -1127,7 +1250,7 @@ int acc_apply(ivl *x, const att_acc *c, size_t n, const dyad *mass, int64_t w, i
 int prog_score(ivl *s, int *unb, const att_prog *g, const product_sums *ps, int64_t E);
 int lean_vanish(ivl *x, int *unb, unsigned char *vanish, const round_bound *b, int64_t w);
 int prog_logit(ivl *x, int *unb, unsigned char *vanish, const att_prog *g, const ivl *score, const ivl *bias);
-int prog_bias(ivl *b, int *unb, unsigned char *vanish, const att_prog *g, const dyad *value, const dyad *radius);
+int prog_bias(ivl *b, int *unb, unsigned char *vanish, const att_prog *g, int64_t emin, const dyad *value, const dyad *radius);
 int acc_of(att_acc *c, const att_acc_set *a, int64_t first, int64_t last, int64_t w, int flush);
 int acc_units(dyad *r, dyad *a, dyad *a2, dyad *theta, int *bad, const floatfmt *f, int rnd, int flush);
 int acc_terms(dyad *gamma, dyad *constant, dyad *largest, int *bounded, const att_acc_set *a, int64_t n, int64_t w, int flush);
@@ -1522,6 +1645,7 @@ typedef struct {           /* matrix_exp's tolerance for a batch of matrices */
     floatfmt F, out, f64;  /* the compute format, the output part format, float64 */
     bigint F_nan[2], out_nan[2], f64_nan[2]; /* their NaN encodings, which F, out and f64 point to */
     int flush, rnd, ovf;
+    int64_t read_emin;     /* with flush: an entry part below 2**read_emin may be read as zero (part_flush_emin) */
     size_t size;           /* the output part's bytes */
     dyad allowance;        /* the factor c (n + 16) 2**-p, rounded up */
     round_bound held;         /* Lemma 1 at F */
@@ -1543,7 +1667,7 @@ typedef struct {           /* matrix_exp's tolerance for a batch of matrices */
 } mtol;
 
 void mtol_free(mtol *x);
-int mtol_init(mtol *x, size_t count, size_t n, int parts, int radii, size_t r0, size_t r1, size_t c0, size_t c1, const floatfmt *F, int flush,
+int mtol_init(mtol *x, size_t count, size_t n, int parts, int radii, size_t r0, size_t r1, size_t c0, size_t c1, const floatfmt *F, int flush, int64_t read_emin,
               const bigint *allow_num, const bigint *allow_den, const floatfmt *out, size_t size, int rnd, int ovf, const floatfmt *f64,
               const unsigned char *refs);
 int mtol_next(mtol *x, size_t *tiles);

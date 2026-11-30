@@ -66,8 +66,14 @@ static int rat_reduce(rat *x) {
     big_init(&g);
     big_init(&q);
     x->num.neg = x->den.neg = 0;
-    rc = big_gcd(&g, &x->num, &x->den);
-    if (!rc && (g.n != 1 || g.w[0] != 1)) {
+    int64_t two = big_trailing(&x->den);
+    if (two == big_bits(&x->den) - 1) {
+        /* a power-of-two denominator: the common factor is a power of two as well */
+        int64_t common = big_trailing(&x->num);
+        if (common > two) common = two;
+        rc = common ? big_shr(&x->num, &x->num, common, 0) : 0;
+        if (!rc && common) rc = big_shr(&x->den, &x->den, common, 0);
+    } else if (!(rc = big_gcd(&g, &x->num, &x->den)) && (g.n != 1 || g.w[0] != 1)) {
         if (!(rc = big_divmod(&q, &exact, &x->num, &g)) && !(rc = big_copy(&x->num, &q)) && !(rc = big_divmod(&q, &exact, &x->den, &g)))
             rc = big_copy(&x->den, &q);
     }

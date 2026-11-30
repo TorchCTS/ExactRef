@@ -8,7 +8,7 @@ from fractions import Fraction
 from . import _native, formats
 from ._dlpack import from_dlpack
 from ._fenv import ieee
-from .array import Array, MutableArray, _nonzero
+from ._array import Array, MutableArray, _nonzero
 from .formats import (FLOAT_OVERFLOW, INT_OVERFLOW, Format, Rounding, UnsupportedFormatError, _check_overflow, _check_rounding, _float_codes,
                       _layout, _part_format, get_format)
 from .values import ComplexValue, FloatValue

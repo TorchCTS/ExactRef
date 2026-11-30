@@ -13,7 +13,7 @@ from ..accumulation import MMA, MMAStep
 from ..algorithm import Algorithm
 from . import _mma
 from ._mma import mma_terms
-from ..array import Array
+from .._array import Array
 from ..boundaries import NO_INTEGER_GRADIENT, Boundary, OpSpec, Uses, register
 from ..formats import Format, Rounding, float32
 from ..result import ALL, ANY, Bounds, Result, check_kind, check_standard, checked_output, exact_bounds

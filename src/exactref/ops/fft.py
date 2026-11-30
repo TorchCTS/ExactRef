@@ -12,7 +12,7 @@ from fractions import Fraction
 from .. import _native
 from .._fenv import ieee
 from ..algorithm import Algorithm, ErrorModel
-from ..array import Array
+from .._array import Array
 from ..boundaries import NO_INTEGER_GRADIENT, Boundary, OpSpec, register
 from ..exact import ExactArray, start_precision
 from ..formats import Format, Rounding, _float_codes, _part_format, complex32, complex64, complex128, float64, get_format, uint8

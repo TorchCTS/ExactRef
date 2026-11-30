@@ -139,7 +139,7 @@ void gemm_bounds_free(gemm_bounds *g) {
    batch's matrices hold (used when alpha's channels are not exact), each rounded up to w bits.
    The normal form is for a real alpha only. */
 int gemm_bounds_init(gemm_bounds *g, const floatfmt *f, int flush, int normal, int64_t K, const gemm_channels *ch, const gemm_fold *fold, int c_terms,
-                     const dyad *W, int64_t w) {
+                     int64_t c_emin, const dyad *W, int64_t w) {
     dyad *all[] = GEMM_DYADS(g);
     for (size_t i = 0; i < sizeof all / sizeof *all; i++) dyad_init(all[i]);
     dyad r, a, a2, top, absolute, t, u, G;
@@ -164,7 +164,7 @@ int gemm_bounds_init(gemm_bounds *g, const floatfmt *f, int flush, int normal, i
     int rc = dyad_set_si(&r, 1, -p);
     if (!rc) rc = dyad_set_si(&a, 1, flush ? f->emin : f->emin - p);
     if (!rc) rc = dyad_set_si(&a2, flush ? 1 : 0, f->emin);
-    if (!rc) rc = dyad_set_si(&g->tiny, 1, f->emin);
+    if (!rc) rc = dyad_set_si(&g->tiny, 1, c_emin); /* C's read threshold */
     /* top = max(1, |sigma|) over the channels; 1 / |sigma| <= 2**inverse for each */
     g->inverse = 0;
     if (!rc) rc = dyad_set_si(&top, 1, 0);

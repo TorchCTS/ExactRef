@@ -7,7 +7,7 @@ from collections.abc import Sequence
 from fractions import Fraction
 
 from .. import _native
-from ..array import Array, as_parts_layout, interleave_elements, row_major_strides, take_elements
+from .._array import Array, as_parts_layout, interleave_elements, row_major_strides, take_elements
 from ..convert import asarray
 from ..formats import (
     ComplexFormat,
@@ -29,6 +29,7 @@ from ..formats import (
 )
 from ..result import Bounds, BoundsCallback, NormalCallback, Result, exact_bounds
 from ..values import ComplexValue, FloatValue
+from ._rounding import compute_format
 from ._shapes import broadcast_index, iter_indices
 
 
@@ -36,17 +37,22 @@ class Operand:
     """An operation's input: an array, or an earlier result's ``rounded`` values, which the
     implementation under test may have stored anywhere that result's bounds allow."""
 
-    __slots__ = ("array", "_bounds", "_normal")
+    __slots__ = ("array", "_bounds", "_normal", "_earlier", "held")
 
-    def __init__(self, array: Array, bounds: BoundsCallback[Bounds] | None = None, normal: NormalCallback[Array] | None = None) -> None:
+    def __init__(self, array: Array, bounds: BoundsCallback[Bounds] | None = None, normal: NormalCallback[Array] | None = None,
+                 earlier: bool | None = None, held=None) -> None:
         self.array = array
-        self._bounds = bounds  # laid out as array's elements
+        self._bounds = bounds  # laid out as array's elements; may give None: every value exact
         self._normal = normal
+        # whether the bounds are an earlier result's (by default: where there are bounds); an
+        # array read through a conversion has bounds only for a flush (read_from)
+        self._earlier = bounds is not None if earlier is None else earlier
+        self.held = held  # the float format the values were held in before a conversion (read_from); None: array's own
 
     @property
     def uncertain(self) -> bool:
         """Whether this is an earlier result's values (stored anywhere its bounds allow)."""
-        return self._bounds is not None
+        return self._earlier
 
     def bounds(self, compute, ulps, flush: bool, standard: str, workers=None) -> Bounds | None:
         """The earlier result's bounds, laid out as ``array``'s elements; None when every value
@@ -101,7 +107,53 @@ class Operand:
             data = _native.recode(bytes(array.buffer), array.byteorder == "big", source._layout, target._layout)
             return Array(fmt, array.shape, data)
 
-        return self._mapped(convert, lambda found: Bounds(found.tolerance, convert(found.low), convert(found.high), found.flags))
+        held = self.array.dtype
+        return self._mapped(convert, lambda found: Bounds(found.tolerance, convert(found.low), convert(found.high), found.flags)).read_from(held)
+
+    def read_from(self, held) -> Operand:
+        """This operand, whose values an implementation held in the format ``held`` and read
+        through a conversion to this array's format: with flush to zero the conversion may
+        give a zero for a value below ``held``'s flush threshold (``proofs/foundations.md``,
+        Flush to zero between formats, Promoted operands). The bounds then give such a part a
+        radius that covers the zero, and the normal values have it as a zero. Without a flush,
+        and where no part is below the threshold, the bounds and normal values are the
+        operand's own. An integer or bool ``held`` has no threshold."""
+        part = _part_format(held)
+        if not isinstance(part, FloatFormat):
+            return self
+        array, own_bounds, own_normal = self.array, self._bounds, self._normal
+        layout = _part_format(array.dtype)._layout
+
+        def thresholds(compute, flush):
+            # (held's threshold, the compute format's), each an exponent, where the first is higher
+            if not flush:
+                return None
+            emin = compute_format(compute, array.dtype).emin
+            limit = _native.flush_emin(part._layout, emin)
+            return (limit, emin) if limit > emin else None
+
+        def bounds(compute, ulps, flush, standard, workers=None):
+            found = None if own_bounds is None else own_bounds(compute, ulps, flush, standard, workers)
+            limits = thresholds(compute, flush)
+            if limits is None:
+                return found
+            base = exact_bounds(array) if found is None else found
+            radii = base.tolerance
+            given = bytes(radii.buffer)
+            widened = _native.radius_parts(layout, bytes(array.buffer), array.byteorder == "big", float64._layout, given, radii.byteorder == "big", 0,
+                                           array.size * array.dtype.components, *limits)
+            if radii.byteorder == "little" and widened == given:
+                return found
+            return Bounds(Array(radii.dtype, radii.shape, widened), base.low, base.high, base.flags)
+
+        def normal(compute, flush, workers=None):
+            values = array if own_normal is None else own_normal(compute, flush, workers)
+            limits = thresholds(compute, flush)
+            if limits is None:
+                return values
+            return Array(values.dtype, values.shape, _native.flush_parts(bytes(values.buffer), values.byteorder == "big", layout, limits[0]))
+
+        return Operand(array, bounds, normal, self._earlier, held)
 
     def as_real(self) -> Operand:
         """A complex operand's parts as a real operand of shape ``shape + (2,)``, each part
@@ -119,12 +171,13 @@ class Operand:
         source, normal = self._bounds, self._normal
 
         def mapped_bounds(compute, ulps, flush, standard, workers=None):
-            return bounds(source(compute, ulps, flush, standard, workers))
+            found = source(compute, ulps, flush, standard, workers)
+            return None if found is None else bounds(found)
 
         def mapped_normal(compute, flush, workers=None):
             return values(normal(compute, flush, workers))
 
-        return Operand(values(self.array), None if source is None else mapped_bounds, None if normal is None else mapped_normal)
+        return Operand(values(self.array), None if source is None else mapped_bounds, None if normal is None else mapped_normal, self._earlier, self.held)
 
 def grad_operand(op: str, grad, shape: tuple, fmt, kind: str | None = None) -> Operand:
     """A backward's output gradient ``grad`` as an operand, for inputs of format ``fmt``: the
@@ -157,15 +210,17 @@ def stacked(operands: list, shape: tuple) -> Operand:
     if len({(x.array.dtype, x.array.size) for x in operands}) != 1:
         raise RuntimeError(f"internal error: stacked operands of {', '.join(f'{x.array.dtype.name} {x.array.shape}' for x in operands)}")
     def stacked_bounds(compute, ulps, flush, standard, workers=None):
-        found = [exact_bounds(x.array) if x._bounds is None else x._bounds(compute, ulps, flush, standard, workers) for x in operands]
-        return Bounds.interleaved(found, shape)
+        found = [None if x._bounds is None else x._bounds(compute, ulps, flush, standard, workers) for x in operands]
+        if all(f is None for f in found):
+            return None
+        return Bounds.interleaved([exact_bounds(x.array) if f is None else f for x, f in zip(operands, found)], shape)
 
     def stacked_normal(compute, flush, workers=None):
         return interleave_elements([x.normal(compute, flush, workers) for x in operands], shape)
 
     bounds = stacked_bounds if any(x._bounds is not None for x in operands) else None
     normal = stacked_normal if any(x._normal is not None for x in operands) else None
-    return Operand(interleave_elements([x.array for x in operands], shape), bounds, normal)
+    return Operand(interleave_elements([x.array for x in operands], shape), bounds, normal, any(x.uncertain for x in operands))
 
 
 _STANDARD = {
@@ -173,6 +228,32 @@ _STANDARD = {
     "complex": [complex64, complex128],
     "int": [int8, uint8, int16, int32, int64],
 }
+
+
+def concatenated(first: Operand, second: Operand) -> Operand:
+    """Two operands of one dtype as one flat operand: ``first``'s elements, then ``second``'s."""
+    n1, n2 = first.array.size, second.array.size
+    total = (n1 + n2,)
+
+    def flat(array: Array) -> bytes:
+        return bytes(take_elements(array, range(array.size), (array.size,)).buffer)  # little-endian
+
+    def both(a: Array, b: Array) -> Array:
+        return Array(a.dtype, total, flat(a) + flat(b))
+
+    def bounds(compute, ulps, flush, standard, workers=None):
+        found = [None if x._bounds is None else x._bounds(compute, ulps, flush, standard, workers) for x in (first, second)]
+        if found == [None, None]:
+            return None
+        found = [exact_bounds(x.array) if f is None else f for x, f in zip((first, second), found)]
+        return Bounds(*(both(a, b) for a, b in zip(found[0]._arrays(), found[1]._arrays())))
+
+    def normal(compute, flush, workers=None):
+        return both(first.normal(compute, flush, workers), second.normal(compute, flush, workers))
+
+    uncertain = first._bounds is not None or second._bounds is not None
+    held = first._normal is not None or second._normal is not None
+    return Operand(both(first.array, second.array), bounds if uncertain else None, normal if held else None, first.uncertain or second.uncertain)
 
 
 def holds(f, g) -> bool:

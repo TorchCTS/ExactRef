@@ -24,7 +24,10 @@ exactly (as PyTorch promotes). A scalar operand is taken by its value and held
 exactly in a format that represents it: a Python scalar, and an array of shape
 () beside an operand with dimensions, which PyTorch leaves out of the
 promotion, whatever its format. Neither changes a value, so the exact product
-is the same, and the model has no rounding of a scalar: its one rounding before
+is the same (with flush to zero, an implementation may read a promoted
+operand's value, or such an array of shape (), as zero where it is below its
+own format's threshold: `foundations.md`, Flush to zero between formats,
+Promoted operands; the model takes it as an input with that radius), and the model has no rounding of a scalar: its one rounding before
 the output's is the product's. An integer scalar is not wrapped to the
 array's format first either, so with overflow "saturate" or "error" an exact
 product outside the output format saturates or raises. An earlier result of
@@ -71,7 +74,9 @@ each scalar operand s to nearest even to a format H (`held`: the array
 operands' promoted format, the compute format, or a format given; a complex s
 part by part), a value past H's range giving an infinity (NaN in a format
 without one), as a cast does; then it computes the product as the model above
-does. With a sequence of formats H_1, ..., H_m, the held value is s rounded
+does. With flush to zero, a scalar operand that is an array of shape () may
+be read as zero where it is below its own format's threshold, as a promoted
+operand is. With a sequence of formats H_1, ..., H_m, the held value is s rounded
 to each in turn, fl_H(s) = fl_Hm(... fl_H1(s)), as an implementation that
 converts s through another format does (PyTorch converts a float64 value to
 bfloat16 through float32). PyTorch's CPU kernels hold their scalars so (the

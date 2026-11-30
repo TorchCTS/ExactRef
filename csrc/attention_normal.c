@@ -50,11 +50,21 @@ int normal_scale(int *kind, int *neg, bigint *sig, int64_t *e, const floatfmt *f
     return rc;
 }
 
-/* The value v, exactly a dyad, rounded once into the compute format (IEEE overflow), then read
-   with the flush; an exact zero is +0. */
+/* r = the finite or special value (kind, neg, sig 2**e) of the compute format, and with the flush a zero of its sign
+   where below says the exact value before its rounding is below 2**emin (foundations.md, R3). */
+static void rounded_value(fvalue *r, const femu *x, int kind, int neg, uint64_t sig, int64_t e, int below) {
+    femu_read(r, x, kind, neg, sig, e, INT64_MIN); /* as it is: no read flushes it */
+    if (x->flush && below && r->kind == VALUE_FINITE) {
+        r->sig = 0;
+        r->e = 0;
+    }
+}
+
+/* The value v, exactly a dyad, rounded once into the compute format (IEEE overflow), with
+   the flush; an exact zero is +0. */
 static int round_once(fvalue *r, const femu *x, const floatfmt *f, const dyad *v) {
     if (!v->m.n) {
-        femu_read(r, x, VALUE_FINITE, 0, 0, 0);
+        femu_read(r, x, VALUE_FINITE, 0, 0, 0, x->emin);
         return 0;
     }
     bigint bits, sig, mag;
@@ -67,7 +77,7 @@ static int round_once(fvalue *r, const femu *x, const floatfmt *f, const dyad *v
     mag.neg = 0;
     if (!rc) rc = floatfmt_encode(&bits, f, VALUE_FINITE, v->m.neg, &mag, v->e, ROUND_NEAREST_EVEN, OVERFLOW_NAN);
     if (!rc) rc = floatfmt_decode(&kind, &neg, &sig, &e, f, &bits);
-    if (!rc) femu_read(r, x, kind, neg, sig.n ? sig.w[0] : 0, e);
+    if (!rc) rounded_value(r, x, kind, neg, sig.n ? sig.w[0] : 0, e, flush_below(top_bit(v), x->emin));
     big_free(&bits);
     big_free(&sig);
     big_free(&mag);
@@ -91,7 +101,7 @@ static int rounded_function(fvalue *r, const femu *x, const floatfmt *f, const d
     if (!is_log) {
         rc = dyad_set_si(&cut, -(int64_t)(-x->emin + x->p + 2), 0);
         if (!rc && dyad_cmp(v, &cut) < 0) {
-            femu_read(r, x, VALUE_FINITE, 0, 0, 0);
+            femu_read(r, x, VALUE_FINITE, 0, 0, 0, x->emin);
             goto done;
         }
     } else {
@@ -123,7 +133,10 @@ static int rounded_function(fvalue *r, const femu *x, const floatfmt *f, const d
         if (!rc && big_cmp_mag(&bl, &bh) == 0) { /* encodings: nonnegative integers */
             int kind, neg;
             int64_t ee;
-            if (!(rc = floatfmt_decode(&kind, &neg, &n, &ee, f, &bl))) femu_read(r, x, kind, neg, n.n ? n.w[0] : 0, ee);
+            /* with the flush, both ends on one side of 2**emin too: the exact value's side decides the flush */
+            int below_lo = !lo.m.n || flush_below(top_bit(&lo) + shift, x->emin), below_hi = !hi.m.n || flush_below(top_bit(&hi) + shift, x->emin);
+            if (x->flush && below_lo != below_hi) continue;
+            if (!(rc = floatfmt_decode(&kind, &neg, &n, &ee, f, &bl))) rounded_value(r, x, kind, neg, n.n ? n.w[0] : 0, ee, below_lo);
             break;
         }
     }
@@ -139,7 +152,7 @@ done:
 }
 
 /* a / b for a value a and a finite positive b of the compute format, correctly rounded (IEEE's
-   special cases for a), then read with the flush. */
+   special cases for a), with the flush. */
 static int divide(fvalue *r, const femu *x, const floatfmt *f, const fvalue *a, const fvalue *b) {
     if (a->kind != VALUE_FINITE || !a->sig) {
         *r = *a; /* NaN, an infinity over a positive value, or a zero of a's sign */
@@ -158,7 +171,9 @@ static int divide(fvalue *r, const femu *x, const floatfmt *f, const fvalue *a, 
     if (!rc) rc = d >= 0 ? big_shl(&na, &na, d) : big_shl(&nb, &nb, -d);
     if (!rc) rc = floatfmt_encode_ratio(&bits, f, a->neg != b->neg, &na, &nb, ROUND_NEAREST_EVEN, OVERFLOW_NAN);
     if (!rc) rc = floatfmt_decode(&kind, &neg, &sig, &e, f, &bits);
-    if (!rc) femu_read(r, x, kind, neg, sig.n ? sig.w[0] : 0, e);
+    int below = 0;
+    if (!rc) rc = ratio_flush_below(&below, &na, &nb, x->emin);
+    if (!rc) rounded_value(r, x, kind, neg, sig.n ? sig.w[0] : 0, e, below);
     big_free(&na);
     big_free(&nb);
     big_free(&bits);
@@ -184,13 +199,15 @@ static int greater(const fvalue *a, const fvalue *b) {
     return g;
 }
 
-/* the value encoded in fmt with the call's rounding and overflow, into out */
-static int encode_into(unsigned char *out, size_t size, const floatfmt *fmt, const fvalue *v, int rnd, int ovf) {
+/* the value encoded in fmt with the call's rounding and overflow (and x's flush), into out */
+static int encode_into(unsigned char *out, size_t size, const floatfmt *fmt, const fvalue *v, int rnd, int ovf, const femu *x) {
     bigint bits, sig;
     big_init(&bits);
     big_init(&sig);
-    int rc = big_set_word(&sig, v->sig, 0);
-    if (!rc) rc = floatfmt_encode(&bits, fmt, v->kind, v->neg, &sig, v->e, rnd, ovf);
+    fvalue w = *v; /* R3: the last rounding flushes a value below the output's threshold */
+    femu_flush(&w, x, flush_emin(fmt, x->emin));
+    int rc = big_set_word(&sig, w.sig, 0);
+    if (!rc) rc = floatfmt_encode(&bits, fmt, w.kind, w.neg, &sig, w.e, rnd, ovf);
     if (!rc) bytes_store(out, size, &bits);
     big_free(&bits);
     big_free(&sig);
@@ -201,7 +218,7 @@ static int encode_into(unsigned char *out, size_t size, const floatfmt *fmt, con
    value finite, Lemma O's slots (the values are overwritten) */
 static void index_sum(fvalue *r, const femu *x, fvalue *v, size_t n) {
     if (!n) {
-        femu_read(r, x, VALUE_FINITE, 0, 0, 0);
+        femu_read(r, x, VALUE_FINITE, 0, 0, 0, x->emin);
         return;
     }
     fvalue acc = v[0];
@@ -237,7 +254,7 @@ int att_normal_softmax(int *kind, fvalue *top, fvalue *total, fvalue *logits, fv
     for (size_t j = 0; !rc && j < S; j++) {
         if ((rc = product_normal(&s, scratch, x, a->q, qr, a->k, kr0 + j))) break;
         int masked = 0;
-        femu_read(&bias, x, VALUE_FINITE, 0, 0, 0);
+        femu_read(&bias, x, VALUE_FINITE, 0, 0, 0, x->emin);
         if (a->causal) {
             masked = j > i;
         } else if (a->mask && !a->mask_float) {
@@ -247,9 +264,9 @@ int att_normal_softmax(int *kind, fvalue *top, fvalue *total, fvalue *logits, fv
             uint64_t msig;
             int64_t me;
             att_mask_read(&mk, &mneg, &msig, &me, a, moff + j * mstep);
-            femu_read(&bias, x, mk, mneg, msig, me);
+            femu_read(&bias, x, mk, mneg, msig, me, flush_emin(&a->mask_fmt, x->emin));
         }
-        if (masked) femu_read(&bias, x, VALUE_INFINITE, 1, 0, 0);
+        if (masked) femu_read(&bias, x, VALUE_INFINITE, 1, 0, 0, x->emin);
         if (s.kind != VALUE_FINITE || nm->sigma.kind != VALUE_FINITE) {
             femu_mul(&d, x, &s, &nm->sigma); /* an infinite or NaN score or scale: IEEE's special values */
             femu_add(&logits[j], x, &d, &bias);
@@ -274,16 +291,16 @@ int att_normal_softmax(int *kind, fvalue *top, fvalue *total, fvalue *logits, fv
     /* the weights: exp of each shift, correctly rounded (0 for -inf, 1 for a zero shift) */
     for (size_t j = 0; !rc && !(*kind == 1 || *kind == 2) && j < S; j++) {
         if (*kind == 3) {
-            femu_read(&weights[j], x, VALUE_FINITE, 0, 0, 0);
+            femu_read(&weights[j], x, VALUE_FINITE, 0, 0, 0, x->emin);
             continue;
         }
         fvalue neg_top = *top;
         neg_top.neg = !top->neg;
         femu_add(&d, x, &logits[j], &neg_top);
         if (d.kind == VALUE_INFINITE && d.neg)
-            femu_read(&weights[j], x, VALUE_FINITE, 0, 0, 0);
+            femu_read(&weights[j], x, VALUE_FINITE, 0, 0, 0, x->emin);
         else if (d.kind == VALUE_FINITE && !d.sig)
-            femu_read(&weights[j], x, VALUE_FINITE, 0, 1, 0);
+            femu_read(&weights[j], x, VALUE_FINITE, 0, 1, 0, x->emin);
         else if (!(rc = fvalue_dyad(&t1, &d)))
             rc = rounded_function(&weights[j], x, f, &t1, 0);
     }
@@ -311,12 +328,12 @@ int att_normal_row(const att_call *a, const att_normal *nm, size_t qr, size_t i,
         rc = EXACTREF_NOMEM;
         goto done;
     }
-    femu_read(&nan, x, VALUE_NAN, 0, 0, 0);
+    femu_read(&nan, x, VALUE_NAN, 0, 0, 0, x->emin);
     if ((rc = att_normal_softmax(&kind, &top, &total, logits, weights, terms, scratch, a, nm, qr, i, moff, mstep, kr0))) goto done;
     if (kind == 1 || kind == 2) { /* a NaN or +inf logit makes the row NaN; logsumexp NaN or +inf */
-        for (size_t c = 0; !rc && c < Ev; c++) rc = encode_into(enc + c * a->out_size, a->out_size, &a->out, &nan, a->rnd, a->ovf);
-        femu_read(&lse, x, kind == 1 ? VALUE_NAN : VALUE_INFINITE, 0, 0, 0);
-        if (!rc) rc = encode_into(lse_enc, a->lse_size, &a->lse, &lse, a->lrnd, a->lovf);
+        for (size_t c = 0; !rc && c < Ev; c++) rc = encode_into(enc + c * a->out_size, a->out_size, &a->out, &nan, a->rnd, a->ovf, x);
+        femu_read(&lse, x, kind == 1 ? VALUE_NAN : VALUE_INFINITE, 0, 0, 0, x->emin);
+        if (!rc) rc = encode_into(lse_enc, a->lse_size, &a->lse, &lse, a->lrnd, a->lovf, x);
         goto done;
     }
     /* each column's sum of the weights times the values in index order, then over the row sum */
@@ -327,21 +344,21 @@ int att_normal_row(const att_call *a, const att_normal *nm, size_t qr, size_t i,
             uint64_t vs;
             int64_t ve;
             element_decode_slot(&vk, &vn, &vs, &ve, a->v, (vr0 + j) * Ev + c); /* any slot: wide, flagged, non-finite, -0 */
-            femu_read(&v, x, vk, vn, vs, ve);
+            femu_read(&v, x, vk, vn, vs, ve, part_flush_emin(&a->v->pf, x->emin));
             femu_mul(&terms[j], x, &weights[j], &v);
         }
         index_sum(&r, x, terms, S);
         if (kind != 3) rc = divide(&r, x, f, &r, &total);
-        if (!rc) rc = encode_into(enc + c * a->out_size, a->out_size, &a->out, &r, a->rnd, a->ovf);
+        if (!rc) rc = encode_into(enc + c * a->out_size, a->out_size, &a->out, &r, a->rnd, a->ovf, x);
     }
     if (rc) goto done;
     /* logsumexp: the maximum plus the correctly rounded log of the row sum; -inf with no finite logit */
     if (kind == 3) {
-        femu_read(&lse, x, VALUE_INFINITE, 1, 0, 0);
+        femu_read(&lse, x, VALUE_INFINITE, 1, 0, 0, x->emin);
     } else if (!(rc = fvalue_dyad(&t1, &total)) && !(rc = rounded_function(&d, x, f, &t1, 1))) {
         femu_add(&lse, x, &top, &d);
     }
-    if (!rc) rc = encode_into(lse_enc, a->lse_size, &a->lse, &lse, a->lrnd, a->lovf);
+    if (!rc) rc = encode_into(lse_enc, a->lse_size, &a->lse, &lse, a->lrnd, a->lovf, x);
 done:
     free(logits);
     free(weights);
@@ -439,7 +456,7 @@ static void read_slot(fvalue *r, const femu *x, const operand *op, size_t at) {
     uint64_t sig;
     int64_t e;
     element_decode_slot(&kind, &neg, &sig, &e, op, at); /* any slot: wide, flagged, non-finite, -0 */
-    femu_read(r, x, kind, neg, sig, e);
+    femu_read(r, x, kind, neg, sig, e, part_flush_emin(&op->pf, x->emin));
 }
 
 /* a term into a running sum in index order: the first term starts it */
@@ -465,9 +482,9 @@ static int gnorm_row(fvalue *P, fvalue *DS, const att_gnorm_call *c, const int64
                                       (size_t)ri[3], kr0);
     for (size_t j = 0; !rc && j < S; j++) {
         if (kind == 1 || kind == 2)
-            femu_read(&P[j], x, VALUE_NAN, 0, 0, 0);
+            femu_read(&P[j], x, VALUE_NAN, 0, 0, 0, x->emin);
         else if (kind == 3)
-            femu_read(&P[j], x, VALUE_FINITE, 0, 0, 0);
+            femu_read(&P[j], x, VALUE_FINITE, 0, 0, 0, x->emin);
         else
             rc = divide(&P[j], x, f, &weights[j], &total);
     }
@@ -540,7 +557,7 @@ static int gnorm_finish(unsigned char *enc, unsigned char *status, const att_gno
     fvalue r;
     *status = 0;
     if (!n) {
-        femu_read(&r, x, VALUE_FINITE, 0, 0, 0); /* an empty sum: +0 */
+        femu_read(&r, x, VALUE_FINITE, 0, 0, 0, x->emin); /* an empty sum: +0 */
     } else if (acc->kind != VALUE_FINITE && all) {
         *status = 1;
         return 0;
@@ -548,7 +565,7 @@ static int gnorm_finish(unsigned char *enc, unsigned char *status, const att_gno
         r = *acc;
     }
     if (scaled) femu_mul(&r, x, &r, &c->nm.sigma);
-    return encode_into(enc, c->out_size, &c->out, &r, c->rnd, c->ovf);
+    return encode_into(enc, c->out_size, &c->out, &r, c->rnd, c->ovf, x);
 }
 
 /* grad_query of the tile's rows r0 to r1: dS' times the key block's rows over the keys, in the call's slot from copy to
@@ -634,7 +651,7 @@ int att_gnorm_slots(unsigned char *enc, const att_gnorm_call *c, int which, size
     if (!rc) {
         femu_slot_sum(&r, x, terms, n);
         if (which) femu_mul(&r, x, &r, &c->nm.sigma);
-        rc = encode_into(enc, c->out_size, &c->out, &r, c->rnd, c->ovf);
+        rc = encode_into(enc, c->out_size, &c->out, &r, c->rnd, c->ovf, x);
     }
     free(P);
     free(DS);

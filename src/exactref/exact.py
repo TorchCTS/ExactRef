@@ -32,7 +32,7 @@ from dataclasses import dataclass
 from fractions import Fraction
 
 from . import _native
-from .array import _normalize_shape, flat_position
+from ._array import _normalize_shape, flat_position
 from .values import _KINDS, FloatValue
 
 EXACT_PRECISION = _native.ENTRY_BITS + 32  # bits; enough for exact entries in one pass

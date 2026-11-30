@@ -89,6 +89,7 @@ static int key_order(const void *x, const void *y) {
 int slots16_element(slots16 *x, int *kind, int *neg, const femu *acc, const operand *a, size_t i, const operand *b, size_t j) {
     size_t k = a->cols;
     int64_t p = acc->p;
+    const int64_t emin_a = part_flush_emin(&a->pf, acc->emin), emin_b = part_flush_emin(&b->pf, acc->emin); /* the read thresholds */
     int nan = 0, plus = 0, minus = 0;
     for (size_t q = 0; q < k; q++) {
         int ka, kb, na, nb;
@@ -97,8 +98,8 @@ int slots16_element(slots16 *x, int *kind, int *neg, const femu *acc, const oper
         fvalue fa, fb;
         element_decode_slot(&ka, &na, &sa, &ea, a, i * k + q);
         element_decode_slot(&kb, &nb, &sb, &eb, b, j * k + q);
-        femu_read(&fa, acc, ka, na, sa, ea);
-        femu_read(&fb, acc, kb, nb, sb, eb);
+        femu_read(&fa, acc, ka, na, sa, ea, emin_a);
+        femu_read(&fb, acc, kb, nb, sb, eb, emin_b);
         femu_mul(&x->rounded[q], acc, &fa, &fb);
         const fvalue *v = &x->rounded[q];
         if (v->kind == VALUE_NAN) nan = 1;

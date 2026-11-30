@@ -10,7 +10,7 @@ from ..accumulation import METHODS, MMA, MMAStep, get_method
 from . import _mma
 from ._mma import mma_terms
 from ..algorithm import Algorithm, ErrorModel
-from ..array import Array
+from .._array import Array
 from ..boundaries import NO_INTEGER_GRADIENT, Accumulation, Boundary, OpSpec, Uses, register
 from ..formats import Format, Rounding, _float_codes, float32, get_format
 from ..result import Bounds, Result, check_kind, check_standard, checked_output

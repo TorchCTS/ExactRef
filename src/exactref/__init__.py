@@ -19,10 +19,10 @@ array, and ``any_of`` covers an implementation that computes one of several
 expressions.
 """
 
-from . import arithmetic, fft, linalg, nn, reduction
+from . import arithmetic, array, elementary, fft, foundations, linalg, nn, reduction, scan, statistics
 from .accumulation import MMAStep
 from .algorithm import Algorithm, ErrorModel
-from .array import Array, MutableArray
+from ._array import Array, MutableArray
 from .boundaries import Boundary
 from .convert import asarray, round_to_tf32
 from .errors import ReferenceUnavailableError
@@ -61,12 +61,19 @@ from .formats import (
     uint32,
     uint64,
 )
-from .arithmetic.basic import add, multiply
+from .arithmetic.basic import add, divide, multiply, reciprocal, subtract
+from .array.indexing.scatter import scatter_add
+from .foundations.conversion import convert_float_format
+from .elementary.power import rsqrt, sqrt
 from .linalg.matrix_function import matrix_exp, matrix_exp_frechet
 from .linalg.products import gemm, matmul
 from .nn.attention import scaled_dot_product_attention
+from .nn.conv import convolution
 from .ops.any_of import any_of
 from .reduction.arithmetic import sum
+from .scan.cumulative import cumulative_sum
+from .statistics.descriptive.dispersion import var
+from .statistics.descriptive.location import mean
 from .result import Outputs, Result
 from .values import ComplexValue, FloatValue
 
@@ -96,13 +103,29 @@ __all__ = [
     "ErrorModel",
     "MMAStep",
     "arithmetic",
+    "array",
+    "elementary",
     "fft",
+    "foundations",
     "linalg",
     "nn",
     "reduction",
+    "scan",
+    "statistics",
     "add",
+    "divide",
     "multiply",
+    "reciprocal",
+    "subtract",
+    "convert_float_format",
+    "scatter_add",
+    "cumulative_sum",
+    "convolution",
+    "rsqrt",
+    "sqrt",
     "sum",
+    "mean",
+    "var",
     "matmul",
     "gemm",
     "scaled_dot_product_attention",

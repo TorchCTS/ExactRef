@@ -161,10 +161,19 @@ whose exact answer is not finite. For complex outputs, `tolerance()` is complex1
 | `linalg.products.matmul` | `er.matmul` | real, complex, integer | yes | yes |
 | `linalg.products.gemm` (`beta C + alpha A @ B`) | `er.gemm` | real, complex, integer | yes | yes |
 | `arithmetic.basic.add`, `arithmetic.basic.multiply` | `er.add`, `er.multiply` | real, complex, integer | yes | yes |
+| `arithmetic.basic.subtract` | `er.subtract` | real, complex, integer | yes | yes |
+| `foundations.conversion.convert_float_format` | `er.convert_float_format` | real, complex | yes | yes |
+| `arithmetic.basic.divide`, `arithmetic.basic.reciprocal` | `er.divide`, `er.reciprocal` | real, complex, integer, bool | yes | yes |
+| `elementary.power.sqrt`, `elementary.power.rsqrt` | `er.sqrt`, `er.rsqrt` | real, complex, integer, bool | yes | yes |
+| `array.indexing.scatter.scatter_add` | `er.scatter_add` | real, complex, integer | yes | yes |
 | `reduction.arithmetic.sum` | `er.sum` | real, complex, integer, bool | yes | yes |
+| `scan.cumulative.cumulative_sum` | `er.cumulative_sum` | real, complex, integer, bool | yes | yes |
+| `statistics.descriptive.location.mean` | `er.mean` | real, complex | yes | yes |
+| `statistics.descriptive.dispersion.var` (outputs `var`, `mean`) | `er.var` | real, complex | yes | yes |
 | `linalg.matrix_function.matrix_exp` | `er.matrix_exp` | real, complex | yes | no |
 | `linalg.matrix_function.matrix_exp_frechet` | `er.matrix_exp_frechet` | real, complex | no | no |
 | `nn.attention.scaled_dot_product_attention` | `er.scaled_dot_product_attention` | real | yes | yes |
+| `nn.conv.convolution` (and its transposed form) | `er.convolution` | real | yes | yes |
 | `fft.dft.fft`, `fft.dft.ifft` | none: `er.fft.fft`, `er.fft.ifft` | real (not float8), complex, integer, bool | yes | no |
 | `fft.dft.rfft`, `fft.dft.ihfft` | none: `er.fft.rfft`, `er.fft.ihfft` | real (not float8), integer, bool | yes | no |
 | `fft.dft.irfft`, `fft.dft.hfft` | none: `er.fft.irfft`, `er.fft.hfft` | real (not float8), complex, integer, bool | yes | no |

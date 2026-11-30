@@ -812,8 +812,8 @@ c ulp(y) of a point of X are at most the larger of
   M = |lo|, for the points at or beyond 2**k in magnitude (each is at most
   -2**k, and its ulp at most M's),
 
-with 2**emin added to the first where flushing may read a y below 2**emin
-as 0. So every finite result lies in [-L, U], U the larger of -L and that
+with y's read threshold (`foundations.md`, Flush to zero between formats, R1)
+added to the first where flushing may read a y below it as 0. So every finite result lies in [-L, U], U the larger of -L and that
 bound rounded down to the format's grid.
 
 **No finite result.** The rounding has no finite result, and the key *surely
@@ -920,7 +920,8 @@ far the given out and logsumexp are from their exact values.
 
 **Closed form for P.** With the given logsumexp lse_g (an exact input) and
 the closed form's L_j, the computed shift l'_j - lse_g is within L_j + k of
-l_j - lse_g, where k = |lse_g| when a flush may read lse_g as zero, else 0.
+l_j - lse_g, where k = |lse_g| when a flush may read lse_g as zero (it is below its read
+threshold, R1), else 0.
 Its rounding adds rnd(|l_j - lse_g| + L_j + k, |l_j - lse_g| - L_j - k), so the
 exponent is within R'_j = L_j + k + that rounding of l_j - lse_g, and
 

@@ -23,6 +23,19 @@ int part_radius(value *r, const value *x, const int64_t *emin) {
     return rc;
 }
 
+/* The exponent of the threshold below which a flush to zero may give zero for a value that moves
+   into the format moved, under a compute format whose smallest normal number is
+   2**compute_emin (foundations.md, Flush to zero between formats): the smallest normal number
+   of the format implementations hold moved's values in (float32 for a format with less
+   precision, boundaries.py's default_compute), and no less than the compute format's. */
+int64_t flush_emin(const floatfmt *moved, int64_t compute_emin) {
+    int64_t t = moved->man_bits < 23 ? -126 : moved->emin;
+    return t > compute_emin ? t : compute_emin;
+}
+
+/* flush_emin for an operand's parts: an integer has no threshold of its own. */
+int64_t part_flush_emin(const partfmt *moved, int64_t compute_emin) { return moved->is_int ? compute_emin : flush_emin(&moved->f, compute_emin); }
+
 static int is_finite(const value *x) { return x->kind == VALUE_FINITE; }
 
 /* A part's marks (result.py's Bounds.marks): its flags, with FLAG_ANY where the reference v

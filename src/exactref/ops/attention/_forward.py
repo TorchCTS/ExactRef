@@ -8,7 +8,7 @@ from typing import NamedTuple
 
 from ... import _native
 from ..._fenv import ieee
-from ...array import Array
+from ..._array import Array
 from ...boundaries import Boundary, OpSpec, Uses, default_compute, register, required_settings
 from ...exact import ExactArray, start_precision
 from ...errors import ReferenceUnavailableError

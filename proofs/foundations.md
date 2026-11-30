@@ -6,10 +6,11 @@ sums carried in a second format (Lemma C), sums by tensor-core steps (Lemma
 T), transforms by passes of butterflies (Lemma N), the final rounding and the
 tolerance (Lemma 3), how `exact` stores
 enclosures and decides a rounding by a sign, directed dyadic arithmetic and
-the enclosures of ln 2, exp, log, pi, cos and sin (Lemmas Q, X, W, W3, Y, M
-and Z), the normal standard (Lemmas S, B, L, O and A, exact terms in Lemma U
-and few terms in Lemma F), the normal answer (Lemma E), and results as
-inputs.
+the enclosures of ln 2, exp, log, pi, cos, sin, and the arctangent (Lemmas
+Q, X, W, W3, Y, M, Z, and K), the normal standard (Lemmas S, B, L, O and A, exact terms in Lemma U,
+few terms in Lemma F, and one rounded value in Lemma V), the normal answer
+(Lemma E), a sum divided by a count (Lemma P), results as inputs, and the
+square root of a fraction rounded by integers (Lemma R).
 
 ## Notation
 
@@ -31,8 +32,9 @@ every rounding in the compute format is to nearest, whatever `rounding` the
 operation is given; `rounding` sets the reference's rounding and the model's
 final rounding to the output format (Lemma 3). A named algorithm sets its own
 roundings. The flush-to-zero option changes
-only one thing: a result whose rounded value would be subnormal may be replaced
-by zero.
+only one thing: a value that moves into a float format (an input read, a
+result rounded, the output rounded) may be replaced by zero where it is below
+that format's threshold (Flush to zero between formats).
 
 ## Lemma 1: one rounding of an interval
 
@@ -82,6 +84,76 @@ is). A bound that needs the error itself, |fl(y) - y| <= r, takes r (the
 This is `lean_ends` (`errors.c`). Where M
 reaches the threshold it reports no bound, and the tolerance is infinite. Below it, clipping to [-L, L] changes nothing when M + r <= L;
 when M + r > L it keeps a bound that is still finite.
+
+## Flush to zero between formats
+
+With the flush-to-zero option an implementation flushes wherever a value
+moves into a float format: where an input is read, where an operation's
+result is rounded to the compute format C, and where the value is rounded to
+the output format O. The model is PyTorch's CPU arithmetic under
+`torch.set_flush_denormal(True)`, on x86 and on ARM.
+
+Write wide(F) for float32 where the float format F has less precision than
+float32, and for F otherwise: implementations hold narrower floats in float32
+(`boundaries.default_compute`). Write t(F) for the smallest normal number of
+wide(F).
+
+**What the implementations compute.** On both CPUs:
+
+- A subnormal float32 or bfloat16 value converted to float32 or float64 is a
+  zero of its sign, and a float64 value below 2**-126 converted to float32 or
+  bfloat16 is a zero of its sign. bfloat16 passes through float32.
+- float16 and the 8-bit float formats are converted by steps that do not
+  flush, in both directions. No nonzero value of theirs is below 2**-126, and
+  a value below 2**-126 rounds to zero in them anyway.
+- An operand that type promotion converts to a wider format is converted
+  first, and flushed there: float32 data added to, multiplied by, or divided
+  with float64 data has its subnormal values read as zero, also where it has
+  shape (). A Python scalar has no format of its own.
+- A complex value is two parts, each as its real format.
+
+The CPUs differ in where a rounding tests for the flush. ARM tests the exact
+value before the rounding: every value below the smallest normal number 2**e
+is zero. x86 tests the value rounded to p bits with no limit on the exponent:
+a value that rounds up to 2**e stays 2**e. A build may also run part of an
+array on threads that do not flush. So where a value may be flushed, both
+the zero and the unflushed value are outputs of correct implementations.
+
+**R1, reading.** With flush, an input element held in the format A whose
+magnitude is below max(t(A), 2**emin of C) may be read as a zero of its
+sign. A flushed read moves the input by its magnitude, which is below that
+threshold: Lemma 2's moved terms, Lemma N's r_j, and Results as inputs take
+it with this threshold.
+
+**R2, the last rounding.** With flush, a value y before the final rounding
+to O with |y| < t(O) may give a zero of its sign. Where t(O) is at most C's
+smallest normal number this adds nothing: y is a value of C or its flushed
+zero already (Lemma 1's flushing case).
+
+**R3, the normal answer.** It reads by R1, always as zero; it flushes a
+result in C where the exact value before the rounding is below C's smallest
+normal number; and it flushes the last rounding by R2 where the value before
+it is below t(O). That is ARM's rule.
+
+**Promoted operands.** Let an operand held in A be converted to a wider
+format before the operation, and let x be one of its parts.
+
+- If x is exact and 2**emin of C <= |x| < t(A), an implementation read x or
+  a zero of its sign. Both lie within |x| of x, so x is an input with the
+  radius |x| (Results as inputs), and the bound for that radius holds.
+- If x is an earlier result's value with radius r > 0, its stored value x'
+  lies within r of x. Where |x| - r < t(A) the stored value may be below
+  t(A) and read as zero, so the radius also covers |x| there (`operands.c`'s
+  `part_radius`, with t(A) in place of C's smallest normal number).
+- A part below 2**emin of C is read as R1 says by the operation itself.
+
+An integer or bool operand has no threshold: its nonzero values are at least
+1 in magnitude.
+
+An operation whose kernel takes each operand on its own can read an exact
+promoted operand by R1 directly, with t(A) as its threshold, and keep the
+radius for earlier results: `divide` does (`divide.md`), so its readings of
+an exact operand stay the two values, x and the zero of its sign.
 
 ## Lemma 2: a sum in any order
 
@@ -533,8 +605,9 @@ x_j (a radius per part, so at most r_j = r_re + r_im in modulus), the
 computed outputs from the stored inputs are within the claim's bound for
 M' = M + R of the exact transform of the stored inputs, which lies within
 |fct| R of y_k, R = sum_j r_j: so |y'_k - y_k| <= |fct| (K S (M + R) - M +
-23 n K S eta). With flushing, an input below 2**emin may be read as zero:
-such an input part counts its magnitude in r_j.
+23 n K S eta). With flushing, an input below its read threshold (Flush to
+zero between formats, R1) may be read as zero: such an input part counts its
+magnitude in r_j.
 
 **Packed real forms.** For even n = 2N and a real input x, an implementation
 may pack z_j = x_(2j) + i x_(2j+1) (exactly), transform z at length N in the
@@ -834,6 +907,11 @@ what O encodes beyond M (`FloatFormat.encode` with the operation's
   where O has no value. `overflow="nan"` gives NaN to nearest too (the IEEE
   rule with NaN for the missing infinity), and `"saturate"` gives M always.
 
+With flush to zero, a value y of X with |y| < t(O) may also give a zero of
+its sign (Flush to zero between formats, R2): where t(O) is above C's
+smallest normal number and X holds such a y, X' is widened to hold 0
+(`final_bounds`, from the operation's compute format and its flush).
+
 An infinity or NaN sets its flag (`may_be()`), and M joins the range.
 Infinities and NaN that reach the final rounding from earlier steps (Lemmas O
 and A, Results as inputs, attention's masked keys) map through O the same
@@ -952,6 +1030,72 @@ exponent past what it holds), case 2 decides x with f taken as the point d of
 f's sign: hi >= c + d >= c + f, and the entry stores [c, hi] or [lo, c], or,
 for c = 0, d of f's sign, wholly below 2**-LIMIT and so stored as a zero of
 that sign marked out of range, which holds for x as well.
+
+### Lemma R: the square root of a fraction, rounded by integers
+
+The square-root operations' values are all of one form,
+
+    v = s * sqrt(n / d) * 2**k,
+
+with a sign s, integers n >= 0 and d > 0, and an integer k: sqrt(x) has
+n / d = x, 1 / sqrt(x) has n / d = 1 / x, and their gradients have
+n / d = g**2 / (4 x) and g**2 / (4 x**3) with s from g's sign (`sqrt.md`,
+`rsqrt.md`). The binary exponents of x and g go into k (an odd one leaves a
+factor of 2 in n or d), so n and d are products of significands.
+
+**Comparing.** For a rational c = a / b >= 0 (a >= 0 and b > 0 integers) and
+n > 0,
+
+    sign(sqrt(n / d) * 2**k - c) = sign(n * b**2 * 2**(2k) - a**2 * d),
+
+the power of two moved to the other side when k < 0. Both sides of the
+difference are integers, so the comparison is exact. *Proof.* Both
+sqrt(n / d) 2**k and c are nonnegative, and squaring keeps the order of
+nonnegative numbers. []
+
+**Statement.** Let n > 0, let F be a format of precision p, and let u be an
+integer for which
+
+    r = isqrt(floor(n * 2**(2u) / d))        (the integer square root)
+
+has at least p + 2 bits. Then:
+
+1. r <= sqrt(n / d) 2**u < r + 1, with equality on the left exactly when
+   r**2 d = n 2**(2u). Call v exact in that case: |v| = r 2**(k - u).
+2. In every rounding mode, fl_F(v) is fl_F(s r 2**(k - u)) when v is exact,
+   and fl_F(s (2 r + 1) 2**(k - u - 1)) otherwise: the rounding of the point
+   halfway between r and r + 1.
+3. v is the midpoint of two neighbouring values of F, or F's overflow
+   threshold, only when it is exact; then the dyadic r 2**(k - u) shows it.
+
+*Proof.* (1) For a real y >= 0, floor(sqrt(y)) = isqrt(floor(y)): an integer
+t has t <= sqrt(y) exactly when t**2 <= y, that is when t**2 <= floor(y).
+With y = n 2**(2u) / d this gives r = floor(sqrt(n / d) 2**u), and
+r = sqrt(n / d) 2**u exactly when r**2 = y. (2) Scale by 2**(k - u): |v| lies
+in [R, R + U) with R = r 2**(k - u) and U = 2**(k - u). r has at least p + 2
+bits, so U is at most a quarter of ulp(|v|), and every grid point of F near
+|v| (Deciding a rounding by a sign: F's values, the midpoints, the overflow
+threshold, and in the subnormal range multiples of a coarser unit) is a
+multiple of U. So no grid point lies strictly between R and R + U, rounding
+is constant on that open interval, and a v inside it rounds as its middle
+does. (3) A midpoint and the threshold are grid points, so an inexact v,
+strictly inside (R, R + U), is neither. []
+
+Such a u exists and is found from the bit lengths of n and d; taking a larger
+u changes nothing. Zero (n = 0) is s times a zero, and is not rounded.
+
+**Ties.** The square root of a value x of F is never a midpoint of F itself:
+a midpoint is M 2**j with M odd and of p + 1 bits, whose square has an odd
+part of at least 2 p + 1 bits, more than x has. It can be a midpoint of a
+narrower format (x = m**2 for a midpoint m of that format), and the root of a
+fraction can be one in any format (a gradient), so the cases of (2) and (3)
+are all needed.
+
+**The exact entry.** Taking u so that r has at least 128 bits, an exact v is
+stored as the value r 2**(k - u) itself (its odd part has at most 128 bits
+when v fits an entry; a longer one is rounded as The exact output says), and
+an inexact one as the interval [r, r + 1] 2**(k - u), which contains |v| by
+(1).
 
 ## Directed dyadic arithmetic
 
@@ -1266,6 +1410,123 @@ Every other part is `cos_sin_range` over [2 k' pi_lo / N, 2 k' pi_hi / N],
 the products and the division rounded outward, with Lemma M's pi_lo <= pi <=
 pi_hi at p + 8 bits, so the interval contains t and the enclosure contains the
 part. []
+
+### Lemma K: atan2
+
+atan2(b, a) is the angle of a + b i, in (-pi, pi]; atan(x) is atan2(x, 1).
+For dyadics a and b, not both zero, and p >= 2, `atan2_bounds(b, a, p)`
+(`functions.c`) returns dyadics lo <= atan2(b, a) <= hi of at most p bits
+with hi - lo <= 2**(4 - p) |atan2(b, a)|.
+
+The routine works on |b|, and for a negative b negates the two ends and
+exchanges them (atan2 is odd in b). A caller that holds b = -0 does the
+same, which gives IEEE 754's atan2(-0, a). Let w = p + 16 + n, with n the
+bit length of p.
+
+1. The core: for a dyadic 0 <= c <= 1 of at most w bits, dyadics
+   A_lo(c) <= atan c <= A_hi(c).
+   - c = 0: both are 0.
+   - top(c) <= -(p + 4), so c < 2**-(p + 4): A_hi = c, and A_lo is
+     c - c 2**-(2p + 8) rounded down to w bits.
+   - Otherwise t = c and k = 0 where c < 1/8. Where c >= 1/8, k = 3 and
+     three times t becomes t / (1 + sqrt(1 + t**2)), each operation rounded
+     to w bits: for A_lo the square, the two sums, and the square root
+     upward and the quotient downward, and for A_hi the reverse. (The C
+     checks t < 1/8 afterwards and reports an internal failure otherwise.)
+   - The series atan t = sum over j >= 0 of (-1)**j t**(2j + 1) / (2j + 1)
+     is taken in fixed point with G = w + 8 - top(t) fractional bits. With
+     l_0 = floor(t 2**G), h_0 = ceil(t 2**G), Q_lo = floor(l_0**2 / 2**G),
+     and Q_hi = ceil(h_0**2 / 2**G), the values
+     l_j = floor(l_(j - 1) Q_lo / 2**G) and h_j = ceil(h_(j - 1) Q_hi / 2**G)
+     bound u_j = 2**G t**(2j + 1) from below and above. The terms run
+     through j = J - 1, where J is the first j >= 1 with h_j <= 2j + 1. The
+     lower bound adds floor(l_j / (2j + 1)) for even j, subtracts
+     ceil(h_j / (2j + 1)) for odd j, and subtracts one unit; the upper bound
+     exchanges floors and ceilings, l and h, and adds one unit.
+   - A_lo and A_hi are 2**k times those bounds, in units of 2**-G: exact
+     shifts.
+2. With x = min(|a|, |b|) and y = max(|a|, |b|), q = x / y lies in [0, 1],
+   and q_lo <= q <= q_hi are the quotient rounded down and up to w bits
+   (q_hi <= 1, since 1 has one bit).
+3. t0 = atan2(|b|, |a|), in [0, pi / 2], lies in [A_lo(q_lo), A_hi(q_hi)]
+   where |b| <= |a|, and otherwise in
+   [pi_lo / 2 - A_hi(q_hi), pi_hi / 2 - A_lo(q_lo)], with Lemma M's
+   pi_lo <= pi <= pi_hi at w bits.
+4. atan2(|b|, a) is t0 for a >= 0, and pi - t0 for a < 0, which lies in
+   [pi_lo - t0_hi, pi_hi - t0_lo]. The two ends are rounded outward to p
+   bits.
+
+*Proof.* The enclosure. For c < 2**-(p + 4), atan c lies between
+c - c**3 / 3 and c, and c**2 / 3 < 2**-(2p + 8). For t >= 0 let
+phi = atan t, in [0, pi / 2). Then
+tan(phi / 2) = sin phi / (1 + cos phi) = t / (1 + sqrt(1 + t**2)), so
+
+    atan t = 2 atan(t / (1 + sqrt(1 + t**2))),
+
+and the map f(t) = t / (1 + sqrt(1 + t**2)) is increasing. So f applied to a
+lower bound of t, with its denominator rounded up and its quotient down, is
+a lower bound of f(t), and the reverse an upper bound; three steps divide the
+angle by 8, and the shift by k restores it. f(1) = tan(pi / 8) < 0.4143,
+f(0.4143) < 0.199, and f(0.199) < 0.0986, so with the roundings (w >= 20)
+the third t is below 1/8. For 0 < t < 1 the series' terms alternate in sign
+and decrease, so each partial sum is within its first term left out of the
+value; l_j and h_j bound u_j by induction (a floor of a product of lower
+bounds of nonnegative numbers is a lower bound, a ceiling of upper bounds an
+upper bound), and the first term left out, u_J / (2J + 1) <= h_J / (2J + 1),
+is at most one unit. atan is increasing, so atan q lies in
+[A_lo(q_lo), A_hi(q_hi)]. For |a| > 0, atan2(|b|, |a|) = atan(|b| / |a|),
+and for |b| > 0 it is pi / 2 - atan(|a| / |b|) (atan x + atan(1 / x) = pi / 2
+for x > 0, and atan 0 = 0 for a = 0). For a < 0 and b >= 0 the angle is
+pi - atan2(b, |a|).
+
+The width. Write eps = 2**(1 - w); a directed rounding to w bits moves a
+value by less than eps of it.
+
+- One halving step on a t that is within a relative d of its exact value
+  returns a value within d + 6 eps of f of the exact one: f(t) / t decreases
+  in t, so f(t (1 - d)) >= (1 - d) f(t) and f(t (1 + d)) <= (1 + d) f(t), and
+  the four roundings of the denominator and the one of the quotient change
+  the result by a factor between (1 - eps) / (1 + eps)**3 and
+  (1 + eps) / (1 - eps)**3. So after three steps t is within 18 eps of its
+  exact value, less than 2**-(p + 11) of it.
+- In the series, t 2**G >= 2**(w + 7) and t < 1/8. With e_j = u_j - l_j and
+  d_j = h_j - u_j: e_0, d_0 < 1; Q_lo and Q_hi are within 2 t + 1 + 2**-G,
+  less than 1.26, of t**2 2**G; so e_j < e_(j - 1) / 64 + 1.25 t + 1 and
+  d_j < d_(j - 1) / 60 + 1.26 t + 1, and both stay below 5/4. Each term's
+  floor or ceiling is then within 3/2 of u_j / (2j + 1), and
+  u_j < 2**(w + 8 - 6j), so J <= w / 6 + 3. Each bound is within
+  3 J / 2 + 1 <= w / 4 + 6 units of 2**G atan t, and
+  atan t >= t (1 - t**2 / 3) > 0.99 t, so within
+  (w / 4 + 6) / (0.99 2**(w + 7)) of it relatively. w < 2**n + 16 + n, so
+  that is less than 2**(n + 5) 2**-(w + 7) = 2**-(p + 18).
+- atan(t) / t decreases in t, so a t within a relative d of its exact value
+  gives an atan t within d of the exact one. So A_lo(c) and A_hi(c) are
+  within 2**-(p + 9) of atan c, relatively; in the case c < 2**-(p + 4)
+  too, where the distance is at most 2**-(2p + 8) + eps.
+- q_lo and q_hi are within eps of q, so the ends of [A_lo(q_lo), A_hi(q_hi)]
+  are within 2**-(p + 8) of atan q, relatively. For |b| <= |a| and a >= 0 the
+  rounding to p bits moves each end by less than 2**(1 - p) of itself, and
+  the enclosure is less than 2**(3 - p) t0 wide.
+- Otherwise the enclosure's ends before the last rounding are within
+  2**-(p + 7) of the angle: atan q < 1, pi's enclosure is at most
+  2**(4 - w) <= 2**-(p + 14) wide, and one or two of them enter. The angle
+  is at least pi / 4 and at most pi, so the ends are below 4, and the
+  rounding to p bits moves each by less than 2**(2 - p). So the width is
+  less than 2**(3 - p) + 2**-(p + 6), which is at most 2**(4 - p) times an
+  angle of at least pi / 4. []
+
+Over a box: for dyadics a_lo <= a_hi and b_lo <= b_hi in which a keeps one
+sign and b keeps one sign (zero counted with either), `atan2_range`
+encloses atan2 over the box. A box that holds the origin gets its
+quadrant's whole range, from Lemma M: [0, pi / 2] for a >= 0 and b >= 0,
+and the others likewise. Any other box gets the hull of this lemma's
+enclosures at its four corners. *Proof.* The partial derivatives of
+atan2(b, a) are -b / (a**2 + b**2) in a and a / (a**2 + b**2) in b. Inside
+the box neither changes sign, so along every line parallel to an axis atan2
+is monotone, and its extremes over the box are at corners: the largest
+value over a for a fixed b is at an end of a's range, and for that a the
+largest over b is at an end of b's. A caller splits a box at a = 0 and at
+b = 0, and gives a piece with b <= 0 the sign that a zero b has there. []
 
 ### Lemma Y: log
 
@@ -1608,6 +1869,38 @@ implementations' cases are those with r_k = t_k: fl(t_1 + t_2) and t_1 + t_2
 for two terms, and for one, fl(t_1), the addition of t_1 and an exact 0
 rounded in C, and t_1. `multiply.md` says how `multiply` and `add` apply it.
 
+### Lemma V: one rounded value
+
+**Statement.** Let an operation's model, on exact inputs and without
+flushing, be one value v rounded to the compute format C and then to the
+output format O (a quotient, a square root, a sum divided by a count), where
+v is known exactly or decided exactly against every value and midpoint of C
+and O. An implementation either makes the rounding to C or leaves it out, so
+its output is
+
+    fl_O(fl_C(v))    or    fl_O(v),
+
+the rounding to C to nearest with ties to even or away (Units), and the
+rounding to O as the operation's `rounding` says. The largest distance from
+the reference, fl_O(v), to these values is the exact worst case. Where C is
+O and `rounding` is to nearest, the cases equal the reference, and the
+tolerance is 0, at every v that is not a midpoint of two values of O.
+
+**Proof.** The model has one rounding before the output's, and rounding to
+nearest with a given tie rule is a function, so there is one value for each
+choice: rounded with either tie rule, or not rounded. Each is then rounded to
+O. With C equal to O, fl_C(v) is a value of O, so rounding it again changes
+nothing, and a v that is no midpoint has one nearest value whatever the tie
+rule: both cases are that value, which is the reference. []
+
+A step that rounds an input before it is used (an integer converted to a
+float format) doubles the cases: the input as given, or rounded. Where v can
+overflow C's threshold the case is an infinity (NaN in a C without infinity,
+Lemma 3), whose flag is set. With flushing, Lemma 1's flushing case adds a
+zero of the value's sign where the value is below C's smallest normal number,
+tested before the rounding or after it, and R2 adds one where the value
+before the rounding to O is below t(O) (Flush to zero between formats).
+
 ### Lemma E: the normal answer
 
 `normal(compute=None, flush_to_zero=False)` emulates the normal standard in
@@ -1656,14 +1949,72 @@ giving an infinity (NaN in a format without one):
   exact until the rounding to the output.
 - A rounding takes the bits below the result's unit (p bits below its top, no
   finer than the subnormal spacing) and the sticky bit against half a unit.
-- With flush to zero, inputs subnormal in A are read as zero, and results
-  below 2**emin become zeros of their sign.
+- With flush to zero, the answer follows R3 (Flush to zero between formats):
+  an input below its read threshold is read as zero, a result whose exact
+  value before its rounding is below 2**emin becomes a zero of its sign, and
+  so does the output where the value before its rounding is below t(O).
 - Elements are summed in index order; a sum that overflows while every term
   is finite starts a new partial sum (Lemma O's slots, `femu_slot_sum`).
 
 ExactRef's test suite, developed separately, compares it with MPFR's
 term-by-term rounding, for formats up to 62 bits of precision, and with
 PyTorch's scalar arithmetic for flush to zero.
+
+### Lemma P: a sum divided by a count
+
+Some operations divide a sum by the number n >= 1 of its terms: a mean, and
+later an average pool and the norms' statistics. Their exact value is S / n
+for the exact sum S, a fraction, rounded once (The exact output): the
+kernel that forms S exactly rounds S / n in its place (`product.c`'s
+reference, with a divisor).
+
+Their model is the sum's with one more step in the compute format C:
+
+    s = the sum as its standard accumulates it, in C,
+    q = fl_C(s / n')  with n' = n or n' = fl_C(n),
+
+then the final rounding to the output format. The division is an IEEE
+operation, so it is rounded to nearest, and like every model rounding an
+implementation may leave it out. An implementation that divides in C holds
+the count as fl_C(n), the count rounded to nearest even, which is n itself
+up to 2**p; one that divides by the integer divides by n.
+
+**Statement.** Let n >= 2, let X = [lo, hi] contain every value s that the
+standard's implementations hold for the sum before their final rounding (the
+sum's own bound: Lemma S, B or L for the normal standard, Lemma A for any
+order, each with Results as inputs), and let X' be the part of X inside
+[-L, L], with L the largest value of C. If fl_C(n) is finite and X' is not
+empty, every implementation's finite value before its final rounding lies in
+
+    Y = Q  joined with  Lemma 1's enclosure of fl_C(Q),
+    Q = X' / n  joined with  X' / fl_C(n),
+
+each quotient interval with its ends rounded outward. Lemma 3 gives the
+finite range, the tolerance, and the flags from Y, with the flags the sum's
+bound raised. If X' is empty, no implementation holds a finite sum: the
+sum's interval and flags pass on unchanged, and there is no finite range.
+If fl_C(n) is not finite (n at or past C's overflow threshold), there is no
+bound.
+
+*Proof.* A sum an implementation holds as a finite value of C is at most L
+in magnitude, so it lies in X'; a sum that is not finite is an infinity or
+NaN, which the sum's flags cover and the division keeps (or turns into NaN
+or a zero over an infinite count, which the missing bound covers). Division
+by a positive count is increasing, so s / n' lies in Q for either count. A
+rounding that is made gives a value of Lemma 1's enclosure of Q, and one
+that is left out gives s / n' itself. Both counts are at least 2 (fl_C(2) =
+2, and rounding is monotonic), so |s / n'| <= L / 2, below C's overflow
+threshold: Lemma 1 applies, and the division raises no flag of its own. []
+
+n = 1 divides by 1, which changes nothing, and the result is the sum's. With
+flush, Lemma 1 takes its flushing case for the quotient. The normal answer
+is the sum's normal answer divided by fl_C(n) and rounded to C to nearest
+even, then to the output; where fl_C(n) is not finite it is a zero of the
+sum's sign.
+
+The division is by the count. An implementation that multiplies by a
+rounded reciprocal of n computes another value, which this lemma does not
+cover: it is a chain of a sum and a product (`mean.md`).
 
 ## Results as inputs
 
@@ -1701,7 +2052,7 @@ terms need no walk. A term's own infinity is also a
 flag, unless the exact value is infinite: every implementation's value is
 then that infinity or NaN. An infinite factor times a value an
 implementation may read as 0 (a stored value whose radius reaches 0, or with
-flush a value below the compute format's smallest normal) gives NaN, in every
+flush a value below its read threshold, R1) gives NaN, in every
 implementation that read 0, on every path. With the products exact (tensor-core steps, exact
 accumulation) no term rounds past the threshold on its own, so the events are
 the passed infinities and the exact value's own. Exact accumulation sums the

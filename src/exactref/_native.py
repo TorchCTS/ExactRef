@@ -39,7 +39,7 @@ int_decode = _c.int_decode
 int_encode = _c.int_encode
 round_integer = _c.round_integer
 
-# Arrays' elements (array.py, csrc/reading.c): as Python scalars, and whether every or some element is nonzero, read
+# Arrays' elements (_array.py, csrc/reading.c): as Python scalars, and whether every or some element is nonzero, read
 # from their encodings.
 scalars = _c.scalars
 nonzero = _c.nonzero
@@ -68,6 +68,8 @@ covers = _c.covers
 
 # Earlier results as operands, and formats holding others (csrc/operands.c).
 radius_parts = _c.radius_parts
+flush_emin = _c.flush_emin  # a format's flush threshold under a compute format (csrc/operands.c)
+flush_parts = _c.flush_parts  # parts below a threshold as zeros of their sign (csrc/emulate.c's value_flush)
 radius_packed = _c.radius_packed
 radius_packed_next = _c.radius_packed_next
 radius_packed_tile = _c.radius_packed_tile
@@ -199,6 +201,25 @@ matrix_exp_tolerance_result = _c.matrix_exp_tolerance_result
 # Discrete Fourier transforms (csrc/fft.c): the reference and the tolerance of a range of blocks (one batch index's
 # transform over the transformed axes), each call on its own tables, so calls on different blocks run on the caller's
 # threads (`run`).
+# divide's kernels over a range of elements (csrc/quotient.c, proofs/divide.md)
+quotient_reference = _c.quotient_reference
+quotient_bounds = _c.quotient_bounds
+quotient_normal = _c.quotient_normal
+quotient_backward_reference = _c.quotient_backward_reference
+root_reference = _c.root_reference
+root_bounds = _c.root_bounds
+root_normal = _c.root_normal
+complex_root_reference = _c.complex_root_reference
+complex_root_bounds = _c.complex_root_bounds
+complex_root_normal = _c.complex_root_normal
+# running sums over a range of rows (csrc/running.c, proofs/cumulative_sum.md)
+running_reference = _c.running_reference
+running_bounds = _c.running_bounds
+running_normal = _c.running_normal
+# var's kernels over a range of outputs (csrc/product.c, proofs/var.md)
+var_reference = _c.var_reference
+var_welford = _c.var_welford
+var_backward_reference = _c.var_backward_reference
 fft_reference = _c.fft_reference
 fft_tolerance = _c.fft_tolerance
 fft_tolerance_sums = _c.fft_tolerance_sums
@@ -241,6 +262,16 @@ def run(calls: Sequence[Callable[[], _T]], workers: int | None = None) -> list[_
 # and an exponent more than _FAR below the base belongs to an operand too small to change the
 # result, so it crosses as -_FAR.
 _FAR = 1 << 61
+
+
+def tiles(count: int, size: int) -> list:
+    """``range(count)`` in runs of ``size``, each one call into the C: ``(start, stop)`` pairs."""
+    return [(i, min(count, i + size)) for i in range(0, count, size)]
+
+
+def joined(found: list, parts: int) -> list:
+    """The tiles' tuples of bytes, each of the ``parts`` joined over the tiles."""
+    return [b"".join(tile[k] for tile in found) for k in range(parts)]
 
 
 def _near(e: int) -> int:
@@ -345,6 +376,16 @@ def cos_sin_bounds(x, p: int):
 def cos_sin_range(lo, hi, p: int):
     """``((lo, hi), (lo, hi))``: dyadics enclosing cos and sin over ``[lo, hi]`` (Lemma Z over an interval)."""
     return _c.cos_sin_range(lo, hi, p)
+
+
+def atan2_bounds(b, a, p: int):
+    """``(lo, hi)``: dyadics enclosing atan2(b, a) for dyadics that are not both zero (Lemma K)."""
+    return _c.atan2(b, a, p)
+
+
+def atan2_range(a_lo, a_hi, b_lo, b_hi, p: int):
+    """``(lo, hi)``: dyadics enclosing atan2 over a box in which ``a`` keeps one sign and ``b_lo >= 0`` (Lemma K over a box)."""
+    return _c.atan2(a_lo, a_hi, b_lo, b_hi, p)
 
 
 final_bounds = _c.final_bounds  # Lemma 3's bounds of one element (csrc/finish.c)

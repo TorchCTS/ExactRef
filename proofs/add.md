@@ -42,7 +42,10 @@ is `add_held_scalar("compute")` (Held scalars below).
 
 `a` is held exactly in a format that represents it, and operands of
 different formats are promoted to one that holds both values exactly, so
-neither changes the exact value. A scalar operand (as in `multiply.md`: a
+neither changes the exact value. With flush to zero, an implementation may
+read a promoted operand's value as zero where it is below its own format's
+threshold (`foundations.md`, Flush to zero between formats, Promoted
+operands): the model takes it as an input with that radius. A scalar operand (as in `multiply.md`: a
 Python scalar, or an array of shape () of any format beside an operand with
 dimensions) is taken by its value and held exactly in the narrowest format
 that represents it; where the arrays' format does not, x and y are read in

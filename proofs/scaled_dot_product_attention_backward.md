@@ -600,7 +600,7 @@ Lemma X, exp(R_j) - 1 by Lemma W or X, and exp(-R_j) as the reciprocal of
 exp(R_j)'s upper end, rounded down.
 
 **Flush to zero.** As in the forward's proof: every rounding and accumulation
-uses the 2**emin terms; an input subnormal in F may be read as zero, which
+uses the 2**emin terms; an input below its read threshold (`foundations.md`, R1) may be read as zero, which
 moves exact sums of exact products by at most the product kernel's moved
 amount, and turns a product w x with an interval factor into one between
 min(lo, 0) x and max(hi, 0) x (x > 0) or the reverse (x < 0), whose ends the

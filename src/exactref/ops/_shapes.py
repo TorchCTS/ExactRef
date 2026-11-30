@@ -5,7 +5,7 @@ from __future__ import annotations
 import operator
 from collections.abc import Iterator, Sequence
 
-from ..array import row_major_strides
+from .._array import row_major_strides
 
 
 def broadcast_shapes(*shapes: tuple[int, ...]) -> tuple[int, ...]:

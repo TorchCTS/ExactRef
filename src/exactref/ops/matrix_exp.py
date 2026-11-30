@@ -10,7 +10,7 @@ from fractions import Fraction
 
 from .. import _native
 from .._fenv import ieee
-from ..array import Array
+from .._array import Array
 from ..boundaries import Boundary, OpSpec, Uses, register
 from ..exact import ExactArray, start_precision
 from ..errors import ReferenceUnavailableError

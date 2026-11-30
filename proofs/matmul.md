@@ -203,8 +203,9 @@ midpoints' terms, and its mass is at most mass + Delta.
   sum with mass + Delta; adding the Delta between that sum and s gives
   Lemma A with Delta added to moved, which counts moved at least once in
   both forms. Its overflow check with |s| covers |s| + Delta the same way.
-- Flush: a stored value whose box reaches below 2**emin of the compute
-  format may be read as zero. Such a part's radius is first widened to cover
+- Flush: a stored value whose box reaches below its read threshold
+  (`foundations.md`, Flush to zero between formats, R1)
+  may be read as zero. Such a part's radius is first widened to cover
   0 (to max(r, |x|)), so the term it makes is still within its box. Flushes
   of the midpoints count in moved as before.
 - No bound: a part with radius inf gives no interval for the output parts

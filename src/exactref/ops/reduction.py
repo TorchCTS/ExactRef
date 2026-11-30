@@ -14,7 +14,7 @@ import operator
 
 from .. import _native
 from .._fenv import ieee
-from ..array import Array, as_parts_layout, row_major_strides
+from .._array import Array, as_parts_layout, row_major_strides
 from ..boundaries import NO_INTEGER_GRADIENT, OpSpec, Uses, register
 from ..formats import Format, Rounding, int64, uint8
 from ..result import Result, integer_bounds

@@ -483,7 +483,7 @@ int att_gtol_row(att_gtol_out *o, att_row *w, const att_gtol_call *c, size_t qr,
             o->p_unb = 1;
             goto done;
         }
-        flushed = gr->flush && lse.m.n && top_bit(&lse) < gr->emin;
+        flushed = gr->flush && lse.m.n && top_bit(&lse) < part_flush_emin(&c->ld->pf, gr->emin);
         if (!c->lrad && (rc = dyad_set_si(&rho, 0, 0))) goto done; /* rho: its radius as an earlier result */
     }
     if (gr->closed && n) {
@@ -911,8 +911,8 @@ int att_gtol_call_prepare(att_gtol_call *c) {
             if (rc || (rc = operand_dyad(&v, &kind, x, at))) break;
             if (kind != VALUE_FINITE) continue; /* a non-finite factor: its elements' references are not finite */
             rc = mw_from_dyad(c->x[z] + at * (size_t)c->wx[z], c->wx[z], &v, c->ux[z], 0);
-            /* with flush, a value below 2**emin in magnitude may be read as zero */
-            if (!rc && v.m.n && gr->flush && big_bits(&v.m) + v.e - 1 < emin) c->xsub[z][at] = 1;
+            /* with flush, a value below its read threshold in magnitude may be read as zero */
+            if (!rc && v.m.n && gr->flush && big_bits(&v.m) + v.e - 1 < part_flush_emin(&x->pf, emin)) c->xsub[z][at] = 1;
         }
         dyad_free(&v);
     }
@@ -1434,7 +1434,7 @@ static int final_element(unsigned char *tol, unsigned char *low, unsigned char *
     /* no bound with an input that is an earlier result: any value may reach the final rounding, NaN and the infinities too
        (a stored input within its radius may be finite where the reference's is not), as in the forward */
     int any = (unb && (c->a.uncertain || c->rv || c->rg || c->ro || c->lrad) ? FLAG_ANY : 0) | (nan ? FLAG_NAN : 0);
-    if (!rc && !(rc = final_bounds(&tb, &lb, &hb, &fl, &c->out, &c->f64, c->rnd, c->ovf, unb ? NULL : &x->lo, unb ? NULL : &x->hi, &rb, c->gr->w, any))) {
+    if (!rc && !(rc = final_bounds(&tb, &lb, &hb, &fl, &c->out, &c->f64, c->rnd, c->ovf, c->gr->flush, c->gr->emin, unb ? NULL : &x->lo, unb ? NULL : &x->hi, &rb, c->gr->w, any))) {
         bytes_store(tol, 8, &tb);
         bytes_store(low, c->out_size, &lb);
         bytes_store(high, c->out_size, &hb);

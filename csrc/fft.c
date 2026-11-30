@@ -2604,8 +2604,8 @@ int fft_tolerance_sums(fft_sums *out, const partfmt *pf, const unsigned char *da
                 /* W's mass for irfft and hfft: each part times its weight */
                 if (!(rc = dyad_abs(&a, &v.v)) && !(rc = dyad_shift(&a, twice))) rc = dyad_add(&s->M, &s->M, &a, w, 1);
                 if (!rc && squares && !(rc = dyad_mul(&sq, &a, &a, w, 1))) rc = dyad_add(&s->N2, &s->N2, &sq, w, 1);
-                /* with flushing an input below 2**emin may be read as zero */
-                if (!rc && flush && v.v.m.n && top_bit(&v.v) < F->emin && !(rc = dyad_add(&s->R, &s->R, &a, w, 1)) && squares)
+                /* with flushing an input below its read threshold may be read as zero */
+                if (!rc && flush && v.v.m.n && top_bit(&v.v) < part_flush_emin(pf, F->emin) && !(rc = dyad_add(&s->R, &s->R, &a, w, 1)) && squares)
                     rc = dyad_add(&er, &er, &a, w, 1);
             }
             /* the entry's radius, the sum of its parts' (at least its modulus's), squared */
@@ -2626,7 +2626,8 @@ typedef struct {
     const unsigned char *eflags, *emids, *refs;
     size_t size, oparts;
     const floatfmt *out, *f64;
-    int rnd, ovf;
+    int rnd, ovf, flush;
+    int64_t emin; /* the compute format's, for final_bounds */
     const round_bound *held;
     bigint tb, lb, hb, ref;
     dyad lo, hi, a;
@@ -2654,14 +2655,14 @@ static int widen_parts(widen_state *X, const fft_geom *g, const block_shape *BS,
             memcpy(x.mid, X->emids + at * ENTRY_WIDTH, ENTRY_WIDTH);
             if ((rc = bytes_load(&X->ref, X->refs + at * size, size, 0)) || (rc = entry_bounds(&X->lo, &X->hi, &none, &x))) break;
             if (unbounded) {
-                rc = final_bounds(&X->tb, &X->lb, &X->hb, &flg, X->out, X->f64, X->rnd, X->ovf, NULL, NULL, &X->ref, w, FLAG_ANY);
+                rc = final_bounds(&X->tb, &X->lb, &X->hb, &flg, X->out, X->f64, X->rnd, X->ovf, X->flush, X->emin, NULL, NULL, &X->ref, w, FLAG_ANY);
             } else if (none) {
-                rc = final_bounds(&X->tb, &X->lb, &X->hb, &flg, X->out, X->f64, X->rnd, X->ovf, NULL, NULL, &X->ref, w, poss);
+                rc = final_bounds(&X->tb, &X->lb, &X->hb, &flg, X->out, X->f64, X->rnd, X->ovf, X->flush, X->emin, NULL, NULL, &X->ref, w, poss);
             } else {
                 if (!(rc = dyad_neg(&X->a, Eo)) && !(rc = dyad_add(&X->lo, &X->lo, &X->a, w, 0)) && !(rc = dyad_add(&X->hi, &X->hi, Eo, w, 1)))
                     rc = lean_ends(&X->lo, &X->hi, &unb, X->held, w);
                 if (!rc)
-                    rc = final_bounds(&X->tb, &X->lb, &X->hb, &flg, X->out, X->f64, X->rnd, X->ovf, unb ? NULL : &X->lo, unb ? NULL : &X->hi, &X->ref, w,
+                    rc = final_bounds(&X->tb, &X->lb, &X->hb, &flg, X->out, X->f64, X->rnd, X->ovf, X->flush, X->emin, unb ? NULL : &X->lo, unb ? NULL : &X->hi, &X->ref, w,
                                       poss);
             }
             if (rc) break;
@@ -2779,6 +2780,7 @@ int fft_tolerance_blocks(unsigned char *tol, unsigned char *low, unsigned char *
     widen_state X;
     X.tol = tol, X.low = low, X.high = high, X.flags = flags, X.eflags = eflags, X.emids = emids, X.refs = refs;
     X.size = size, X.oparts = (size_t)g->oparts, X.out = out, X.f64 = f64, X.rnd = rnd, X.ovf = ovf, X.held = &held;
+    X.flush = flush, X.emin = F->emin;
     big_init(&X.tb);
     big_init(&X.lb);
     big_init(&X.hb);

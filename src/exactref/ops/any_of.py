@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from .. import _native
 from .._fenv import ieee
-from ..array import Array
+from .._array import Array
 from ..formats import _part_format, complex128, float64, uint8
 from ..result import Bounds, Result
 

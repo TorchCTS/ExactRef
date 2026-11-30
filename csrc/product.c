@@ -59,10 +59,11 @@ int64_t product_main_bits(size_t terms, int wide) {
     return w < most ? w : most;
 }
 
-/* The magnitude below which an operand's integers are below 2**emin, for flush to zero: 0 when no
-   integer at the operand's exponent is (2**emin at or below one unit). */
+/* The magnitude below which an operand's integers are below its read threshold (flush_emin of its
+   format under a compute format with smallest normal 2**emin), for flush to zero: 0 when no
+   integer at the operand's exponent is (the threshold at or below one unit). */
 static uint64_t tiny_limit(const operand *x, int64_t emin) {
-    int64_t d = emin - x->exponent;
+    int64_t d = part_flush_emin(&x->pf, emin) - x->exponent;
     return d <= 0 ? 0 : d >= 63 ? UINT64_MAX : (uint64_t)1 << d;
 }
 
@@ -499,9 +500,9 @@ static void fast256(w256 *s, w256 *mass, w256 *moved, w256 *N, const operand *a,
     *N = w256_twice(w256_add(m, best));
 }
 
-/* tiny_limit for two-word integers: 2**(emin - E) as (lo, hi), all ones where every integer is below. */
+/* tiny_limit for two-word integers: 2**(threshold - E) as (lo, hi), all ones where every integer is below. */
 static void tiny_limit256(uint64_t *lo, uint64_t *hi, const operand *x, int64_t emin) {
-    int64_t d = emin - x->exponent;
+    int64_t d = part_flush_emin(&x->pf, emin) - x->exponent;
     *lo = *hi = 0;
     if (d <= 0) return;
     if (d >= 127) {
@@ -575,6 +576,7 @@ static int mw_big(bigint *r, const uint64_t *x, size_t W) {
 /* The wide path: element (i, j) at the exponent of its finest term, in multi-word integers. */
 static int wide_terms(product_sums *r, const operand *a, size_t i, const operand *b, size_t j, size_t k, int what, int flush, int64_t emin,
                       const product_order *order) {
+    const int64_t emin_a = flush ? part_flush_emin(&a->pf, emin) : 0, emin_b = flush ? part_flush_emin(&b->pf, emin) : 0; /* the read thresholds */
     /* every term is an integer at 2**f: a flagged value's lowest bit, or a slot's integer at its operand's exponent, is at or above it */
     int64_t f = (a->low[i] < a->exponent ? a->low[i] : a->exponent) + (b->low[j] < b->exponent ? b->low[j] : b->exponent);
     int64_t top = a->top[i] + b->top[j];
@@ -600,7 +602,7 @@ static int wide_terms(product_sums *r, const operand *a, size_t i, const operand
         uint64_t lo = word_mul(&hi, sa, sb);
         mw_term(x[T], W, lo, hi, na != nb, lo | hi ? ea + eb - f : 0);
         mw_abs_add(x[MASS], x[T], W);
-        if (flush && ((sa && ea + word_bits(sa) <= emin) || (sb && eb + word_bits(sb) <= emin))) mw_abs_add(x[MOVED], x[T], W);
+        if (flush && ((sa && ea + word_bits(sa) <= emin_a) || (sb && eb + word_bits(sb) <= emin_b))) mw_abs_add(x[MOVED], x[T], W);
         nat_add(x[S], x[S], x[T], W, 0);
         if (prefix) nat_add(prefix + (q + 1) * W, prefix + q * W, x[T], W, 0);
         if (what < PRODUCT_NODES || prefix) continue;
@@ -743,6 +745,7 @@ static int64_t run_count(int n, size_t q0, size_t q1) {
    of the counts joins the node sum exactly whenever rem changes (proofs/kernels.md, Lemma P). */
 static int mixed_terms(product_sums *r, const operand *a, size_t i, const operand *b, size_t j, size_t k, int what, int flush, int64_t emin,
                        size_t block) {
+    const int64_t emin_a = flush ? part_flush_emin(&a->pf, emin) : 0, emin_b = flush ? part_flush_emin(&b->pf, emin) : 0; /* the read thresholds */
     int64_t f = (a->low[i] < a->exponent ? a->low[i] : a->exponent) + (b->low[j] < b->exponent ? b->low[j] : b->exponent);
     int64_t E = a->exponent + b->exponent, sh = E - f, top = a->top[i] + b->top[j];
     /* as the wide path's words, over the main grid's unit too (a remainder is below it), and a main part (128 bits) times it */
@@ -811,7 +814,7 @@ static int mixed_terms(product_sums *r, const operand *a, size_t i, const operan
             uint64_t lo = word_mul(&hi, sa, sb);
             mw_term(x[T], W, lo, hi, na != nb, lo | hi ? ea + eb - f : 0);
             if (what >= PRODUCT_MASS) mw_abs_add(x[MASSX], x[T], W);
-            if (flush && ((sa && ea + word_bits(sa) <= emin) || (sb && eb + word_bits(sb) <= emin))) mw_abs_add(x[MOVEDX], x[T], W);
+            if (flush && ((sa && ea + word_bits(sa) <= emin_a) || (sb && eb + word_bits(sb) <= emin_b))) mw_abs_add(x[MOVEDX], x[T], W);
             int at[3] = {RUN_S, RUN_L2 + (int)(q & 1), RUN_L4 + (int)(q & 3)};
             for (int o = 0; o < (nodes ? 3 : 1); o++) {
                 nat_add(x[V + at[o]], x[V + at[o]], x[T], W, 0);
@@ -1089,13 +1092,13 @@ static int scaled_term_flags(int *flags, const dyad *lo, const dyad *hi, const d
    each rounded up to 64 bits. */
 int product_terms(int *flags, dyad *plus, dyad *minus, dyad *mass, dyad *moved, size_t counts[2], const operand *a, const operand *ra, size_t i,
                   const operand *b, const operand *rb, size_t j, const dyad *theta, int flush, int64_t emin, const term_scale *scale) {
-    dyad x, rx, y, ry, c[2], lo, hi, t, tiny, E[2];
-    dyad *all[] = {&x, &rx, &y, &ry, &c[0], &c[1], &lo, &hi, &t, &tiny, &E[0], &E[1]};
+    dyad x, rx, y, ry, c[2], lo, hi, t, tiny[2], E[2]; /* tiny: each operand's read threshold */
+    dyad *all[] = {&x, &rx, &y, &ry, &c[0], &c[1], &lo, &hi, &t, &tiny[0], &tiny[1], &E[0], &E[1]};
     for (size_t n = 0; n < sizeof all / sizeof *all; n++) dyad_init(all[n]);
     *flags = 0;
     int rc = plus ? dyad_set_si(plus, 0, 0) : 0;
     if (!rc && plus && !(rc = dyad_set_si(minus, 0, 0)) && !(rc = dyad_set_si(mass, 0, 0))) rc = dyad_set_si(moved, 0, 0);
-    if (!rc) rc = dyad_set_si(&tiny, 1, emin);
+    if (!rc && !(rc = dyad_set_si(&tiny[0], 1, part_flush_emin(&a->pf, emin)))) rc = dyad_set_si(&tiny[1], 1, part_flush_emin(&b->pf, emin));
     if (plus) counts[0] = counts[1] = 0;
     for (size_t q = 0; !rc && q < a->cols; q++) {
         int finite;
@@ -1118,14 +1121,14 @@ int product_terms(int *flags, dyad *plus, dyad *minus, dyad *mass, dyad *moved, 
         }
         if (!rc && scale) rc = scaled_term_flags(flags, &lo, &hi, &x, &rx, &y, &ry, &E[0], &E[1], scale, theta);
         if (rc || !plus) continue;
-        /* the largest magnitude, into mass, and into moved where a factor may be below 2**emin: |x| - rx < 2**emin */
+        /* the largest magnitude, into mass, and into moved where a factor may be below its read threshold t: |x| - rx < t */
         if (!(rc = dyad_abs(&t, &lo)) && dyad_cmp(&t, &hi) < 0) rc = dyad_copy(&t, &hi);
         if (!rc && !(rc = dyad_abs(&t, &t))) rc = dyad_add(mass, mass, &t, 64, 1);
         if (!rc && flush) {
             int below = 0;
             for (int k = 0; !rc && !below && k < 2; k++) {
                 const dyad *v = k ? &y : &x, *r = k ? &ry : &rx;
-                if (!(rc = dyad_abs(&c[0], v)) && !(rc = dyad_neg(&c[1], r)) && !(rc = dyad_add_exact(&c[0], &c[0], &c[1]))) below = dyad_cmp(&c[0], &tiny) < 0;
+                if (!(rc = dyad_abs(&c[0], v)) && !(rc = dyad_neg(&c[1], r)) && !(rc = dyad_add_exact(&c[0], &c[0], &c[1]))) below = dyad_cmp(&c[0], &tiny[k]) < 0;
             }
             if (!rc && below) rc = dyad_add(moved, moved, &t, 64, 1);
         }
@@ -1176,11 +1179,13 @@ int product_zero_meets(int *meets, const operand *a, const operand *ra, size_t i
                        int64_t emin) {
     *meets = 0;
     if (!ra && !rb && !flush) return 0;
-    dyad v, r, tiny;
+    dyad v, r, tiny[2]; /* tiny: each operand's read threshold */
     dyad_init(&v);
     dyad_init(&r);
-    dyad_init(&tiny);
-    int rc = flush ? dyad_set_si(&tiny, 1, emin) : 0;
+    dyad_init(&tiny[0]);
+    dyad_init(&tiny[1]);
+    int rc = flush ? dyad_set_si(&tiny[0], 1, part_flush_emin(&a->pf, emin)) : 0;
+    if (!rc && flush) rc = dyad_set_si(&tiny[1], 1, part_flush_emin(&b->pf, emin));
     for (size_t q = 0; !rc && !*meets && q < a->cols; q++) {
         if (slot_absent(b, j * b->cols + q)) continue;
         for (int side = 0; !rc && !*meets && side < 2; side++) {
@@ -1195,12 +1200,13 @@ int product_zero_meets(int *meets, const operand *a, const operand *ra, size_t i
             if (kind != VALUE_INFINITE || (rc = slot_with_radius(&finite, &v, &r, x, rx, xrow, q)) || !finite) continue;
             v.m.neg = 0;
             *meets = dyad_cmp(&v, &r) <= 0;
-            if (!*meets && flush && !(rc = dyad_neg(&r, &r)) && !(rc = dyad_add_exact(&v, &v, &r))) *meets = dyad_cmp(&v, &tiny) < 0;
+            if (!*meets && flush && !(rc = dyad_neg(&r, &r)) && !(rc = dyad_add_exact(&v, &v, &r))) *meets = dyad_cmp(&v, &tiny[side]) < 0;
         }
     }
     dyad_free(&v);
     dyad_free(&r);
-    dyad_free(&tiny);
+    dyad_free(&tiny[0]);
+    dyad_free(&tiny[1]);
     return rc;
 }
 
@@ -1448,6 +1454,7 @@ int product_deviation(product_sums *r, int *unbounded, product_sums *t, const op
    rounded; where that overflows while every rounded product is finite, Lemma O's slots. Terms
    the coefficient rule leaves out take no part. terms has room for the element's k terms. */
 int product_normal(fvalue *r, fvalue *terms, const femu *x, const operand *a, size_t i, const operand *b, size_t j) {
+    const int64_t emin_a = part_flush_emin(&a->pf, x->emin), emin_b = part_flush_emin(&b->pf, x->emin); /* the read thresholds */
     size_t k = a->cols, n = 0;
     int all_finite = 1;
     fvalue acc, fa, fb;
@@ -1458,8 +1465,8 @@ int product_normal(fvalue *r, fvalue *terms, const femu *x, const operand *a, si
         int64_t ea, eb;
         slot_value(&ka, &na, &sa, &ea, a, i * a->cols + q);
         slot_value(&kb, &nb, &sb, &eb, b, j * b->cols + q);
-        femu_read(&fa, x, ka, na, sa, ea);
-        femu_read(&fb, x, kb, nb, sb, eb);
+        femu_read(&fa, x, ka, na, sa, ea, emin_a);
+        femu_read(&fb, x, kb, nb, sb, eb, emin_b);
         femu_mul(&terms[n], x, &fa, &fb);
         all_finite &= terms[n].kind == VALUE_FINITE;
         if (!n)
@@ -1666,8 +1673,26 @@ int product_reference_run(unsigned char *enc, unsigned char *fl, unsigned char *
             if (kind == VALUE_FINITE) {
                 rc = dyad_from_big(&d, &r[0].s, r[0].e);
             }
+            if (epi->divisor < 0) kind = VALUE_NAN; /* an empty mean: 0 / 0 */
         }
         if (rc) break;
+        if (!pf->is_int && kind == VALUE_FINITE && epi->divisor > 1 && d.m.n) {
+            /* the exact sum divided by the count, rounded once (proofs/mean.md) */
+            bigint num, den, mag = big_magnitude(&d.m);
+            big_init(&num);
+            big_init(&den);
+            neg = d.m.neg;
+            if (!(rc = big_shl(&num, &mag, d.e > 0 ? d.e : 0)) && !(rc = big_set_word(&den, (uint64_t)epi->divisor, 0)) &&
+                !(rc = big_shl(&den, &den, d.e < 0 ? -d.e : 0)) && !(rc = floatfmt_encode_ratio(&bits, &f, neg, &num, &den, rnd, ovf)))
+                rc = entry_ratio(&x, neg, &num, &den);
+            big_free(&num);
+            big_free(&den);
+            if (rc) break;
+            bytes_store(enc + at * itemsize, itemsize, &bits);
+            fl[at] = x.flag;
+            memcpy(mid + at * ENTRY_WIDTH, x.mid, ENTRY_WIDTH);
+            continue;
+        }
         if (pf->is_int) {
             /* an exact integer sum, encoded with the overflow mode: wrapped, saturated, or an error */
             int fits;
@@ -2452,7 +2477,7 @@ static int few_bounds(int *applied, bigint *tol, bigint *low, bigint *high, int 
     }
     if (!rc && count) {
         *applied = 1;
-        rc = candidate_bounds(tol, low, high, found, out, f64, rnd, ovf, count, kinds, negs, nums, dens, ref);
+        rc = candidate_bounds(tol, low, high, found, out, f64, rnd, ovf, 0, 0, count, kinds, negs, nums, dens, ref);
     }
     for (int n = 0; n < PRODUCT_FEW_MAX; n++) dyad_free(&vals[n].v);
     for (int n = 0; n < PRODUCT_FEW_MAX + 3; n++) {
@@ -2468,6 +2493,7 @@ static int few_bounds(int *applied, bigint *tol, bigint *low, bigint *high, int 
    product_normal reads them. Each term must have a one-word significand, as a term with a factor of 1 has
    (EXACTREF_INTERNAL otherwise). */
 static int exact_terms_normal(fvalue *r, const femu *x, const operand *a, size_t i, const operand *b, size_t j) {
+    const int64_t emin_a = part_flush_emin(&a->pf, x->emin), emin_b = part_flush_emin(&b->pf, x->emin); /* the read thresholds */
     int any = 0;
     for (size_t q = 0; q < a->cols; q++) {
         if (slot_absent(b, j * b->cols + q)) continue;
@@ -2477,8 +2503,8 @@ static int exact_terms_normal(fvalue *r, const femu *x, const operand *a, size_t
         fvalue fa, fb, t;
         slot_value(&ka, &na, &sa, &ea, a, i * a->cols + q);
         slot_value(&kb, &nb, &sb, &eb, b, j * b->cols + q);
-        femu_read(&fa, x, ka, na, sa, ea);
-        femu_read(&fb, x, kb, nb, sb, eb);
+        femu_read(&fa, x, ka, na, sa, ea, emin_a);
+        femu_read(&fb, x, kb, nb, sb, eb, emin_b);
         if (fa.kind == VALUE_FINITE && fb.kind == VALUE_FINITE) {
             /* the exact product */
             t.kind = VALUE_FINITE;
@@ -2508,6 +2534,36 @@ static int exact_terms_normal(fvalue *r, const femu *x, const operand *a, size_t
    compute format, rounded to nearest (flush as the option sets), no term rounded on its own with exact_terms
    TERMS_EXACT (exact_terms_normal), with gemm's epilogue fl(fl(alpha P) + fl(beta c)) per part, beta c exact where its
    channels are (gemm_c_terms), then encoded in f (rnd, ovf) at enc, for output elements o0 .. o0 + count - 1. */
+/* A mean's count n as the format f holds it (foundations.md, Lemma P): n rounded to nearest even to f's
+   precision, *m 2**(*shift). */
+static void count_held(uint64_t *m, int *shift, uint64_t n, const floatfmt *f) {
+    int64_t p = f->man_bits + 1;
+    int len = 0;
+    for (uint64_t t = n; t; t >>= 1) len++;
+    *m = n;
+    *shift = 0;
+    if (len > p) {
+        int s = (int)(len - p);
+        uint64_t q = n >> s, rest = n & ((UINT64_C(1) << s) - 1), half = UINT64_C(1) << (s - 1);
+        if (rest > half || (rest == half && (q & 1))) q++;
+        *m = q;
+        *shift = s;
+    }
+}
+
+/* Whether f holds the count m 2**shift as a finite value: below its overflow threshold. */
+static int count_finite(int *finite, uint64_t m, int shift, const floatfmt *f) {
+    dyad c, theta;
+    dyad_init(&c);
+    dyad_init(&theta);
+    int rc = dyad_set_si(&c, (int64_t)m, shift);
+    if (!rc) rc = floatfmt_threshold(&theta, NULL, f);
+    if (!rc) *finite = dyad_cmp(&c, &theta) < 0;
+    dyad_free(&c);
+    dyad_free(&theta);
+    return rc;
+}
+
 int product_normal_run(unsigned char *enc, const operand *a, const operand *const bs[2], const addressing *where, const epilogue *epi,
                        const floatfmt *compute, int flush, int exact_terms, const floatfmt *f, int rnd, int ovf, size_t o0, size_t count) {
     size_t itemsize = (size_t)(1 + f->exp_bits + f->man_bits) / 8;
@@ -2525,6 +2581,12 @@ int product_normal_run(unsigned char *enc, const operand *a, const operand *cons
         epilogue_needs(need, need_c, epi);
         counts[0] = epi->ch.n_p[epi->part];
         counts[1] = epi->ch.n_c[epi->part];
+    }
+    uint64_t count_m = 1;
+    int count_shift = 0, count_fits = 1;
+    if (!rc && !epi->on && epi->divisor > 1) {
+        count_held(&count_m, &count_shift, (uint64_t)epi->divisor, compute);
+        rc = count_finite(&count_fits, count_m, count_shift, compute);
     }
     int has_p = !epi->on || (counts[0] && a->cols > 0);
     /* this part's channels' coefficients as values: their significands fit a word (the caller's check), exact, never flushed */
@@ -2550,7 +2612,7 @@ int product_normal_run(unsigned char *enc, const operand *a, const operand *cons
             /* fl(fl(alpha P) + fl(beta c)) per part from its channels: each product rounded, then with two
                channels their sum (proofs/gemm.md, The normal answer) */
             for (int y = 0; !rc && y < 2; y++)
-                if (need_c[y] && !(rc = epilogue_c(&c, epi, o, y))) femu_read(&cv[y], &x, c.kind, c.neg, c.v.m.n ? c.v.m.w[0] : 0, c.v.e);
+                if (need_c[y] && !(rc = epilogue_c(&c, epi, o, y))) femu_read(&cv[y], &x, c.kind, c.neg, c.v.m.n ? c.v.m.w[0] : 0, c.v.e, part_flush_emin(&epi->cf, x.emin));
             if (rc) break;
             int any[2] = {0, 0}, c_exact = epi->c_terms != TERMS_ROUNDED;
             for (int side = 0; side < 2; side++) {
@@ -2586,6 +2648,38 @@ int product_normal_run(unsigned char *enc, const operand *a, const operand *cons
                 v.e = 0;
             }
         }
+        if (!epi->on && epi->divisor < 0) v.kind = VALUE_NAN; /* an empty mean: 0 / 0 */
+        if (!epi->on && epi->divisor > 1 && v.kind == VALUE_FINITE && v.sig && !count_fits) {
+            /* a count the compute format holds as an infinity: the quotient is a zero of the sum's sign */
+            v.sig = 0;
+            v.e = 0;
+        }
+        if (!epi->on && epi->divisor > 1 && v.kind == VALUE_FINITE && v.sig) {
+            /* the mean's division by the count as the compute format holds it, rounded to the compute format to nearest
+               even, with flush a quotient below 2**emin a zero */
+            bigint den;
+            value q;
+            big_init(&den);
+            dyad_init(&q.v);
+            if (!(rc = big_set_word(&sig, v.sig, 0)) && !(rc = big_shl(&sig, &sig, v.e > 0 ? v.e : 0)) && !(rc = big_set_word(&den, count_m, 0)) &&
+                !(rc = big_shl(&den, &den, count_shift + (v.e < 0 ? -v.e : 0))) &&
+                !(rc = floatfmt_encode_ratio(&bits, compute, v.neg, &sig, &den, ROUND_NEAREST_EVEN, OVERFLOW_NAN)) &&
+                !(rc = quotient_decode_value(&q, compute, &bits))) {
+                if (flush && q.kind == VALUE_FINITE && q.v.m.n) {
+                    int below; /* R3: the exact quotient is below 2**emin */
+                    if (!(rc = ratio_flush_below(&below, &sig, &den, compute->emin)) && below) rc = dyad_set_si(&q.v, 0, 0);
+                }
+                if (!rc) rc = value_flush(&q, flush, flush_emin(f, compute->emin)); /* R3: the last rounding's flush */
+                bigint mag = big_magnitude(&q.v.m);
+                if (!rc) rc = floatfmt_encode(&bits, f, q.kind, v.neg, &mag, q.v.e, rnd, ovf);
+            }
+            big_free(&den);
+            dyad_free(&q.v);
+            if (rc) break;
+            bytes_store(enc + at * itemsize, itemsize, &bits);
+            continue;
+        }
+        femu_flush(&v, &x, flush_emin(f, compute->emin)); /* R3: the last rounding's flush */
         if ((rc = big_set_word(&sig, v.sig, 0)) || (rc = floatfmt_encode(&bits, f, v.kind, v.neg, &sig, v.e, rnd, ovf))) break;
         bytes_store(enc + at * itemsize, itemsize, &bits);
     }
@@ -2640,8 +2734,8 @@ int product_algorithm_run(unsigned char *enc, const operand *a, const operand *b
             fterm *t = &terms[q];
             element_decode_slot(&ka, &na, &sa, &ea, a, i * k + q);
             element_decode_slot(&kb, &nb, &sb, &eb, b, j * k + q);
-            femu_read(&fa, &x, ka, na, sa, ea);
-            femu_read(&fb, &x, kb, nb, sb, eb);
+            femu_read(&fa, &x, ka, na, sa, ea, x.emin);
+            femu_read(&fb, &x, kb, nb, sb, eb, x.emin);
             if (fma && fa.kind == VALUE_FINITE && fb.kind == VALUE_FINITE) {
                 t->v.kind = VALUE_FINITE;
                 t->v.sig = 0;
@@ -2795,7 +2889,8 @@ static int gemm_batch(gemm_bounds *g, gemm_bounds *g_any, int *ready, gemm_reach
     for (size_t z = 0; z < sizeof all / sizeof *all; z++) dyad_init(all[z]);
     int rc = has_p ? batch_largest(x, a, ra, b, rb, where, batch * where->m * where->n) : 0;
     if (!rc && has_p) rc = dyad_copy(&W, dmax(&x[0], &x[1]));
-    int made = !rc && !(rc = gemm_bounds_init(g, compute, flush, normal, has_p ? (int64_t)k : 0, &epi->ch, &epi->fold, epi->c_terms, &W, w));
+    int made = !rc && !(rc = gemm_bounds_init(g, compute, flush, normal, has_p ? (int64_t)k : 0, &epi->ch, &epi->fold, epi->c_terms,
+                                                  part_flush_emin(&epi->cf, compute->emin), &W, w));
     if (!rc && sb_acc) {
         int64_t leaves = 0, sigma_top = 0;
         for (int part = 0; part < epi->ch.parts; part++) {
@@ -2815,7 +2910,8 @@ static int gemm_batch(gemm_bounds *g, gemm_bounds *g_any, int *ready, gemm_reach
             rc = dyad_mul(&gr->c, &t, &u, w, 1);
         gr->ready = !rc;
     }
-    if (!rc && normal) rc = gemm_bounds_init(g_any, compute, flush, 0, has_p ? (int64_t)k : 0, &epi->ch, &epi->fold, epi->c_terms, &W, w);
+    if (!rc && normal) rc = gemm_bounds_init(g_any, compute, flush, 0, has_p ? (int64_t)k : 0, &epi->ch, &epi->fold, epi->c_terms,
+                                           part_flush_emin(&epi->cf, compute->emin), &W, w);
     if (rc && made) gemm_bounds_free(g);
     *ready = !rc;
     for (size_t z = 0; z < sizeof all / sizeof *all; z++) dyad_free(all[z]);
@@ -2985,11 +3081,45 @@ int product_bounds_run(unsigned char *t, unsigned char *lo_out, unsigned char *h
     slots_bounds slots;
     slots_bounds_init(&slots);
     if (!rc && order_kind == 5) rc = slots_bounds_prepare(&slots, compute, (int)block, k);
+    /* a mean's division (proofs/mean.md): Lemma 1 for one rounding in the compute format, and the count */
+    round_bound divide;
+    dyad count_d, count_c, top_c, q_lo, q_hi, q_other;
+    int count_fits = 1, count_same = 1;
+    lean_init(&divide);
+    dyad_init(&count_d);
+    dyad_init(&count_c);
+    dyad_init(&top_c);
+    dyad_init(&q_lo);
+    dyad_init(&q_hi);
+    dyad_init(&q_other);
+    if (!rc && !epi->on && epi->divisor > 1) {
+        round_to rt;
+        rt.active = 1;
+        rt.rnd = ROUND_NEAREST_EVEN;
+        rt.flush = 0;
+        rt.ulps_num = 1;
+        rt.ulps_den = 2;
+        rt.f = *compute;
+        uint64_t m;
+        int shift;
+        count_held(&m, &shift, (uint64_t)epi->divisor, compute);
+        if (!(rc = lean_of(&divide, &rt, flush)) && !(rc = dyad_set_si(&count_d, epi->divisor, 0)) && !(rc = dyad_set_si(&count_c, (int64_t)m, shift)) &&
+            !(rc = floatfmt_threshold(&q_other, &top_c, compute)) && !(rc = count_finite(&count_fits, m, shift, compute)))
+            count_same = dyad_cmp(&count_c, &count_d) == 0;
+    }
     tile_order visit;
     tile_order_set(&visit, where, o0, count);
     for (size_t step = 0; !rc && step < count; step++) {
         size_t i, j, at = tile_at(&visit, step), o = o0 + at;
         element_rows(&i, &j, where, o);
+        if (!epi->on && epi->divisor < 0) {
+            /* an empty mean is NaN, whatever the implementation */
+            int found = 0;
+            if (!(rc = bytes_load(&ref, refs + at * itemsize, itemsize, 0)) &&
+                !(rc = final_bounds(&tol, &low, &high, &found, f, f64, rnd, ovf, flush, compute->emin, NULL, NULL, &ref, w, FLAG_NAN)))
+                bounds_store(t, lo_out, hi_out, fl, at, itemsize, &tol, &low, &high, found);
+            continue;
+        }
         if (epi->on && !mma->on && o / mn != batch) {
             batch = o / mn;
             if ((rc = gemm_batch(&g, &g_any, &gemm_ready, &gr, &batch_may, a, ra, b, rbs[0], where, batch, epi, compute, flush, normal, has_p,
@@ -3034,7 +3164,7 @@ int product_bounds_run(unsigned char *t, unsigned char *lo_out, unsigned char *h
         if (order_kind == 5) {
             if ((rc = slots_bound(&lo, &hi, &bounded, &possible, &slots, &r[0], &scratch, a, ra, i, bs, rbs, j, epi, cp, crp, &sb, batch_may, compute, w)) ||
                 (rc = bytes_load(&ref, refs + at * itemsize, itemsize, 0)) ||
-                (rc = final_bounds(&tol, &low, &high, &found, f, f64, rnd, ovf, bounded ? &lo : NULL, bounded ? &hi : NULL, &ref, w, possible)))
+                (rc = final_bounds(&tol, &low, &high, &found, f, f64, rnd, ovf, flush, compute->emin, bounded ? &lo : NULL, bounded ? &hi : NULL, &ref, w, possible)))
                 break;
             bounds_store(t, lo_out, hi_out, fl, at, itemsize, &tol, &low, &high, found);
             continue;
@@ -3072,7 +3202,7 @@ int product_bounds_run(unsigned char *t, unsigned char *lo_out, unsigned char *h
             passed_inf |= c_marks & (FLAG_PLUS_INF | FLAG_MINUS_INF); /* C's stored infinities through beta: events */
         }
         bounded = 0;
-        int boxed = 1;
+        int boxed = 1, no_finite = 0;
         if (order_kind == 4) {
             /* exact accumulation bounds an element whose reference is finite; the infinities rule still applies */
             int kind, neg;
@@ -3094,11 +3224,79 @@ int product_bounds_run(unsigned char *t, unsigned char *lo_out, unsigned char *h
         /* an exact value that is not finite is an output itself: the reference, unless it is another expression's (a
            held-scalar algorithm's, proofs/multiply.md, Held scalars) */
         if (!epi->on && r[0].kind != VALUE_FINITE) possible |= r[0].kind == VALUE_NAN ? FLAG_NAN : r[0].neg ? FLAG_MINUS_INF : FLAG_PLUS_INF;
+        if (!rc && bounded && !epi->on && epi->divisor > 1 && !count_fits) {
+            bounded = 0; /* the compute format holds the count as an infinity: nothing bounds the quotient */
+            possible |= FLAG_ANY;
+        }
+        if (!rc && bounded && !epi->on && epi->divisor > 1) {
+            /* A finite sum is at most the compute format's largest value L, so the sums that are divided lie in the
+               interval's part inside [-L, L]; an interval wholly outside it has no finite sum, so no finite quotient: only
+               the flags remain. Then the interval over the count, and over the count as the compute format holds it, with the
+               quotient's rounding made or left out. */
+            int unb = 0, outside;
+            dyad low_c = top_c; /* a read-only view of -L */
+            low_c.m.neg = low_c.m.n != 0;
+            outside = dyad_cmp(&lo, &top_c) > 0 || dyad_cmp(&hi, &low_c) < 0;
+            if (!outside) {
+                if (dyad_cmp(&hi, &top_c) > 0) rc = dyad_copy(&hi, &top_c);
+                if (!rc && dyad_cmp(&lo, &low_c) < 0) rc = dyad_copy(&lo, &low_c);
+                if (!rc && !(rc = dyad_div(&q_lo, &lo, &count_d, w, 0))) rc = dyad_div(&q_hi, &hi, &count_d, w, 1);
+                if (!rc && !count_same) {
+                    if (!(rc = dyad_div(&q_other, &lo, &count_c, w, 0)) && dyad_cmp(&q_other, &q_lo) < 0) rc = dyad_copy(&q_lo, &q_other);
+                    if (!rc && !(rc = dyad_div(&q_other, &hi, &count_c, w, 1)) && dyad_cmp(&q_other, &q_hi) > 0) rc = dyad_copy(&q_hi, &q_other);
+                }
+                if (!rc && !(rc = dyad_copy(&lo, &q_lo)) && !(rc = dyad_copy(&hi, &q_hi)) && !(rc = lean_ends(&lo, &hi, &unb, &divide, w))) {
+                    if (dyad_cmp(&q_lo, &lo) < 0) rc = dyad_copy(&lo, &q_lo);
+                    if (!rc && dyad_cmp(&q_hi, &hi) > 0) rc = dyad_copy(&hi, &q_hi);
+                }
+                if (unb) rc = EXACTREF_INTERNAL; /* a quotient of a value within L by a count of at least 2 is below the threshold */
+            }
+            if (outside) {
+                /* every sum is past L: the compute format's infinity of that sign (NaN where it has none) */
+                no_finite = 1;
+                possible |= compute->special != SPECIAL_IEEE ? FLAG_NAN : dyad_sign(&lo) > 0 ? FLAG_PLUS_INF : FLAG_MINUS_INF;
+            }
+        }
         if (!rc) rc = bytes_load(&ref, refs + at * itemsize, itemsize, 0);
-        if (!rc) rc = final_bounds(&tol, &low, &high, &found, f, f64, rnd, ovf, bounded ? &lo : NULL, bounded ? &hi : NULL, &ref, w, possible);
+        if (!rc && no_finite && !(possible & FLAG_ANY)) {
+            /* no finite output: the flags' values alone, around a finite reference */
+            static const int flag_kinds[3][3] = {{FLAG_PLUS_INF, VALUE_INFINITE, 0}, {FLAG_MINUS_INF, VALUE_INFINITE, 1}, {FLAG_NAN, VALUE_NAN, 0}};
+            int kinds[3], negs[3], kind, neg;
+            size_t count = 0;
+            bigint nums[3], dens[3];
+            for (int y = 0; y < 3; y++) {
+                big_init(&nums[y]);
+                big_init(&dens[y]);
+            }
+            rc = floatfmt_decode(&kind, &neg, &q_other.m, &q_other.e, f, &ref);
+            for (int y = 0; !rc && y < 3; y++) {
+                if (!(possible & flag_kinds[y][0])) continue;
+                kinds[count] = flag_kinds[y][1];
+                negs[count] = flag_kinds[y][2];
+                if (!(rc = big_set_word(&nums[count], 0, 0)) && !(rc = big_set_word(&dens[count], 1, 0))) count++;
+            }
+            if (!rc && kind == VALUE_FINITE) {
+                rc = candidate_bounds(&tol, &low, &high, &found, f, f64, rnd, ovf, flush, compute->emin, count, kinds, negs, nums, dens, &ref);
+            } else if (!rc) {
+                rc = final_bounds(&tol, &low, &high, &found, f, f64, rnd, ovf, flush, compute->emin, NULL, NULL, &ref, w, possible);
+            }
+            for (int y = 0; y < 3; y++) {
+                big_free(&nums[y]);
+                big_free(&dens[y]);
+            }
+        } else if (!rc) {
+            rc = final_bounds(&tol, &low, &high, &found, f, f64, rnd, ovf, flush, compute->emin, bounded ? &lo : NULL, bounded ? &hi : NULL, &ref, w, possible);
+        }
         if (rc) break;
         bounds_store(t, lo_out, hi_out, fl, at, itemsize, &tol, &low, &high, found);
     }
+    lean_free(&divide);
+    dyad_free(&count_d);
+    dyad_free(&count_c);
+    dyad_free(&top_c);
+    dyad_free(&q_other);
+    dyad_free(&q_lo);
+    dyad_free(&q_hi);
     if (ready) sum_bounds_free(&sb);
     if (acc_ready) sum_bounds_free(&sb_acc);
     dyad_free(&gr.g);
@@ -3121,5 +3319,435 @@ int product_bounds_run(unsigned char *t, unsigned char *lo_out, unsigned char *h
     big_free(&tol);
     big_free(&low);
     big_free(&high);
+    return rc;
+}
+
+/* ---------------------------------------------------------------- var (proofs/var.md): its exact value from the
+   kernel's exact sums S1 = sum x and S2 = sum x**2 of each output's elements, one set of operands per real part. */
+
+/* T = n S2 - S1**2 >= 0 of output o for one part, and S1 where wanted; *finite 0 where an element is not finite. */
+static int var_numerator(dyad *T, dyad *S1, int *finite, int *kind, int *neg, product_sums *r, const var_part *p, size_t o, int64_t n) {
+    size_t i, j;
+    dyad count, t;
+    dyad_init(&count);
+    dyad_init(&t);
+    element_rows(&i, &j, &p->w1, o);
+    int rc = product_element(&r[0], p->a1, i, p->b1, j, PRODUCT_SUM, 0, 0, NULL);
+    if (!rc) {
+        element_rows(&i, &j, &p->w2, o);
+        rc = product_element(&r[1], p->a2, i, p->b2, j, PRODUCT_SUM, 0, 0, NULL);
+    }
+    *finite = !rc && r[0].kind == VALUE_FINITE && r[1].kind == VALUE_FINITE;
+    if (kind) *kind = r[0].kind;
+    if (neg) *neg = r[0].neg;
+    if (!rc && *finite) {
+        dyad s1, s2;
+        dyad_view(&s1, &r[0].s, r[0].s.n ? r[0].e : 0);
+        dyad_view(&s2, &r[1].s, r[1].s.n ? r[1].e : 0);
+        if (S1) rc = dyad_copy(S1, &s1);
+        if (!rc && !(rc = dyad_mul_exact(&t, &s1, &s1)) && !(rc = dyad_neg(&t, &t)) && !(rc = dyad_set_si(&count, n, 0)) &&
+            !(rc = dyad_mul_exact(T, &count, &s2)))
+            rc = dyad_add_exact(T, T, &t);
+        if (!rc && T->m.n && T->m.neg) rc = EXACTREF_INTERNAL; /* n S2 >= S1**2 */
+    }
+    dyad_free(&count);
+    dyad_free(&t);
+    return rc;
+}
+
+/* The exact variance of T: num / den = T cd / (n (n cd - cn)) for a positive n cd - cn. */
+static int var_fraction(bigint *num, bigint *den, const dyad *T, int64_t n, int64_t cn, int64_t cd) {
+    bigint t, mag = big_magnitude(&T->m);
+    big_init(&t);
+    int rc = big_set_si(&t, cd);
+    if (!rc && !(rc = big_mul(num, &mag, &t)) && !(rc = big_shl(num, num, T->e > 0 ? T->e : 0)) && !(rc = big_set_si(den, n)) &&
+        !(rc = big_set_si(&t, n * cd - cn)) && !(rc = big_mul(den, den, &t)))
+        rc = big_shl(den, den, T->e < 0 ? -T->e : 0);
+    big_free(&t);
+    return rc;
+}
+
+/* The reference of outputs o0 .. o0 + count - 1 of a variance with the correction cn / cd over n elements: the sum
+   over the parts of (n S2 - S1**2) / (n (n - correction)), rounded once. A divisor n - correction of 0 or less gives
+   an infinity, or NaN where the deviations are all 0, as PyTorch gives. */
+int var_reference_run(unsigned char *enc, unsigned char *fl, unsigned char *mid, const var_part *parts, int nparts, int64_t n, int64_t cn, int64_t cd,
+                      const floatfmt *f, int rnd, int ovf, size_t o0, size_t count) {
+    size_t itemsize = (size_t)(1 + f->exp_bits + f->man_bits) / 8;
+    product_sums r[2];
+    dyad T, Tp;
+    bigint num, den, bits, zero;
+    entry x;
+    product_sums_init(&r[0]);
+    product_sums_init(&r[1]);
+    dyad_init(&T);
+    dyad_init(&Tp);
+    big_init(&num);
+    big_init(&den);
+    big_init(&bits);
+    big_init(&zero);
+    int rc = 0;
+    for (size_t at = 0; !rc && at < count; at++) {
+        int finite = n > 0, kind = VALUE_FINITE;
+        rc = dyad_set_si(&T, 0, 0);
+        for (int p = 0; !rc && finite && p < nparts; p++) {
+            int part_finite;
+            if ((rc = var_numerator(&Tp, NULL, &part_finite, NULL, NULL, r, &parts[p], o0 + at, n))) break;
+            finite = part_finite;
+            if (finite) rc = dyad_add_exact(&T, &T, &Tp);
+        }
+        if (rc) break;
+        if (!finite) {
+            kind = VALUE_NAN;
+        } else if (n * cd - cn <= 0) {
+            kind = T.m.n ? VALUE_INFINITE : VALUE_NAN;
+        }
+        if (kind != VALUE_FINITE || !T.m.n) {
+            if (!(rc = floatfmt_encode(&bits, f, kind, 0, &zero, 0, rnd, ovf))) rc = entry_value(&x, kind, 0, &zero, 0);
+        } else if (!(rc = var_fraction(&num, &den, &T, n, cn, cd)) && !(rc = floatfmt_encode_ratio(&bits, f, 0, &num, &den, rnd, ovf))) {
+            rc = entry_ratio(&x, 0, &num, &den);
+        }
+        if (rc) break;
+        bytes_store(enc + at * itemsize, itemsize, &bits);
+        fl[at] = x.flag;
+        memcpy(mid + at * ENTRY_WIDTH, x.mid, ENTRY_WIDTH);
+    }
+    product_sums_free(&r[0]);
+    product_sums_free(&r[1]);
+    dyad_free(&T);
+    dyad_free(&Tp);
+    big_free(&num);
+    big_free(&den);
+    big_free(&bits);
+    big_free(&zero);
+    return rc;
+}
+
+/* Row i of x: its largest magnitude R and its spread D = max - min (finite elements), and from its radii ra (or
+   NULL) the largest radius and the sum of their squares, rounded up; *unbounded where a radius is not finite. */
+static int var_row(dyad *R, dyad *D, dyad *rmax, dyad *rho2, int *unbounded, const operand *x, const operand *ra, size_t i, int64_t w) {
+    dyad v, lo, hi, t;
+    dyad_init(&v);
+    dyad_init(&lo);
+    dyad_init(&hi);
+    dyad_init(&t);
+    int kind, first = 1, rc = dyad_set_si(R, 0, 0);
+    if (!rc) rc = dyad_set_si(rmax, 0, 0);
+    if (!rc) rc = dyad_set_si(rho2, 0, 0);
+    for (size_t q = 0; !rc && q < x->cols; q++) {
+        if ((rc = operand_dyad(&v, &kind, x, i * x->cols + q)) || kind != VALUE_FINITE) continue;
+        if (first || dyad_cmp(&v, &lo) < 0) rc = dyad_copy(&lo, &v);
+        if (!rc && (first || dyad_cmp(&v, &hi) > 0)) rc = dyad_copy(&hi, &v);
+        first = 0;
+        if (!rc && !(rc = dyad_abs(&t, &v)) && dyad_cmp(&t, R) > 0) rc = dyad_copy(R, &t);
+    }
+    if (!rc) rc = first ? dyad_set_si(D, 0, 0) : sub_dir(D, &hi, &lo, w, 1);
+    for (size_t q = 0; !rc && ra && q < ra->cols; q++) {
+        if ((rc = operand_dyad(&v, &kind, ra, i * ra->cols + q))) break;
+        if (kind != VALUE_FINITE) {
+            *unbounded = 1;
+            continue;
+        }
+        if (dyad_cmp(&v, rmax) > 0) rc = dyad_copy(rmax, &v);
+        if (!rc && !(rc = dyad_mul(&t, &v, &v, w, 1))) rc = dyad_add(rho2, rho2, &t, w, 1);
+    }
+    dyad_free(&v);
+    dyad_free(&lo);
+    dyad_free(&hi);
+    dyad_free(&t);
+    return rc;
+}
+
+/* r = num / den rounded up, for small positive integers */
+static int up_ratio(dyad *r, int64_t num, int64_t den, int64_t w) { return dyad_ratio(r, num, den, w, 1); }
+
+/* Welford's bound for one part (proofs/var.md, var_welford): B with |computed - exact| <= B for the variance of n
+   elements with the correction cn / cd in a format of precision p, from the row's R, D, exact M = T / n, largest
+   radius and sum of squared radii; eta is the absolute error of a product that underflows. Every quantity is
+   rounded up. *none where the lemma's conditions p >= 8 and 16 n u <= 1 fail or a step may overflow (5 n R'**2 or
+   M' + F past top). */
+static int welford_bound(dyad *B, int *none, int64_t n, int64_t cn, int64_t cd, int64_t p, const dyad *eta, const dyad *top, const dyad *R,
+                         const dyad *D, const dyad *M, const dyad *rmax, const dyad *rho2, int64_t w) {
+    dyad u, R1, D1, sM, sr, M1, G, a, b, c, SX, F, k, dof;
+    dyad *all[] = {&u, &R1, &D1, &sM, &sr, &M1, &G, &a, &b, &c, &SX, &F, &k, &dof};
+    for (size_t i = 0; i < sizeof all / sizeof *all; i++) dyad_init(all[i]);
+    int rc = dyad_set_si(&u, 1, -p);
+    /* p >= 8 and 16 n u <= 1 */
+    if (!rc && (p < 8 || n > (INT64_C(1) << (p - 4 < 62 ? p - 4 : 62)))) *none = 1;
+    /* the data anywhere within its radii: R' = R + rmax, D' = D + 2 rmax, sqrt(M') = sqrt(M) + sqrt(rho2) */
+    if (!rc && !(rc = dyad_add(&R1, R, rmax, w, 1)) && !(rc = dyad_add(&D1, D, rmax, w, 1)) && !(rc = dyad_add(&D1, &D1, rmax, w, 1)) &&
+        !(rc = dyad_sqrt(&sM, M, w, 1)) && !(rc = dyad_sqrt(&sr, rho2, w, 1)) && !(rc = dyad_add(&a, &sM, &sr, w, 1)))
+        rc = dyad_mul(&M1, &a, &a, w, 1);
+    /* no step overflows: 5 n R'**2 below the format's largest value */
+    if (!rc && !(rc = dyad_mul(&a, &R1, &R1, w, 1)) && !(rc = dyad_set_si(&k, 5 * n, 0)) && !(rc = dyad_mul(&a, &a, &k, w, 1)) && dyad_cmp(&a, top) >= 0)
+        *none = 1;
+    /* G = 4.4 u (3 D' + R') + 11.1 eta */
+    if (!rc && !(rc = dyad_set_si(&k, 3, 0)) && !(rc = dyad_mul(&a, &D1, &k, w, 1)) && !(rc = dyad_add(&a, &a, &R1, w, 1)) && !(rc = up_ratio(&k, 44, 10, w)) &&
+        !(rc = dyad_mul(&a, &a, &k, w, 1)) && !(rc = dyad_mul(&G, &a, &u, w, 1)) && !(rc = up_ratio(&k, 111, 10, w)) && !(rc = dyad_mul(&a, eta, &k, w, 1)))
+        rc = dyad_add(&G, &G, &a, w, 1);
+    /* SX = n (n - 1) [2 D' G + (n - 1) G**2 (1 + 8.2 u) + 4.1 u D'**2] + (n + 2) (n - 1) eta */
+    if (!rc && !(rc = dyad_mul(&a, &D1, &G, w, 1)) && !(rc = dyad_shift(&a, 1)) && !(rc = dyad_mul(&b, &G, &G, w, 1)) && !(rc = dyad_set_si(&k, n - 1, 0)) &&
+        !(rc = dyad_mul(&b, &b, &k, w, 1)) && !(rc = up_ratio(&k, 82, 10, w)) && !(rc = dyad_mul(&k, &k, &u, w, 1)) && !(rc = dyad_set_si(&c, 1, 0)) &&
+        !(rc = dyad_add(&k, &k, &c, w, 1)) && !(rc = dyad_mul(&b, &b, &k, w, 1)) && !(rc = dyad_add(&a, &a, &b, w, 1)) &&
+        !(rc = dyad_mul(&b, &D1, &D1, w, 1)) && !(rc = dyad_mul(&b, &b, &u, w, 1)) && !(rc = up_ratio(&k, 41, 10, w)) && !(rc = dyad_mul(&b, &b, &k, w, 1)) &&
+        !(rc = dyad_add(&a, &a, &b, w, 1)) && !(rc = dyad_set_si(&k, n, 0)) && !(rc = dyad_mul(&a, &a, &k, w, 1)) && !(rc = dyad_set_si(&k, n - 1, 0)) &&
+        !(rc = dyad_mul(&SX, &a, &k, w, 1)) && !(rc = dyad_mul(&b, eta, &k, w, 1)) && !(rc = dyad_set_si(&k, n + 2, 0)) && !(rc = dyad_mul(&b, &b, &k, w, 1)))
+        rc = dyad_add(&SX, &SX, &b, w, 1);
+    /* F = 1.2 [SX + 2.01 u (n - 1) M'] */
+    if (!rc && !(rc = dyad_set_si(&k, n - 1, 0)) && !(rc = dyad_mul(&a, &M1, &k, w, 1)) && !(rc = dyad_mul(&a, &a, &u, w, 1)) && !(rc = up_ratio(&k, 201, 100, w)) &&
+        !(rc = dyad_mul(&a, &a, &k, w, 1)) && !(rc = dyad_add(&F, &SX, &a, w, 1)) && !(rc = up_ratio(&k, 12, 10, w)))
+        rc = dyad_mul(&F, &F, &k, w, 1);
+    /* the sum of squares an implementation holds is at most M' + F: below the format's largest value */
+    if (!rc && !(rc = dyad_add(&a, &M1, &F, w, 1)) && dyad_cmp(&a, top) >= 0) *none = 1;
+    /* the division: (F + 2.1 u (M' + F)) / (n - correction) + eta, and the data's own deviation (2 sqrt(M) rho + rho**2) / (n - correction) */
+    if (!rc && !(rc = dyad_add(&a, &M1, &F, w, 1)) && !(rc = dyad_mul(&a, &a, &u, w, 1)) && !(rc = up_ratio(&k, 21, 10, w)) && !(rc = dyad_mul(&a, &a, &k, w, 1)) &&
+        !(rc = dyad_add(&a, &a, &F, w, 1)) && !(rc = dyad_mul(&b, &sM, &sr, w, 1)) && !(rc = dyad_shift(&b, 1)) && !(rc = dyad_add(&b, &b, rho2, w, 1)) &&
+        !(rc = dyad_add(&a, &a, &b, w, 1)) && !(rc = dyad_ratio(&dof, n * cd - cn, cd, w, 0)) && !(rc = dyad_div(B, &a, &dof, w, 1)))
+        rc = dyad_add(B, B, eta, w, 1);
+    for (size_t i = 0; i < sizeof all / sizeof *all; i++) dyad_free(all[i]);
+    return rc;
+}
+
+/* The two-pass method's bound for one part (proofs/var.md, The model): B with |computed - exact| <= B, from E, the
+   largest distance of the mean an implementation holds from the exact mean, the exact M = T / n, the row's spread D,
+   and the radii as welford_bound takes them. Every quantity is rounded up. *none where p < 8, 2 n u > 1, or the sum of
+   the squares may overflow (1.02 (1 + gamma) n ((D' + E')**2 + eta) past top). */
+static int two_pass_bound(dyad *B, int *none, int64_t n, int64_t cn, int64_t cd, int64_t p, const dyad *eta, const dyad *top, const dyad *E,
+                          const dyad *D, const dyad *M, const dyad *rmax, const dyad *rho2, int64_t w) {
+    dyad u, E1, D1, sM, sr, M1, A, a, b, k, dof, gamma, grow;
+    dyad *all[] = {&u, &E1, &D1, &sM, &sr, &M1, &A, &a, &b, &k, &dof, &gamma, &grow};
+    for (size_t i = 0; i < sizeof all / sizeof *all; i++) dyad_init(all[i]);
+    int rc = dyad_set_si(&u, 1, -p), gated = p < 8 || n > (INT64_C(1) << (p - 1 < 62 ? p - 1 : 62));
+    if (gated) *none = 1;
+    /* gamma = (n - 1) u / (1 - (n - 1) u), Lemma 2's factor for the n - 1 additions (at most 1 here), and grow = 1 + gamma */
+    if (!rc && gated) {
+        if (!(rc = dyad_set_si(&gamma, 1, 0))) rc = dyad_set_si(&grow, 2, 0);
+    } else if (!rc && !(rc = dyad_set_si(&a, n - 1, -p)) && !(rc = dyad_set_si(&b, 1, 0)) && !(rc = dyad_neg(&k, &a)) && !(rc = dyad_add_exact(&dof, &b, &k)) &&
+               !(rc = dyad_div(&gamma, &a, &dof, w, 1))) {
+        rc = dyad_add(&grow, &gamma, &b, w, 1);
+    }
+    /* the data anywhere within its radii: E' = E + rmax, D' = D + 2 rmax, sqrt(M') = sqrt(M) + sqrt(rho2) */
+    if (!rc && !(rc = dyad_add(&E1, E, rmax, w, 1)) && !(rc = dyad_add(&D1, D, rmax, w, 1)) && !(rc = dyad_add(&D1, &D1, rmax, w, 1)) &&
+        !(rc = dyad_sqrt(&sM, M, w, 1)) && !(rc = dyad_sqrt(&sr, rho2, w, 1)) && !(rc = dyad_add(&a, &sM, &sr, w, 1)))
+        rc = dyad_mul(&M1, &a, &a, w, 1);
+    /* no square or partial sum overflows: the computed sum is at most 1.02 (1 + gamma) n ((D' + E')**2 + eta), below the
+       format's largest value */
+    if (!rc && !(rc = dyad_add(&a, &D1, &E1, w, 1)) && !(rc = dyad_mul(&a, &a, &a, w, 1)) && !(rc = dyad_add(&a, &a, eta, w, 1)) &&
+        !(rc = dyad_ratio(&k, n, 1, w, 1)) && !(rc = dyad_mul(&a, &a, &k, w, 1)) && !(rc = dyad_mul(&a, &a, &grow, w, 1)) &&
+        !(rc = up_ratio(&k, 102, 100, w)) && !(rc = dyad_mul(&a, &a, &k, w, 1)) && dyad_cmp(&a, top) >= 0)
+        *none = 1;
+    /* A = M' + n E'**2, and
+       B = [n E'**2 + (5.3 u + 1.02 gamma) A + 1.01 (1 + gamma) n eta + 2 sqrt(M) rho + rho**2] / (n - correction) + eta */
+    if (!rc && !(rc = dyad_mul(&a, &E1, &E1, w, 1)) && !(rc = dyad_set_si(&k, n, 0)) && !(rc = dyad_mul(&a, &a, &k, w, 1)) && !(rc = dyad_add(&A, &M1, &a, w, 1)) &&
+        !(rc = up_ratio(&k, 53, 10, w)) && !(rc = dyad_mul(&k, &k, &u, w, 1)) && !(rc = up_ratio(&b, 102, 100, w)) && !(rc = dyad_mul(&b, &b, &gamma, w, 1)) &&
+        !(rc = dyad_add(&k, &k, &b, w, 1)) && !(rc = dyad_mul(&b, &A, &k, w, 1)) &&
+        !(rc = dyad_add(&a, &a, &b, w, 1)) && !(rc = dyad_ratio(&k, 101 * n, 100, w, 1)) && !(rc = dyad_mul(&b, eta, &k, w, 1)) && !(rc = dyad_mul(&b, &b, &grow, w, 1)) &&
+        !(rc = dyad_add(&a, &a, &b, w, 1)) &&
+        !(rc = dyad_mul(&b, &sM, &sr, w, 1)) && !(rc = dyad_shift(&b, 1)) && !(rc = dyad_add(&b, &b, rho2, w, 1)) && !(rc = dyad_add(&a, &a, &b, w, 1)) &&
+        !(rc = dyad_ratio(&dof, n * cd - cn, cd, w, 0)) && !(rc = dyad_div(B, &a, &dof, w, 1)))
+        rc = dyad_add(B, B, eta, w, 1);
+    for (size_t i = 0; i < sizeof all / sizeof *all; i++) dyad_free(all[i]);
+    return rc;
+}
+
+/* var's bounds of outputs o0 .. o0 + count - 1 (proofs/var.md): the two-pass method's (means given: per part the
+   lowest and highest finite mean an implementation may hold for each output, in pm's format, and the mean's flags)
+   or, with means NULL, var_welford's; the tolerances (8 bytes each), the lowest and highest finite outputs and the
+   flags, against the reference in refs. ras holds each part's radii operand (the rows of a1) or NULL, marks a byte
+   per output or NULL. */
+int var_welford_run(unsigned char *t, unsigned char *lo_out, unsigned char *hi_out, unsigned char *fl, const var_part *parts,
+                    const operand *const *ras, int nparts, const unsigned char *marks, int64_t n, int64_t cn, int64_t cd, const floatfmt *compute,
+                    int flush, const floatfmt *f, const floatfmt *f64, int rnd, int ovf, int64_t w, const unsigned char *refs, size_t o0, size_t count,
+                    const var_means *means, const partfmt *pm) {
+    size_t itemsize = (size_t)(1 + f->exp_bits + f->man_bits) / 8;
+    product_sums r[2];
+    dyad T, Tp, S1, M, R, D, rmax, rho2, B, Bp, eta, top, largest, lo, hi, ex_lo, ex_hi, a, b, floor_r;
+    dyad *all[] = {&T, &Tp, &S1, &M, &R, &D, &rmax, &rho2, &B, &Bp, &eta, &top, &largest, &lo, &hi, &ex_lo, &ex_hi, &a, &b, &floor_r};
+    for (size_t i = 0; i < sizeof all / sizeof *all; i++) dyad_init(all[i]);
+    bigint ref, tol, low, high, num, den;
+    bigint *bigs[] = {&ref, &tol, &low, &high, &num, &den};
+    for (size_t i = 0; i < sizeof bigs / sizeof *bigs; i++) big_init(bigs[i]);
+    product_sums_init(&r[0]);
+    product_sums_init(&r[1]);
+    int64_t p = compute->man_bits + 1;
+    /* a product that underflows is off by a subnormal step, or with flush by up to the smallest normal value, and then an
+       element below its read threshold (flush_emin) may be read as zero */
+    int rc = dyad_set_si(&eta, 1, flush ? compute->emin : compute->emin - compute->man_bits);
+    if (!rc) rc = flush ? dyad_set_si(&floor_r, 1, part_flush_emin(&parts[0].a1->pf, compute->emin)) : dyad_set_si(&floor_r, 0, 0);
+    if (!rc) rc = floatfmt_threshold(&top, &largest, compute);
+    for (size_t at = 0; !rc && at < count; at++) {
+        size_t o = o0 + at;
+        int found = 0, finite = n > 0, none = marks && marks[o], unbounded = 0;
+        if ((rc = dyad_set_si(&T, 0, 0)) || (rc = dyad_set_si(&B, 0, 0)) || (rc = bytes_load(&ref, refs + at * itemsize, itemsize, 0))) break;
+        for (int q = 0; !rc && finite && q < nparts; q++) {
+            int part_finite;
+            size_t i, j;
+            if ((rc = var_numerator(&Tp, &S1, &part_finite, NULL, NULL, r, &parts[q], o, n))) break;
+            finite = part_finite;
+            if (!finite || n * cd - cn <= 0) continue;
+            element_rows(&i, &j, &parts[q].w1, o);
+            /* M = T / n, rounded up */
+            if ((rc = dyad_add_exact(&T, &T, &Tp)) || (rc = dyad_set_si(&a, n, 0)) || (rc = dyad_div(&M, &Tp, &a, w, 1)) ||
+                (rc = var_row(&R, &D, &rmax, &rho2, &unbounded, parts[q].a1, ras ? ras[q] : NULL, i, w)))
+                break;
+            if (dyad_sign(&floor_r)) {
+                /* flush: every element may move by up to the smallest normal value */
+                if ((rc = dyad_add(&rmax, &rmax, &floor_r, w, 1)) || (rc = dyad_mul(&a, &floor_r, &floor_r, w, 1)) || (rc = dyad_set_si(&b, n, 0)) ||
+                    (rc = dyad_mul(&a, &a, &b, w, 1)) || (rc = dyad_shift(&a, 2)) || (rc = dyad_shift(&rho2, 1)) || (rc = dyad_add(&rho2, &rho2, &a, w, 1)))
+                    break;
+            }
+            if (!means) {
+                rc = welford_bound(&Bp, &none, n, cn, cd, p, &eta, &largest, &R, &D, &M, &rmax, &rho2, w);
+            } else {
+                /* E: how far the mean an implementation holds may be from the exact one, S1 / n */
+                value mlo, mhi;
+                dyad_init(&mlo.v);
+                dyad_init(&mhi.v);
+                if (means[q].flags && means[q].flags[o]) none = 1;
+                if (!(rc = part_read(&mlo, pm, means[q].low, o, 0)) && !(rc = part_read(&mhi, pm, means[q].high, o, 0))) {
+                    if (mlo.kind != VALUE_FINITE || mhi.kind != VALUE_FINITE) {
+                        none = 1;
+                    } else if (!(rc = dyad_set_si(&a, n, 0)) && !(rc = dyad_div(&ex_lo, &S1, &a, w, 0)) && !(rc = dyad_div(&ex_hi, &S1, &a, w, 1)) &&
+                               !(rc = sub_dir(&a, &mhi.v, &ex_lo, w, 1)) && !(rc = sub_dir(&b, &ex_hi, &mlo.v, w, 1))) {
+                        const dyad *E = dyad_cmp(&a, &b) > 0 ? &a : &b;
+                        if (dyad_sign(E) < 0) rc = dyad_set_si(&a, 0, 0), E = &a;
+                        if (!rc) rc = two_pass_bound(&Bp, &none, n, cn, cd, p, &eta, &largest, E, &D, &M, &rmax, &rho2, w);
+                    }
+                }
+                dyad_free(&mlo.v);
+                dyad_free(&mhi.v);
+            }
+            if (rc) break;
+            if (none) continue;
+            if (nparts == 2) {
+                /* a complex variance: each part's variance is rounded to the output format before the two are added, which
+                   moves it by at most 2**-p_out of its magnitude, or half of the format's smallest step */
+                if ((rc = var_fraction(&num, &den, &Tp, n, cn, cd)) || (rc = dyad_from_big(&a, &num, 0)) || (rc = dyad_from_big(&b, &den, 0)) ||
+                    (rc = dyad_div(&ex_hi, &a, &b, w, 1)) || (rc = dyad_add(&a, &ex_hi, &Bp, w, 1)) || (rc = dyad_shift(&a, -(f->man_bits + 1))) ||
+                    (rc = dyad_add(&Bp, &Bp, &a, w, 1)) || (rc = dyad_set_si(&a, 1, f->emin - f->man_bits - 1)) || (rc = dyad_add(&Bp, &Bp, &a, w, 1)))
+                    break;
+            }
+            rc = dyad_add(&B, &B, &Bp, w, 1);
+        }
+        if (rc) break;
+        if (none || unbounded) {
+            rc = final_bounds(&tol, &low, &high, &found, f, f64, rnd, ovf, flush, compute->emin, NULL, NULL, &ref, w, FLAG_ANY);
+        } else if (!finite) {
+            rc = final_bounds(&tol, &low, &high, &found, f, f64, rnd, ovf, flush, compute->emin, NULL, NULL, &ref, w, FLAG_NAN);
+        } else if (n * cd - cn <= 0) {
+            /* a divisor of zero: an infinity or NaN, by whether the computed sum of squares is zero */
+            rc = final_bounds(&tol, &low, &high, &found, f, f64, rnd, ovf, flush, compute->emin, NULL, NULL, &ref, w, FLAG_PLUS_INF | FLAG_NAN);
+        } else {
+            /* the exact variance within one unit of the working precision, then B on each side, never below zero */
+            if (T.m.n) {
+                if ((rc = var_fraction(&num, &den, &T, n, cn, cd)) || (rc = dyad_from_big(&a, &num, 0)) || (rc = dyad_from_big(&b, &den, 0)) ||
+                    (rc = dyad_div(&ex_lo, &a, &b, w, 0)) || (rc = dyad_div(&ex_hi, &a, &b, w, 1)))
+                    break;
+            } else if ((rc = dyad_set_si(&ex_lo, 0, 0)) || (rc = dyad_set_si(&ex_hi, 0, 0))) {
+                break;
+            }
+            if ((rc = sub_dir(&lo, &ex_lo, &B, w, 0)) || (rc = dyad_add(&hi, &ex_hi, &B, w, 1))) break;
+            if (!means && f->man_bits < 23 && compute->man_bits > 23) {
+                /* var_welford's value in a format wider than float32 reaches a 16-bit output through float32, as PyTorch
+                   converts it: that rounding moves it by at most 2**-24 of itself, or half of float32's smallest step */
+                if ((rc = dyad_copy(&a, &hi)) || (rc = dyad_shift(&a, -24)) || (rc = dyad_set_si(&b, 1, -150)) || (rc = dyad_add(&a, &a, &b, w, 1)) ||
+                    (rc = dyad_add(&hi, &hi, &a, w, 1)) || (rc = dyad_copy(&a, &lo)) || (rc = dyad_shift(&a, -24)) || (rc = dyad_add(&a, &a, &b, w, 1)) ||
+                    (rc = sub_dir(&lo, &lo, &a, w, 0)))
+                    break;
+            }
+            if (dyad_sign(&lo) < 0 && (rc = dyad_set_si(&lo, 0, 0))) break;
+            rc = final_bounds(&tol, &low, &high, &found, f, f64, rnd, ovf, flush, compute->emin, &lo, &hi, &ref, w, 0);
+        }
+        if (rc) break;
+        bounds_store(t, lo_out, hi_out, fl, at, itemsize, &tol, &low, &high, found);
+    }
+    for (size_t i = 0; i < sizeof all / sizeof *all; i++) dyad_free(all[i]);
+    for (size_t i = 0; i < sizeof bigs / sizeof *bigs; i++) big_free(bigs[i]);
+    product_sums_free(&r[0]);
+    product_sums_free(&r[1]);
+    return rc;
+}
+
+/* The reference of var's gradient for outputs o0 .. o0 + count - 1 of one real part (proofs/var.md, The backward):
+   for each of the k elements x of an output's row, 2 g (x - S1 / n) / (n - correction) with g the output's gradient
+   (pg's format at g), rounded once; k entries per output. Where a value is not finite, or the divisor is zero, the
+   formula's value by IEEE 754's rules on exact values. */
+int var_backward_reference_run(unsigned char *enc, unsigned char *fl, unsigned char *mid, const var_part *part, const partfmt *pg,
+                               const unsigned char *g, int g_big, int64_t n, int64_t cn, int64_t cd, const floatfmt *f, int rnd, int ovf, size_t o0,
+                               size_t count) {
+    size_t itemsize = (size_t)(1 + f->exp_bits + f->man_bits) / 8, k = part->a1->cols;
+    product_sums r[2];
+    dyad T, S1, x, d, t, nd;
+    dyad *all[] = {&T, &S1, &x, &d, &t, &nd};
+    for (size_t i = 0; i < sizeof all / sizeof *all; i++) dyad_init(all[i]);
+    value gv;
+    dyad_init(&gv.v);
+    bigint num, den, bits, zero, s;
+    bigint *bigs[] = {&num, &den, &bits, &zero, &s};
+    for (size_t i = 0; i < sizeof bigs / sizeof *bigs; i++) big_init(bigs[i]);
+    product_sums_init(&r[0]);
+    product_sums_init(&r[1]);
+    entry e;
+    int64_t dof = n * cd - cn; /* the divisor n - correction, times cd */
+    int rc = dyad_set_si(&nd, n, 0);
+    for (size_t at = 0; !rc && at < count; at++) {
+        size_t o = o0 + at, i, j;
+        int finite, mean_kind, mean_neg;
+        if ((rc = part_read(&gv, pg, g, o, g_big)) || (rc = var_numerator(&T, &S1, &finite, &mean_kind, &mean_neg, r, part, o, n))) break;
+        element_rows(&i, &j, &part->w1, o);
+        for (size_t q = 0; !rc && q < k; q++) {
+            int x_kind, x_neg, kind = VALUE_FINITE, neg = 0, zero_out = 0;
+            uint64_t sig;
+            int64_t xe;
+            slot_value(&x_kind, &x_neg, &sig, &xe, part->a1, i * k + q);
+            /* d = x - mean: its kind, sign and whether it is zero */
+            int d_kind = VALUE_FINITE, d_neg = 0, d_zero = 0;
+            if (x_kind == VALUE_NAN || mean_kind == VALUE_NAN || (x_kind == VALUE_INFINITE && mean_kind == VALUE_INFINITE && x_neg == mean_neg)) {
+                d_kind = VALUE_NAN;
+            } else if (x_kind == VALUE_INFINITE || mean_kind == VALUE_INFINITE) {
+                d_kind = VALUE_INFINITE;
+                d_neg = x_kind == VALUE_INFINITE ? x_neg : !mean_neg;
+            } else {
+                /* n x - S1, exactly */
+                if ((rc = operand_dyad(&x, &x_kind, part->a1, i * k + q)) || (rc = dyad_mul_exact(&d, &x, &nd)) || (rc = dyad_neg(&t, &S1)) ||
+                    (rc = dyad_add_exact(&d, &d, &t)))
+                    break;
+                d_zero = !d.m.n;
+                d_neg = d.m.n && d.m.neg;
+            }
+            /* c = 2 / (n - correction): an infinity for a zero divisor, negative for a negative one */
+            int c_inf = dof == 0, c_neg = dof < 0, g_zero = gv.kind == VALUE_FINITE && !gv.v.m.n;
+            if (gv.kind == VALUE_NAN || d_kind == VALUE_NAN || ((gv.kind == VALUE_INFINITE || d_kind == VALUE_INFINITE || c_inf) && (g_zero || d_zero))) {
+                kind = VALUE_NAN;
+            } else {
+                neg = (gv.neg != 0) != (d_neg != 0) != (c_neg != 0);
+                if (gv.kind == VALUE_INFINITE || d_kind == VALUE_INFINITE || c_inf)
+                    kind = VALUE_INFINITE;
+                else
+                    zero_out = g_zero || d_zero;
+            }
+            size_t at_out = at * k + q;
+            if (kind != VALUE_FINITE || zero_out) {
+                if (!(rc = floatfmt_encode(&bits, f, kind, neg, &zero, 0, rnd, ovf))) rc = entry_value(&e, kind, neg, &zero, 0);
+            } else {
+                /* 2 g (n x - S1) cd / (n (n cd - cn)) */
+                bigint gm = big_magnitude(&gv.v.m), dm = big_magnitude(&d.m);
+                int64_t shift = gv.v.e + d.e + 1;
+                if ((rc = big_mul(&num, &gm, &dm)) || (rc = big_set_si(&s, cd)) || (rc = big_mul(&num, &num, &s)) || (rc = big_shl(&num, &num, shift > 0 ? shift : 0)) ||
+                    (rc = big_set_si(&den, n)) || (rc = big_set_si(&s, dof < 0 ? -dof : dof)) || (rc = big_mul(&den, &den, &s)) ||
+                    (rc = big_shl(&den, &den, shift < 0 ? -shift : 0)) || (rc = floatfmt_encode_ratio(&bits, f, neg, &num, &den, rnd, ovf)))
+                    break;
+                rc = entry_ratio(&e, neg, &num, &den);
+            }
+            if (rc) break;
+            bytes_store(enc + at_out * itemsize, itemsize, &bits);
+            fl[at_out] = e.flag;
+            memcpy(mid + at_out * ENTRY_WIDTH, e.mid, ENTRY_WIDTH);
+        }
+    }
+    for (size_t i = 0; i < sizeof all / sizeof *all; i++) dyad_free(all[i]);
+    dyad_free(&gv.v);
+    for (size_t i = 0; i < sizeof bigs / sizeof *bigs; i++) big_free(bigs[i]);
+    product_sums_free(&r[0]);
+    product_sums_free(&r[1]);
     return rc;
 }

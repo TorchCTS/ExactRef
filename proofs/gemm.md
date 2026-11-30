@@ -72,7 +72,8 @@ alpha = 0), L_c for the number of c channels (0 when beta = 0),
 M_alpha = sum_j |sigma_j| mass_(q_j) and C = sum_l |tau_l| |c_(y_l)|. With
 flush, moved_alpha = sum_j |sigma_j| moved_(q_j) (matmul's moved: the terms a
 flush of a subnormal factor may make 0) and Cmoved is the part of C whose c
-part is subnormal in F (it may be read as 0).
+part is below its read threshold (it may be read as 0;
+`foundations.md`, Flush to zero between formats, R1; the factors' likewise).
 
 ## The model
 

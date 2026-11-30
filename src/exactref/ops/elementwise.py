@@ -19,7 +19,7 @@ from fractions import Fraction
 
 from .._fenv import ieee
 from ..algorithm import Algorithm
-from ..array import Array
+from .._array import Array
 from ..boundaries import NO_INTEGER_GRADIENT, OpSpec, Uses, register
 from ..formats import FORMATS, ComplexFormat, FloatFormat, Format, Rounding, _part_format, get_format
 from ..result import Result, check_kind, check_standard, check_ulps
@@ -163,11 +163,13 @@ def multiply(x, y, *, dtype: Format | str | None = None, rounding: Rounding = Ro
     return _multiply_result(_inputs("multiply", x, y, dtype=dtype, rounding=rounding, overflow=overflow), rounding, overflow, workers, backward)
 
 
-def _multiply_result(inputs: tuple, rounding: Rounding, overflow, workers, backward=None, reference: tuple | None = None) -> Result:
-    """multiply's result for ``_inputs``' operands; ``reference`` as ``product`` takes it."""
+def _multiply_result(inputs: tuple, rounding: Rounding, overflow, workers, backward=None, reference: tuple | None = None,
+                     op: str = "multiply") -> Result:
+    """multiply's result for ``_inputs``' operands; ``reference`` as ``product`` takes it; ``op`` names a proxy's
+    result (``convert_float_format``)."""
     (X, Y), fmt, out, shape = inputs
     size = X.array.size
-    inner = product("multiply", X.take(range(size), shape + (1, 1)), Y.take(range(size), shape + (1, 1)), out, rounding, overflow, fmt,
+    inner = product(op, X.take(range(size), shape + (1, 1)), Y.take(range(size), shape + (1, 1)), out, rounding, overflow, fmt,
                     name="output", few_terms=True, elementwise=True, workers=workers, shape=shape, reference=reference)
     return reshaped(inner, shape, backward)
 
@@ -203,9 +205,10 @@ def add(x, y, *, alpha=1, dtype: Format | str | None = None, rounding: Rounding 
     return _add_result((x, y), inputs, exact_scalar(alpha), rounding, overflow, workers, backward)
 
 
-def _add_result(sources: tuple, inputs: tuple, a, rounding: Rounding, overflow, workers, backward=None, reference: tuple | None = None) -> Result:
+def _add_result(sources: tuple, inputs: tuple, a, rounding: Rounding, overflow, workers, backward=None, reference: tuple | None = None,
+                op: str = "add") -> Result:
     """add's result for ``_inputs``' operands of ``sources`` (``_sources``) and the exact ``alpha`` ``a``;
-    ``reference`` as ``product`` takes it."""
+    ``reference`` as ``product`` takes it; ``op`` names a proxy's result (``subtract``)."""
     (X, Y), fmt, out, shape = inputs
     coefficients = [1 if fmt.kind == "int" else FloatValue("finite", False, 1, 0), a]
     terms = [X, Y]
@@ -221,7 +224,7 @@ def _add_result(sources: tuple, inputs: tuple, a, rounding: Rounding, overflow, 
     else:
         common = promoted_format(dtypes)
         terms = [T.converted(common) for T in terms]
-    inner = product("add", stacked(terms, shape + (1, 2)), scalar_operand(coefficients, fmt.kind, (2, 1), fmt), out, rounding, overflow, fmt,
+    inner = product(op, stacked(terms, shape + (1, 2)), scalar_operand(coefficients, fmt.kind, (2, 1), fmt), out, rounding, overflow, fmt,
                     name="output", unrounded_terms=fmt if is_unit(a) else None, coefficients=True, few_terms=True, elementwise=True, workers=workers, shape=shape,
                     reference=reference)
     return reshaped(inner, shape, backward)
@@ -275,9 +278,13 @@ def _add_backward(x, y, grad, *, alpha=1, dtype: Format | str | None = None, rou
     ``alpha`` is 1: with ``alpha=2``, a gradient ``1-0j`` gives ``grad_y`` ``2-0j``, PyTorch's
     ``2+0j``. A scalar operand gets no gradient. ``grad`` must have the output's shape.
     """
-    (X, Y), fmt, _, shape = _inputs("add", x, y, dtype=dtype, rounding=rounding, overflow=overflow)
-    G = grad_operand("add", grad, shape, fmt)
-    a = exact_scalar(alpha)
+    return _add_gradients("add", x, y, grad, exact_scalar(alpha), dtype, rounding, overflow, workers)
+
+
+def _add_gradients(op: str, x, y, grad, a, dtype, rounding, overflow, workers) -> Result:
+    """The gradients of ``x + a * y`` for the exact ``a``, as ``op``'s backward (add's, or a proxy's)."""
+    (X, Y), fmt, _, shape = _inputs(op, x, y, dtype=dtype, rounding=rounding, overflow=overflow)
+    G = grad_operand(op, grad, shape, fmt)
     gradients = {}
     for name, original, c in (("grad_x", x, FloatValue("finite", False, 1, 0)), ("grad_y", y, conjugate_scalar(a))):
         if isinstance(original, _SCALARS):
@@ -286,9 +293,77 @@ def _add_backward(x, y, grad, *, alpha=1, dtype: Format | str | None = None, rou
         def column(gather, width, c=c):
             return repeated_operand(c, G.array.dtype.kind, width, G.array.dtype)
 
-        gradients[name] = gradient("add.backward", G, column, operand(original).array, shape, G.array.dtype, dtype, rounding, overflow, workers,
+        gradients[name] = gradient(f"{op}.backward", G, column, operand(original).array, shape, G.array.dtype, dtype, rounding, overflow, workers,
                                     exact_terms=is_unit(c), coefficients=True)
-    return combined("add.backward", gradients)
+    return combined(f"{op}.backward", gradients)
+
+
+def _negated_scalar(a, floating: bool = True):
+    """``-a`` for an exact scalar (``exact_scalar``). Among ``floating`` operands the negation of an
+    integer 0 is -0, as IEEE 754 negates a zero; among integers it is 0."""
+    if isinstance(a, int):
+        return FloatValue("finite", True, 0, 0) if floating and a == 0 else -a
+    if isinstance(a, ComplexValue):
+        return ComplexValue(_negated_scalar(a.real), _negated_scalar(a.imag))
+    return FloatValue(a.kind, not a.negative, a.significand, a.exponent)
+
+
+register(
+    OpSpec(
+        "subtract",
+        boundaries={"difference": Uses("add", "x - alpha * y: add with alpha negated")},
+        guarantee="correctly_rounded",
+        limitations=_LIMITATIONS,
+    )
+)
+register(
+    OpSpec(
+        "subtract.backward",
+        boundaries={
+            "grad_x": Uses("add", "grad, summed over x's broadcast copies"),
+            "grad_y": Uses("add", "-grad * conj(alpha), summed over y's broadcast copies"),
+        },
+        guarantee="correctly_rounded",
+        limitations=(NO_INTEGER_GRADIENT,),
+    )
+)
+
+
+@ieee
+def subtract(x, y, *, alpha=1, dtype: Format | str | None = None, rounding: Rounding = Rounding.NEAREST_EVEN, overflow: str | None = None,
+             workers: int | None = None) -> Result:
+    """Elementwise ``x - alpha * y`` with broadcasting (NumPy rules).
+
+    It is ``add(x, y, alpha=-alpha)`` under its own name (a proxy): each output element is the
+    exact value rounded once, and the tolerance, the normal answer, the zero signs, the
+    integer overflow, and the results-as-inputs rules are ``add``'s. With ``alpha`` 1 only
+    the difference is rounded. PyTorch's ``rsub`` is this call with the operands swapped.
+    """
+    x, y = _sources(x, y)
+
+    def backward(grad, **options):
+        return _subtract_backward(x, y, grad, alpha=alpha, **options)
+
+    inputs = _inputs("subtract", x, y, dtype=dtype, rounding=rounding, overflow=overflow)
+    a = _negated_scalar(exact_scalar(alpha), inputs[1].kind != "int")
+    return _add_result((x, y), inputs, a, rounding, overflow, workers, backward, op="subtract")
+
+
+@ieee
+def _subtract_backward(x, y, grad, *, alpha=1, dtype: Format | str | None = None, rounding: Rounding = Rounding.NEAREST_EVEN,
+                       overflow: str | None = None, workers: int | None = None) -> Result:
+    """Gradients of ``subtract(x, y, alpha=alpha)`` for the output gradient ``grad``.
+
+    ``grad_x = grad`` and ``grad_y = -conj(alpha) * grad``, each summed over the copies that
+    broadcasting made of its operand, in that operand's shape and dtype: ``add``'s backward
+    with ``alpha`` negated. A scalar operand gets no gradient. ``grad`` must have the output's
+    shape.
+    """
+    floating = any(not isinstance(s, _SCALARS) and operand(s).array.dtype.kind != "int" for s in (x, y))
+    return _add_gradients("subtract", x, y, grad, _negated_scalar(exact_scalar(alpha), floating), dtype, rounding, overflow, workers)
+
+
+subtract.backward = _subtract_backward
 
 
 multiply.backward = _multiply_backward
@@ -360,8 +435,12 @@ class _HeldScalar(Algorithm):
         sources, found = [], []
         for s, scalar, X in zip((x, y), scalars, operands):
             if scalar:
+                # an array of shape () was held in its own format: with a flush its conversion may give a zero
+                own = None if isinstance(s, _SCALARS) else s.array.dtype
                 s = _held_value(exact_scalar(s if isinstance(s, _SCALARS) else s.array), parts)
                 X = Operand(repeated_operand(s, fmt.kind, X.array.size, fmt).array.reshape(shape))
+                if own is not None:
+                    X = X.read_from(own)
             sources.append(s)
             found.append(X)
         a = None if a is None else _held_value(a, parts)

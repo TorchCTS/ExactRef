@@ -314,7 +314,8 @@ linear solve. A backward error proportional to ||A|| alone could not produce
 it; with the floor, exp(A + dA) moves by about dA for a small A.
 
 Each entry is held in F with one rounding, then rounded to the output format.
-With `flush_to_zero=True`, an entry part of A that is subnormal in F may be
+With `flush_to_zero=True`, an entry part of A below its read threshold
+(`foundations.md`, Flush to zero between formats, R1) may be
 read as zero, and a held result may be flushed (Lemma 1 with the 2**emin
 term). The model covers any flushing inside the algorithm only through dA.
 
@@ -457,8 +458,8 @@ where ref is the reference output on A.
 
 **Proof.** The kernel first widens each entry to [A_ij - rho_ij,
 A_ij + rho_ij], which contains A'_ij, and with flushing then widens each part
-that may be subnormal in F (an interval whose end nearest zero is below
-2**emin) to include 0, which contains the value read. The norm of these
+that may be below its read threshold (an interval whose end nearest zero is
+below it) to include 0, which contains the value read. The norm of these
 intervals bounds ||A'||_inf, so r bounds every entry of dA', and the box
 contains every A' + dA'. For the ball, A0 is the matrix of these intervals'
 midpoints: each |A'_ij - A0_ij| is at most the sum of the entry's parts'

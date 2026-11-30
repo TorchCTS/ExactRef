@@ -10,7 +10,7 @@ from typing import NamedTuple
 
 from ... import _native
 from ..._fenv import ieee
-from ...array import Array
+from ..._array import Array
 from ...boundaries import Boundary, OpSpec, Uses, register, required_settings
 from ...errors import ReferenceUnavailableError
 from ...exact import ExactArray

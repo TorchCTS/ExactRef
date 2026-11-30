@@ -659,9 +659,11 @@ possible output, and Lemma 3 gives the tolerance. []
 
 - Every rounding uses Lemma 1 with the 2**emin term, and every accumulation uses
   Lemma 2 with eta = 2**emin.
-- An input that is subnormal in F may be read as zero. For the scores, as in
+- An input below its read threshold
+  (`foundations.md`, Flush to zero between formats, R1)
+  may be read as zero. For the scores, as in
   `matmul.md`, the exact sum moves by at most the products with such a factor.
-- A value v that is subnormal in F lies in the hull of {0, v}. A weight in
+- A value v below its read threshold lies in the hull of {0, v}. A weight in
   [lo, hi] times it lies between min(lo, 0) * v and max(hi, 0) * v when v > 0,
   and between max(hi, 0) * v and min(lo, 0) * v when v < 0. The code adds those
   terms with exact integer dot products.
@@ -859,7 +861,7 @@ follows.
   no bound, the finite range holds every finite value and every flag is set
   (Lemma 3).
 - Flush: a radius is first widened to cover 0 where its box reaches below
-  2**emin of F, so a stored value read as zero stays within its box.
+  the operand's read threshold (R1), so a stored value read as zero stays within its box.
 - Scores (step 1): the stored inputs' exact score lies within
   Delta_j = sum_e (|q_e| rk_je + rq_e |k_je| + rq_e rk_je) of s_j, and its
   magnitude sum is at most M_j + Delta_j (`matmul.md`, Results as inputs).
@@ -919,8 +921,8 @@ as an implementation that computes the terms of the keys a row does not keep
 10. the rounding to the output format; logsumexp is m' plus log of the row
     sum (correctly rounded), rounded once in F, then rounded to its format.
 
-With flush to zero, inputs (and mask values) subnormal in F are read as zero
-and subnormal results become zeros of the same sign. The arithmetic is Lemma
+With flush to zero, inputs (and mask values) below their read thresholds are read
+as zero and results flush as `foundations.md`'s R3 says. The arithmetic is Lemma
 E's emulation in integers (`emulate.c`): each product, sum and difference
 rounded once as IEEE 754 defines it, the logits and quotients as exact
 values rounded once, exp and log refined as above, the scale held in F by

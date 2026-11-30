@@ -238,15 +238,23 @@ int rounding_interval(dyad *lo, dyad *hi, int *flags, const floatfmt *f, int64_t
    NaN or the largest finite value, and sets its flag or joins the range. possible holds the
    flags of non-finite values that may reach the final rounding; FLAG_ANY means no bound. A
    reference that is not finite gives a NaN tolerance and its own flag; no bound gives an
-   infinite tolerance, every finite output and every flag. */
-int final_bounds(bigint *tol, bigint *low, bigint *high, int *flags, const floatfmt *out, const floatfmt *f64, int rnd, int ovf,
-                 const dyad *x_lo, const dyad *x_hi, const bigint *reference, int64_t w, int possible) {
-    dyad ref, largest, least, lo, hi, error, magnitude, lo_s, hi_s, t;
-    dyad *all[] = {&ref, &largest, &least, &lo, &hi, &error, &magnitude, &lo_s, &hi_s, &t};
+   infinite tolerance, every finite output and every flag. With flush (a flush to zero under a
+   compute format whose smallest normal number is 2**compute_emin), a value of x below out's
+   flush threshold may give a zero (foundations.md, Flush to zero between formats, R2). */
+int final_bounds(bigint *tol, bigint *low, bigint *high, int *flags, const floatfmt *out, const floatfmt *f64, int rnd, int ovf, int flush,
+                 int64_t compute_emin, const dyad *x_lo, const dyad *x_hi, const bigint *reference, int64_t w, int possible) {
+    dyad ref, largest, least, lo, hi, error, magnitude, lo_s, hi_s, t, zero;
+    dyad *all[] = {&ref, &largest, &least, &lo, &hi, &error, &magnitude, &lo_s, &hi_s, &t, &zero};
     for (size_t i = 0; i < sizeof all / sizeof *all; i++) dyad_init(all[i]);
     outputs o;
     outputs_init(&o, out, rnd, ovf);
     int finite_ref, finite, rc = decode_dyad(&ref, &finite_ref, out, reference);
+    if (!rc && x_lo && flush && flush_emin(out, compute_emin) > compute_emin) {
+        /* R2: the end nearest zero below the threshold moves to zero */
+        int64_t e = flush_emin(out, compute_emin);
+        if (dyad_sign(x_lo) > 0 && top_bit(x_lo) < e) x_lo = &zero;
+        else if (dyad_sign(x_hi) < 0 && top_bit(x_hi) < e) x_hi = &zero;
+    }
     if (!rc && (rc = floatfmt_special(tol, out, ENCODING_MAX_FINITE, 0)) == 0) rc = decode_dyad(&largest, &finite, out, tol);
     if (!rc && !(rc = dyad_copy(&least, &largest))) least.m.neg = 1;
     *flags = 0;
@@ -371,11 +379,15 @@ int int_bounds(bigint *tol, bigint *low, bigint *high, const floatfmt *f64, int6
 /* final_bounds for one real output value that every implementation computes as one of n values
    before the final rounding: kinds[i] and negs[i] give
    each value's kind and sign, a finite one nums[i] / dens[i] in magnitude; the reference is
-   finite. The tolerance is the exact worst case over the finite outputs. */
-int candidate_bounds(bigint *tol, bigint *low, bigint *high, int *flags, const floatfmt *out, const floatfmt *f64, int rnd, int ovf,
-                     size_t n, const int *kinds, const int *negs, const bigint *nums, const bigint *dens, const bigint *reference) {
+   finite. The tolerance is the exact worst case over the finite outputs. With flush, a finite
+   value below out's flush threshold may also give a zero (final_bounds). */
+int candidate_bounds(bigint *tol, bigint *low, bigint *high, int *flags, const floatfmt *out, const floatfmt *f64, int rnd, int ovf, int flush,
+                     int64_t compute_emin, size_t n, const int *kinds, const int *negs, const bigint *nums, const bigint *dens,
+                     const bigint *reference) {
     dyad ref, point, gap, worst;
     bigint bits;
+    int64_t below = flush_emin(out, compute_emin);
+    int zeros = flush && below > compute_emin;
     dyad_init(&ref);
     dyad_init(&point);
     dyad_init(&gap);
@@ -399,6 +411,16 @@ int candidate_bounds(bigint *tol, bigint *low, bigint *high, int *flags, const f
         gap.m.neg = 0;
         if (!any || dyad_cmp(&gap, &worst) > 0) rc = dyad_copy(&worst, &gap);
         any = 1;
+        if (!rc && zeros && nums[i].n) {
+            /* R2: a value below 2**below gives a zero too */
+            int tiny;
+            if ((rc = ratio_flush_below(&tiny, &nums[i], &dens[i], below))) break;
+            if (tiny) {
+                if ((rc = dyad_set_si(&point, 0, 0)) || (rc = extend(&o, &point, &point)) || (rc = dyad_copy(&gap, &ref))) break;
+                gap.m.neg = 0;
+                if (dyad_cmp(&gap, &worst) > 0) rc = dyad_copy(&worst, &gap);
+            }
+        }
     }
     if (!rc && (!any || !worst.m.n)) {
         tol->n = 0;

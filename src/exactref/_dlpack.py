@@ -10,7 +10,7 @@ from __future__ import annotations
 import sys
 
 from . import _native, formats
-from .array import Array, row_major_strides
+from ._array import Array, row_major_strides
 from .formats import UnsupportedFormatError
 
 # DLDataTypeCode values from dlpack.h.

@@ -235,8 +235,9 @@ def read_rows(x, cols: int, terms: int, workers=None):
 
 
 def radius_bytes(x, radius, emin, a: int = 0, b: int | None = None):
-    """An earlier result's radii of elements a .. b - 1 (all by default), widened where a flush below
-    ``emin`` may read a value as zero, as float64 bytes, rounded up, or None where it is exact."""
+    """An earlier result's radii of elements a .. b - 1 (all by default), widened where a flush may read
+    a value as zero (below its read threshold under a compute format with smallest normal exponent
+    ``emin``, which the C takes from ``x``'s format), as float64 bytes, rounded up, or None where it is exact."""
     if radius is None:
         return None
     b = x.size if b is None else b

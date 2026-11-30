@@ -8,7 +8,7 @@ import operator
 from array import array as _pyarray
 
 from .. import _native
-from ..array import Array
+from .._array import Array, take_elements
 from ..exact import ExactArray
 from ..formats import _INT_OVERFLOW_CODES, FloatFormat, Rounding, _float_codes, _part_format, complex128, float64, uint8
 from ..result import Bounds, Result, exact_bounds
@@ -45,7 +45,7 @@ class MatmulShape:
 
 def product(op: str, A: Operand, B: Operand, out, rounding: Rounding, overflow, compute_base, *, name: str = "C", workers: int | None = None,
             backward=None, exact_terms: bool = False, unrounded_terms=None, coefficients: bool = False, few_terms: bool = False,
-            elementwise: bool = False, shape: tuple | None = None, reference: tuple | None = None) -> Result:
+            elementwise: bool = False, shape: tuple | None = None, reference: tuple | None = None, divisor: int | None = None) -> Result:
     """``matmul``'s result for operands of one kind but possibly different formats: ``out``
     is the output format, ``compute_base`` the format whose default compute format applies,
     and ``exact_terms`` says that every product is a value of A's format, so it is not
@@ -68,13 +68,16 @@ def product(op: str, A: Operand, B: Operand, out, rounding: Rounding, overflow, 
     the ``(rounded, exact)`` pair of another expression of the product's size, which the
     result takes in place of the product's own, so the bounds of the product's model are
     measured from it (a held-scalar algorithm's: the operation's reference on the scalars as
-    given, ``proofs/multiply.md``, Held scalars). The operations built on matmul are proxies
-    of this call."""
+    given, ``proofs/multiply.md``, Held scalars). With ``divisor``, a count, every output is
+    its exact sum divided by the count and rounded once, and the model divides the accumulated
+    sum in the compute format (``mean``, ``proofs/mean.md``); -1 is an empty mean's 0 / 0. The
+    operations built on matmul are proxies of this call."""
     a, b = A.array, B.array
     sizes = MatmulShape(a, b)
     options = encode_options(out, rounding, overflow)
     if reference is None:
-        C, exact_array = kernel_reference(sizes, a, b, out, options, elementwise, coefficients=coefficients, workers=workers, shape=shape)
+        C, exact_array = kernel_reference(sizes, a, b, out, options, elementwise, epilogue=divisor, coefficients=coefficients, workers=workers,
+                                          shape=shape)
     else:
         C, exact_array = (x.reshape(sizes.out_shape) for x in reference)
 
@@ -95,7 +98,8 @@ def product(op: str, A: Operand, B: Operand, out, rounding: Rounding, overflow, 
         if coefficients and (radii != (None, None) or marks != (None, None)):
             reach, marks = (b"" if marks[0] is None else bytes(marks[0])), (None, None)
         return {name: kernel_bounds(sizes, a, b, out, fmt, rounding, C, marks, flush=flush, standard=standard, exact_terms=exact,
-                                    overflow=options["overflow"], few=few, radii=radii, coefficients=coefficients, workers=workers, reach=reach)}
+                                    overflow=options["overflow"], few=few, radii=radii, coefficients=coefficients, workers=workers, reach=reach,
+                                    epilogue=divisor)}
 
     def normal(compute, flush, workers=None):
         if out.kind == "int":
@@ -103,7 +107,7 @@ def product(op: str, A: Operand, B: Operand, out, rounding: Rounding, overflow, 
         fmt = compute_format(compute, compute_base)
         x, y = A.normal(compute, flush, workers), B.normal(compute, flush, workers)
         terms = _terms(fmt, a.dtype, exact_terms, unrounded_terms)
-        return {name: kernel_normal(sizes, x, y, out, fmt, options, flush, coefficients, workers, exact_terms=terms)}
+        return {name: kernel_normal(sizes, x, y, out, fmt, options, flush, coefficients, workers, epilogue=divisor, exact_terms=terms)}
 
     guarantee = "exact" if out.kind == "int" else "correctly_rounded"
     return Result(op, guarantee, {name: C}, {name: exact_array}, tolerance, backward, normal)
@@ -150,8 +154,9 @@ def _kernel_operands(sizes: MatmulShape, A: Array, B: Array, radii: tuple = (Non
     """The product kernel's operands for every output batch: A's matrices by rows and B's
     transposed (row j of one of its matrices is that matrix's column j), each read once, and
     how the output batches read them (``_bases``); then the operands' radii read the same way
-    (None where an operand is exact), widened to cover 0 where ``flush_format`` may flush a
-    stored value. Returns ``(a, parts, a_bases, b_bases)``, with per output
+    (None where an operand is exact), widened to cover 0 where a flush may read a stored value
+    as zero (``flush_format``: the compute format; the C takes each operand's read threshold
+    from its own format). Returns ``(a, parts, a_bases, b_bases)``, with per output
     part ``(b, radii)``: for complex values A's parts interleaved make a row of 2k terms, and
     B's operand of each output part pairs them with (b_re, -b_im) or (b_im, b_re)
     (``_native.operand_parts``; ``coefficients``: B holds exact coefficients)."""
@@ -364,8 +369,8 @@ def kernel_epilogue(alpha: tuple, beta: tuple, C: Array | None, c_terms: int = _
     (row-major over the output, parts interleaved; None when beta is 0), how beta c enters the sum
     with a unit beta (``_terms``: a value of the compute format, an exact value it need not hold, or
     rounded under a compute format narrower than the arrays'), and when C is an earlier result its
-    radii (widened to cover 0 where
-    ``flush_format`` may flush a stored value) and marks (``Operand.marks``, per part). The last
+    radii (widened to cover 0 where a flush under the compute format ``flush_format`` may read
+    a stored value as zero) and marks (``Operand.marks``, per part). The last
     field is the output part a call computes (``_part_calls``)."""
     component = _part_format(C.dtype) if C is not None else None
     data = (bytes(C.buffer), C.byteorder == "big", component._layout) if C is not None else (None, False, (8, True))
@@ -453,6 +458,34 @@ def gradient(op: str, G: Operand, column, target, shape: tuple, compute_base, dt
     inner = product(op, G.take(gather, target.shape + (1, width)), column(gather, width), out, rounding, overflow, compute_base, workers=workers,
                     name="g", exact_terms=exact_terms, coefficients=coefficients, few_terms=True, elementwise=elementwise)
     return reshaped(inner, target.shape, None)
+
+
+def assembled(op: str, name: str, results: list, placed: list, shape: tuple, out, guarantee: str, backward=None, bounds_of=None) -> Result:
+    """One result of ``shape`` from product calls: ``placed`` holds, call after call, the row-major
+    position of each of their outputs. ``bounds_of`` gives the calls' bounds where they are not
+    each call's own. With no outputs there are no calls, and the result is empty."""
+    total = (len(placed),)
+    back = [0] * len(placed)
+    for at, target in enumerate(placed):
+        back[target] = at
+
+    def flat(arrays: list, dtype) -> Array:
+        return Array(dtype, total, b"".join(bytes(take_elements(x, range(x.size), (x.size,)).buffer) for x in arrays))  # little-endian
+
+    rounded = take_elements(flat([r._single() for r in results], out), back, shape)
+    storages = [r.exact._storage() for r in results]
+    exact = ExactArray._from_storage(total, out.components, b"".join(s[0] for s in storages), b"".join(s[1] for s in storages)).take(back, shape)
+
+    def tolerance(compute, ulps, flush, standard, workers=None) -> dict[str, Bounds]:
+        if not results:
+            return {name: exact_bounds(rounded)}
+        found = bounds_of(compute, ulps, flush, standard, workers) if bounds_of else [r._bounds_of(compute, ulps, flush, standard, workers) for r in results]
+        return {name: Bounds(*(flat(arrays, arrays[0].dtype) for arrays in zip(*(b._arrays() for b in found)))).take(back, shape)}
+
+    def normal(compute, flush, workers=None) -> dict[str, Array]:
+        return {name: take_elements(flat([r.normal(compute, flush_to_zero=flush, workers=workers) for r in results], out), back, shape)}
+
+    return Result(op, guarantee, {name: rounded}, {name: exact}, tolerance, backward, normal)
 
 
 def combined(op: str, gradients: dict) -> Result:

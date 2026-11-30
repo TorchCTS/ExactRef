@@ -406,7 +406,7 @@ void att_masked_nan(int *row, unsigned char *col, const att_row *w, const att_ca
 /* A float mask's value b in the logits' units (times log2(e) with exp2) into out, and beta, the bound on
    its computed value's error from the bias and exp2_bias roundings; *vanish where a rounding may overflow toward
    -inf, *fail toward +inf. */
-static int mask_term(ivl *out, dyad *beta, int *vanish, int *fail, const att_tol *t, const dyad *b, const dyad *rho, int64_t p) {
+static int mask_term(ivl *out, dyad *beta, int *vanish, int *fail, const att_tol *t, int64_t emin, const dyad *b, const dyad *rho, int64_t p) {
     dyad size, err, held, low, least;
     dyad_init(&size);
     dyad_init(&err);
@@ -418,8 +418,8 @@ static int mask_term(ivl *out, dyad *beta, int *vanish, int *fail, const att_tol
     if (!rc) rc = rho ? sub_dir(&least, &size, rho, p, 0) : dyad_copy(&least, &size);
     if (!rc && rho) rc = dyad_add(&size, &size, rho, p, 1);
     int negative = dyad_sign(b) < 0 && (!rho || dyad_sign(&least) > 0);
-    /* with flush, a value below 2**emin may be read as zero: its error is at most its magnitude */
-    int flushable = t->flush && dyad_sign(b) && top_bit(b) < t->emin;
+    /* with flush, a value below its read threshold 2**emin may be read as zero: its error is at most its magnitude */
+    int flushable = t->flush && dyad_sign(b) && top_bit(b) < emin;
     if (!rc) rc = flushable ? dyad_copy(beta, &size) : rho ? dyad_copy(beta, rho) : dyad_set_si(beta, 0, 0);
     if (!rc && !(rc = dyad_set_si(&low, 0, 0)) && t->rnd[ATT_R_BIAS].active) {
         rc = boundary_error(&err, &t->rnd[ATT_R_BIAS], &size, flushable ? &low : &least);
@@ -729,7 +729,7 @@ int att_soft_row(att_soft *sf, int *ok, att_row *w, const att_call *a, const att
         if (a->mrad && !(rc = radius_f64(&d3, &finite, &t->f64, a->mrad + 8 * (moff + j * mstep)))) has_rho = dyad_sign(&d3) > 0;
         if (rc) break;
         if (a->mask_float && (dyad_sign(&w->bias[kj]) || has_rho)) {
-            if ((rc = mask_term(&iv2, &beta, &mask_vanish, &fail, t, &w->bias[kj], has_rho ? &d3 : NULL, p)) || fail) break;
+            if ((rc = mask_term(&iv2, &beta, &mask_vanish, &fail, t, flush_emin(&a->mask_fmt, t->emin), &w->bias[kj], has_rho ? &d3 : NULL, p)) || fail) break;
             if ((rc = ivl_add(&xs[kj], &xs[kj], &iv2, p))) break;
         }
         /* C = (|s| + A) B + |sigma| A + beta, both ends */
@@ -1255,7 +1255,8 @@ int att_tolerance_row(att_row *w, const att_call *a, const att_tol *t, size_t qr
             for (size_t c = 0; c < Ev; c++) cunb[c] |= a->vunb[(vr0 + keys[m]) * Ev + c];
         /* per column: S = sum P |v|, U = sum E |v|, V = sum |v|, rad = sum (P - p_lo) |v|; with flush, F, UF and VF the
            same sums of the values below 2**emin (V's integers below limit) */
-        uint64_t limit = t->flush && t->emin > v->exponent ? (t->emin - v->exponent < 64 ? (uint64_t)1 << (t->emin - v->exponent) : UINT64_MAX) : 0;
+        int64_t ev = part_flush_emin(&v->pf, t->emin); /* V's read threshold */
+        uint64_t limit = t->flush && ev > v->exponent ? (ev - v->exponent < 64 ? (uint64_t)1 << (ev - v->exponent) : UINT64_MAX) : 0;
         for (size_t j = 0; !general && j < n; j++) {
             const uint64_t *vs = v->slots + (vr0 + keys[j]) * Ev;
             for (size_t c = 0; c < Ev; c++) {
@@ -1400,7 +1401,7 @@ int att_tolerance_row(att_row *w, const att_call *a, const att_tol *t, size_t qr
                     break;
                 }
                 for (size_t z = 0; z < XC_SUMS * nx; z++) dyad_init(&xc[z]);
-                if ((rc = exact_columns(xc, nx, a, Ps, Es, keys, n, vr0, t->flush, t->emin, t->normal))) break;
+                if ((rc = exact_columns(xc, nx, a, Ps, Es, keys, n, vr0, t->flush, part_flush_emin(&v->pf, t->emin), t->normal))) break;
             }
 #define XS(name) (&xc[XC_##name * nx + c])
             for (size_t c = 0; !rc && !pf && c < Ev; c++) {
@@ -1638,7 +1639,7 @@ int att_tolerance_row(att_row *w, const att_call *a, const att_tol *t, size_t qr
                    or flag); NaN where Masked keys allows it */
                 int fl = 0, ok = !cunb[c] && !cnone[c], nan = nan_row || cnan[c] ? FLAG_NAN : 0;
                 if (!(rc = bytes_load(&ref, out_refs + c * a->out_size, a->out_size, 0)) &&
-                    !(rc = final_bounds(&tb, &lb, &hb, &fl, &a->out, &t->f64, a->rnd, a->ovf, ok ? &los[c] : NULL, ok ? &his[c] : NULL, &ref, t->w,
+                    !(rc = final_bounds(&tb, &lb, &hb, &fl, &a->out, &t->f64, a->rnd, a->ovf, t->flush, t->emin, ok ? &los[c] : NULL, ok ? &his[c] : NULL, &ref, t->w,
                                         (ok || !a->uncertain ? 0 : FLAG_ANY) | nan))) {
                     bytes_store(tol + 8 * c, 8, &tb);
                     bytes_store(lows + c * a->out_size, a->out_size, &lb);
@@ -1649,7 +1650,7 @@ int att_tolerance_row(att_row *w, const att_call *a, const att_tol *t, size_t qr
             if (!rc) {
                 int fl = 0;
                 if (!(rc = bytes_load(&ref, lse_ref, a->lse_size, 0)) &&
-                    !(rc = final_bounds(&tb, &lb, &hb, &fl, &a->lse, &t->f64, a->lrnd, a->lovf, lse_none ? NULL : &llo, lse_none ? NULL : &lhi, &ref,
+                    !(rc = final_bounds(&tb, &lb, &hb, &fl, &a->lse, &t->f64, a->lrnd, a->lovf, t->flush, t->emin, lse_none ? NULL : &llo, lse_none ? NULL : &lhi, &ref,
                                         t->w, nan_row ? FLAG_NAN : 0))) {
                     bytes_store(lse_tol, 8, &tb);
                     bytes_store(lse_low, a->lse_size, &lb);
@@ -1868,10 +1869,10 @@ int prog_logit(ivl *x, int *unb, unsigned char *vanish, const att_prog *g, const
 
 /* a kept key's float-mask value as the implementation adds it; *vanish where a rounding may overflow toward -inf
    (lean_vanish) */
-int prog_bias(ivl *b, int *unb, unsigned char *vanish, const att_prog *g, const dyad *value, const dyad *radius) {
+int prog_bias(ivl *b, int *unb, unsigned char *vanish, const att_prog *g, int64_t emin, const dyad *value, const dyad *radius) {
     int rc = ivl_point(b, value);
-    /* with flush, a value below 2**emin may be read as zero: the hull of it and 0 */
-    if (!rc && g->flush && dyad_sign(value) && top_bit(value) < g->emin) rc = dyad_set_si(dyad_sign(value) < 0 ? &b->hi : &b->lo, 0, 0);
+    /* with flush, a value below its read threshold 2**emin may be read as zero: the hull of it and 0 */
+    if (!rc && g->flush && dyad_sign(value) && top_bit(value) < emin) rc = dyad_set_si(dyad_sign(value) < 0 ? &b->hi : &b->lo, 0, 0);
     /* an earlier result's mask value lies within its radius of the stored one */
     if (!rc && radius && dyad_sign(radius)) rc = widen_by(b, radius, g->w);
     if (!rc && (g->methods & ATT_M_METHODS)) {
@@ -2715,7 +2716,7 @@ int att_prog_softmax(ivl *L, ivl *B, ivl *Y, ivl *Wt, ivl *R, unsigned char *V, 
         if (a->mask_float) {
             int bunb = 0, finite = 1;
             if (a->mrad && (rc = radius_f64(&e1, &finite, &g->f64, a->mrad + 8 * (moff + j * mstep)))) break;
-            if ((rc = prog_bias(&B[m], &bunb, &V[m], g, &w->bias[m], a->mrad ? &e1 : NULL))) break;
+            if ((rc = prog_bias(&B[m], &bunb, &V[m], g, flush_emin(&a->mask_fmt, g->emin), &w->bias[m], a->mrad ? &e1 : NULL))) break;
             if (bunb) soft_unb = pad_unb = 1;
         }
         if (!soft_unb) {
@@ -2978,7 +2979,8 @@ int att_program_row(att_row *w, const att_call *a, const att_prog *g, size_t qr,
     }
     if (rc) goto final;
     /* with flush, V's integers below limit are values below 2**emin */
-    uint64_t limit = g->flush && g->emin > v->exponent ? (g->emin - v->exponent < 64 ? (uint64_t)1 << (g->emin - v->exponent) : UINT64_MAX) : 0;
+    int64_t ev = part_flush_emin(&v->pf, g->emin); /* V's read threshold */
+    uint64_t limit = g->flush && ev > v->exponent ? (ev - v->exponent < 64 ? (uint64_t)1 << (ev - v->exponent) : UINT64_MAX) : 0;
     if (products || !pad_unb) {
         /* the integer products, exact but for the weights' units; exact sums of the decoded values instead for V's slots past
            one word (values past its range, or not finite), and where the units may matter */
@@ -3053,7 +3055,7 @@ int att_program_row(att_row *w, const att_call *a, const att_prog *g, size_t qr,
             for (size_t z = 0; t3 && z < 3 * Ev; z++) dyad_init(&t3[z]);
             for (size_t j = 0; !rc && j < n; j++)
                 if (!(rc = dyad_set_si(&ones[j].lo, 1, 0))) rc = dyad_set_si(&ones[j].hi, 1, 0);
-            if (!rc) rc = general_values(t3, t3 + Ev, vsum, vlo, vhi, cunb, a, keys, n, vr0, ones, 1, g->flush, g->emin);
+            if (!rc) rc = general_values(t3, t3 + Ev, vsum, vlo, vhi, cunb, a, keys, n, vr0, ones, 1, g->flush, ev);
             for (size_t j = 0; !rc && a->vv && j < n; j++)
                 for (size_t c = 0; !rc && c < Ev; c++)
                     if (!(rc = dyad_s128(&d2, read128(a->vr + 16 * ((vr0 + keys[j]) * Ev + c)), a->ve))) rc = dyad_add_exact(&vsum[c], &vsum[c], &d2);
@@ -3062,7 +3064,7 @@ int att_program_row(att_row *w, const att_call *a, const att_prog *g, size_t qr,
             ivls_free(ones, n);
         }
         if (!rc && exact) {
-            rc = general_values(clo, chi, cmass, vlo, vhi, cunb, a, keys, n, vr0, Wt, products, g->flush, g->emin);
+            rc = general_values(clo, chi, cmass, vlo, vhi, cunb, a, keys, n, vr0, Wt, products, g->flush, ev);
             /* with V's radii, the deviation sum size r, exactly */
             for (size_t c = 0; !rc && products && a->vv && c < Ev; c++) rc = dyad_set_si(&dev[c], 0, 0);
             int64_t f = tiny_floor(Wt, n);
@@ -3207,7 +3209,7 @@ final:
             int fl = 0;
             int ok = row_ok && !cunb[c]; /* where an input has no bound, the output may be any value or flag */
             if (!(rc = bytes_load(&ref, out_refs + c * a->out_size, a->out_size, 0)) &&
-                !(rc = final_bounds(&tb, &lb, &hb, &fl, &a->out, &g->f64, a->rnd, a->ovf, ok ? &out[c].lo : NULL, ok ? &out[c].hi : NULL, &ref, p,
+                !(rc = final_bounds(&tb, &lb, &hb, &fl, &a->out, &g->f64, a->rnd, a->ovf, g->flush, g->emin, ok ? &out[c].lo : NULL, ok ? &out[c].hi : NULL, &ref, p,
                                     (ok ? 0 : missing) | (nan_row || cnan[c] ? FLAG_NAN : 0)))) {
                 bytes_store(tol + 8 * c, 8, &tb);
                 bytes_store(lows + c * a->out_size, a->out_size, &lb);
@@ -3218,7 +3220,7 @@ final:
         if (!rc) {
             int fl = 0;
             if (!(rc = bytes_load(&ref, lse_ref, a->lse_size, 0)) &&
-                !(rc = final_bounds(&tb, &lb, &hb, &fl, &a->lse, &g->f64, a->lrnd, a->lovf, lse_ok ? &lse.lo : NULL, lse_ok ? &lse.hi : NULL, &ref, p,
+                !(rc = final_bounds(&tb, &lb, &hb, &fl, &a->lse, &g->f64, a->lrnd, a->lovf, g->flush, g->emin, lse_ok ? &lse.lo : NULL, lse_ok ? &lse.hi : NULL, &ref, p,
                                     (lse_ok ? 0 : missing) | (nan_row ? FLAG_NAN : 0)))) {
                 bytes_store(lse_tol, 8, &tb);
                 bytes_store(lse_low, a->lse_size, &lb);

@@ -1251,9 +1251,10 @@ void mtol_free(mtol *x) {
 }
 
 /* Room for count matrices n x n (x->A set by the caller, x->R too when radii is set), the wanted rectangle, the compute
-   format F (and whether it may flush), the allowance c, the output part format, rounding and overflow, float64, and
+   format F (and whether it may flush, with the entries' read threshold 2**read_emin), the allowance c, the output part format, rounding and overflow, float64, and
    the reference's encodings of the wanted parts (refs, size bytes each). */
 int mtol_init(mtol *x, size_t count, size_t n, int parts, int radii, size_t r0, size_t r1, size_t c0, size_t c1, const floatfmt *F, int flush,
+              int64_t read_emin,
               const bigint *allow_num, const bigint *allow_den, const floatfmt *out, size_t size, int rnd, int ovf, const floatfmt *f64,
               const unsigned char *refs) {
     memset(x, 0, sizeof *x);
@@ -1271,6 +1272,7 @@ int mtol_init(mtol *x, size_t count, size_t n, int parts, int radii, size_t r0, 
     }
     if (floatfmt_copy(&x->F, x->F_nan, F) || floatfmt_copy(&x->out, x->out_nan, out) || floatfmt_copy(&x->f64, x->f64_nan, f64)) return EXACTREF_NOMEM;
     x->flush = flush;
+    x->read_emin = read_emin;
     x->size = size;
     x->rnd = rnd;
     x->ovf = ovf;
@@ -1335,7 +1337,7 @@ static size_t mtol_slot(const mtol *x, size_t m, size_t i, size_t j, int part) {
 }
 
 /* entry part (p, i, j) of matrix m as [lo, hi]: its value widened by its radius (rounded up to 64 bits, the ends outward
-   at w), then with flushing a part that may be subnormal in F widened to include 0; t is scratch */
+   at w), then with flushing a part that may be below its read threshold widened to include 0; t is scratch */
 static int mtol_point(dyad *lo, dyad *hi, dyad *t, const mtol *x, size_t m, int p, size_t i, size_t j) {
     size_t at = ((m * (size_t)x->parts + (size_t)p) * x->n + i) * x->n + j;
     int rc = dyad_copy(lo, &x->A[at]);
@@ -1343,8 +1345,8 @@ static int mtol_point(dyad *lo, dyad *hi, dyad *t, const mtol *x, size_t m, int 
     if (!rc && x->R && x->R[at].m.n && !(rc = round64(t, &x->R[at], 1)) && !(rc = dyad_add(hi, hi, t, x->w, 1)) && !(rc = dyad_neg(t, t)))
         rc = dyad_add(lo, lo, t, x->w, 0);
     if (!rc && x->flush) {
-        if (dyad_sign(lo) > 0 && lo->e + big_bits(&lo->m) <= x->F.emin) rc = dyad_set_si(lo, 0, 0);
-        else if (dyad_sign(hi) < 0 && hi->e + big_bits(&hi->m) <= x->F.emin) rc = dyad_set_si(hi, 0, 0);
+        if (dyad_sign(lo) > 0 && lo->e + big_bits(&lo->m) <= x->read_emin) rc = dyad_set_si(lo, 0, 0);
+        else if (dyad_sign(hi) < 0 && hi->e + big_bits(&hi->m) <= x->read_emin) rc = dyad_set_si(hi, 0, 0);
     }
     return rc;
 }
@@ -1357,7 +1359,7 @@ static int mtol_put(mtol *x, size_t slot, const dyad *lo, const dyad *hi, int po
     big_init(&high);
     big_init(&ref);
     int flags, rc = bytes_load(&ref, x->refs + slot * x->size, x->size, 0);
-    if (!rc) rc = final_bounds(&tol, &low, &high, &flags, &x->out, &x->f64, x->rnd, x->ovf, lo, hi, &ref, 128, possible);
+    if (!rc) rc = final_bounds(&tol, &low, &high, &flags, &x->out, &x->f64, x->rnd, x->ovf, x->flush, x->F.emin, lo, hi, &ref, 128, possible);
     if (!rc) {
         bytes_store(x->tol + slot * 8, 8, &tol);
         bytes_store(x->low + slot * x->size, x->size, &low);

@@ -9,7 +9,7 @@ from typing import Callable, TypeVar
 
 from . import _native
 from ._fenv import ieee
-from .array import Array, _normalize_shape, as_parts_layout, interleave_elements, row_major_strides, take_elements
+from ._array import Array, _normalize_shape, as_parts_layout, interleave_elements, row_major_strides, take_elements
 from .boundaries import Boundary, leaf_boundaries
 from .convert import asarray
 from .exact import ExactArray
@@ -374,10 +374,15 @@ class Result:
         the input format otherwise; the Fourier transforms, whose inputs are
         promoted to the output format first, as PyTorch's are, apply that rule
         to the output format (a complex one's parts' format). With
-        ``flush_to_zero``, the implementation
-        flushes subnormal values of the compute format to zero, as
-        ``torch.set_flush_denormal(True)`` does: such a value may be read as
-        zero, and a result that would be one may be produced as zero.
+        ``flush_to_zero``, the implementation flushes values to zero as
+        ``torch.set_flush_denormal(True)`` does, wherever a value moves into a
+        float format: an input below the smallest normal number of its own
+        format or of the compute format may be read as zero, a result below
+        the compute format's may be produced as zero, and so may an output
+        below the output format's. A format with less precision than float32
+        counts as float32 here, since implementations hold its values in
+        float32, so float16 values are never flushed. An operand that is
+        promoted to a wider format is read by its own format's number.
 
         The result is a float64 array rounded upward, counting only finite
         output values the output format can represent. For complex outputs it

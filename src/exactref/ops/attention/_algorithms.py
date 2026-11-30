@@ -8,7 +8,7 @@ from fractions import Fraction
 from ..._fenv import ieee
 from ...algorithm import Algorithm
 from ...accumulation import MMA, MMAStep
-from ...array import Array
+from ..._array import Array
 from ...boundaries import Accumulation, RoundTo, required_settings
 from ...formats import FloatFormat, Format, Rounding, bfloat16, float16, float32, get_format
 from ...result import Outputs, check_kind, check_standard, checked_output, named_outputs
