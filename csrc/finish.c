@@ -457,9 +457,10 @@ static int value_copy(value *r, const value *x) {
    _widest). The range [lo, hi] holds every result's range (*empty when none has one), the flags
    are every result's, and the tolerance (f64's encoding) is the largest distance from c to an
    end of those ranges, rounded up: NaN when c is not finite, infinite when a result has no
-   bound. */
+   bound. With hold the reference c is one of the outputs: a finite c joins the range, the
+   tolerance staying (c's distance from itself is 0), and an infinite or NaN one its flag. */
 int widest_part(bigint *tol, value *lo, value *hi, int *empty, int *flags, const floatfmt *f64, const value *c, size_t n,
-                const value *tols, const value *los, const value *his, const int *part_flags) {
+                const value *tols, const value *los, const value *his, const int *part_flags, int hold) {
     int rc = 0, unbounded = 0;
     *empty = 1;
     *flags = 0;
@@ -484,6 +485,13 @@ int widest_part(bigint *tol, value *lo, value *hi, int *empty, int *flags, const
             gap.m.neg = 0;
             if (dyad_cmp(&gap, &worst) > 0) rc = dyad_copy(&worst, &gap);
         }
+    }
+    if (!rc && hold && c->kind == VALUE_FINITE) {
+        if (*empty || value_cmp(c, lo) < 0) rc = value_copy(lo, c);
+        if (!rc && (*empty || value_cmp(c, hi) > 0)) rc = value_copy(hi, c);
+        *empty = 0;
+    } else if (hold) {
+        *flags |= c->kind == VALUE_NAN ? FLAG_NAN : c->neg ? FLAG_MINUS_INF : FLAG_PLUS_INF;
     }
     if (rc) goto done;
     if (c->kind != VALUE_FINITE) {

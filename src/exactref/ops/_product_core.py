@@ -15,7 +15,7 @@ from ..result import Bounds, Result, exact_bounds
 from ..values import ComplexValue, FloatValue
 from ._operands import Operand, holds
 from ._rounding import bound_precision, compute_format, encode_options, output_format
-from ._shapes import broadcast_index, broadcast_shapes, iter_indices, unravel
+from ._shapes import broadcast_copies, broadcast_index, broadcast_shapes, iter_indices, unravel
 
 
 class MatmulShape:
@@ -362,7 +362,7 @@ def kernel_bounds(sizes: MatmulShape, A: Array, B: Array, out, compute, rounding
                   Array(out, shape, _native.interleave(hr, hi, size)), Array(uint8, shape, _native.pair_flags(fr, fi)))
 
 
-def kernel_epilogue(alpha: tuple, beta: tuple, C: Array | None, c_terms: int = _TERMS_HELD, c_radius: Array | None = None, c_marks: list | None = None,
+def kernel_epilogue(alpha: tuple, beta: tuple, C: Array | None, c_terms: int = _TERMS_HELD, c_radius: Array | None = None, c_marks: bytes | None = None,
                     flush_format=None) -> tuple[tuple, tuple, bytes | None, bool, tuple, int, bytes | None, bytes | None, tuple, int]:
     """gemm's epilogue for the product kernel: alpha and beta as ``(m, e)``, or for complex values
     ``(re, im)`` pairs of them (the kernel makes their channels, ``proofs/gemm.md``), C's elements
@@ -423,11 +423,10 @@ def backward_operands(A: Operand, B: Operand, G: Operand, sizes: MatmulShape) ->
 
 def _folds(batch: tuple, operand_batch: tuple) -> list[list]:
     """For each index of an operand's ``operand_batch`` (row-major), the indices of ``batch``
-    broadcasting onto it, as ``(row-major position, index)`` pairs; all lists have one length."""
-    groups: dict = {}
-    for position, index in enumerate(iter_indices(batch)):
-        groups.setdefault(broadcast_index(index, operand_batch), []).append((position, index))
-    return [groups.get(index, []) for index in iter_indices(operand_batch)]
+    broadcasting onto it (``broadcast_copies``), as ``(row-major position, index)`` pairs; all
+    lists have one length."""
+    gather, width = broadcast_copies(batch, operand_batch)
+    return [[(p, unravel(p, batch)) for p in gather[e * width : (e + 1) * width]] for e in range(math.prod(operand_batch))]
 
 
 def batch_starts(sizes: MatmulShape) -> list[tuple[int, int]]:
@@ -450,9 +449,7 @@ def gradient(op: str, G: Operand, column, target, shape: tuple, compute_base, dt
     the other factor's where it holds data (multiply's).
     An element is a reduction unless it has one copy and ``target`` has the output's number
     of dimensions: PyTorch sums the dimensions broadcasting adds in front, even of size 1."""
-    copies = [[position for position, _ in group] for group in _folds(shape, target.shape)]
-    width = len(copies[0]) if copies else 0
-    gather = [p for group in copies for p in group]
+    gather, width = broadcast_copies(shape, target.shape)
     out = output_format(dtype, target.dtype)
     elementwise = width == 1 and len(target.shape) == len(shape)
     inner = product(op, G.take(gather, target.shape + (1, width)), column(gather, width), out, rounding, overflow, compute_base, workers=workers,

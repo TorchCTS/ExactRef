@@ -10,6 +10,11 @@ from ..formats import FLOAT_OVERFLOW, INT_OVERFLOW, FloatFormat, Format, Roundin
 from ..result import check_ulps
 
 
+# The most bits an enclosure of a transcendental value is refined to before its rounding is given up as
+# undecided (ReferenceUnavailableError); every kernel that refines takes it from here.
+MAX_PRECISION = 1 << 14
+
+
 def output_format(dtype, input_format: Format) -> Format:
     out = input_format if dtype is None else get_format(dtype)
     if out.kind != input_format.kind:

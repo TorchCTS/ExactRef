@@ -20,9 +20,11 @@ from ..boundaries import NO_INTEGER_GRADIENT, Boundary, OpSpec, Uses, register
 from ..exact import ExactArray
 from ..formats import Format, Rounding, _float_codes, _part_format, float32, float64, get_format, uint8
 from ..result import IMAG, MINUS_INF, PLUS_INF, Bounds, Result
+from ._estimate import EstimateAlgorithm
 from ._operands import Operand, grad_operand, operand
-from ._product_core import _folds, combined
+from ._product_core import combined
 from ._rounding import bound_precision, compute_format, encode_options, output_format
+from ._shapes import broadcast_copies
 from .any_of import _widest
 from .elementwise import _SCALARS, _inputs, _sources, multiply
 from .reduction import sum as _sum
@@ -175,6 +177,7 @@ def _negated(X: Operand) -> Operand:
 
 
 _GRAD_X, _GRAD_Y, _RECIPROCAL = range(3)  # the gradient's term, as the C numbers them
+_CHAIN_TILE = 1 << 17  # copies per block of a backward's chain, each block's steps held at once
 
 
 def _gradient(op: str, which: int, G: Operand, X: Operand | None, Y: Operand, target: Array, shape: tuple, fmt: Format, dtype, rounding, overflow,
@@ -185,9 +188,7 @@ def _gradient(op: str, which: int, G: Operand, X: Operand | None, Y: Operand, ta
     once. Its bounds are those of PyTorch's formula computed step by step: divisions and
     products of this library, each on the result of the step before, then the sum over the
     copies (``proofs/divide.md``, The backward)."""
-    copies = [[position for position, _ in group] for group in _folds(shape, target.shape)]
-    width = len(copies[0]) if copies else 0
-    gather = [p for group in copies for p in group]
+    gather, width = broadcast_copies(shape, target.shape)
     # one copy of an operand with the output's number of dimensions is a single term; anything else PyTorch sums
     elementwise = width == 1 and len(target.shape) == len(shape)
     out = output_format(dtype, target.dtype)
@@ -203,38 +204,133 @@ def _gradient(op: str, which: int, G: Operand, X: Operand | None, Y: Operand, ta
     found = _native.run(calls, workers)
     encodings, flags, midpoints = _native.joined(found, 3)
     rounded = Array(out, target.shape, encodings)
-    steps = []
+    last = dict(dtype=out, rounding=rounding, overflow=overflow) if elementwise else {}
 
-    def model() -> Result:
-        """PyTorch's formula, step by step; built when a tolerance or the normal answer is first asked for."""
-        if steps:
-            return steps[0]
-        last = dict(dtype=out, rounding=rounding, overflow=overflow) if elementwise else {}
-        size = math.prod(shape)
+    def terms(i0: int, i1: int, block: tuple, workers, G, X, Y) -> Result:
+        """PyTorch's formula, step by step, on the operands ``G``, ``X``, and ``Y``, up to the sum: the terms of the
+        copies at ``gather[i0:i1]`` (each copy one element), as a result of shape ``block``."""
+        at = gather[i0:i1]
+        g, y = (A.take(at, block) for A in (G, Y))
 
         def conj(r):
-            return operand(r).take(range(size), shape, conjugate=True) if fmt.kind == "complex" else r
+            return operand(r).take(range(math.prod(block)), block, conjugate=True) if fmt.kind == "complex" else r
 
         if which == _GRAD_X:
-            terms = _quotient("divide", G, conj(Y), workers=workers, **last)
-        elif which == _GRAD_Y:
-            ratio = _quotient("divide", _quotient("divide", X, Y, workers=workers), Y, workers=workers)
-            terms = multiply(_negated(G), conj(ratio), workers=workers, **last)
+            return _quotient("divide", g, conj(y), workers=workers, **last)
+        if which == _GRAD_Y:
+            ratio = _quotient("divide", _quotient("divide", X.take(at, block), y, workers=workers), y, workers=workers)
+            return multiply(_negated(g), conj(ratio), workers=workers, **last)
+        r = _quotient("reciprocal", 1, y, workers=workers)
+        return multiply(_negated(g), conj(multiply(r, r, workers=workers)), workers=workers, **last)
+
+    def summed(terms, workers) -> Result:
+        return _sum(terms, axis=-1, dtype=out, rounding=rounding, overflow=overflow, workers=workers)
+
+    def chain(t0: int, t1: int, workers, G, X, Y) -> Result:
+        """The formula for the gradient's elements t0 .. t1 - 1: their copies' terms, then their sum over the copies
+        unless the gradient is elementwise."""
+        n = t1 - t0
+        found = terms(t0 * width, t1 * width, (n,) if elementwise else (n, width), workers, G, X, Y)
+        return found if elementwise else summed(found, workers)
+
+    def joined(arrays: list, shape: tuple) -> Array:
+        return Array(arrays[0].dtype, shape, b"".join(bytes(a.buffer) for a in arrays))
+
+    def joined_bounds(found: list, shape: tuple) -> Bounds:
+        return Bounds(*(joined([b._arrays()[k] for b in found], shape) for k in range(len(found[0]._arrays()))))
+
+    # an element whose copies fill a block: its terms on blocks of _CHAIN_TILE copies on the workers, each block's steps
+    # dropped once its values are taken, and the sum over one operand of the blocks' rounded values, bounds, and normal
+    # values joined
+    copy_spans = [(c0, min(width, c0 + _CHAIN_TILE)) for c0 in range(0, width, _CHAIN_TILE)]
+
+    def copies(t: int, take, operands, workers) -> tuple:
+        """Element t's copy blocks, each run on one of the workers: their terms' rounded values joined, and
+        ``take(terms, w)`` of each."""
+
+        def block(c0, c1, w, *ops):
+            found = terms(t * width + c0, t * width + c1, (c1 - c0,), w, *ops)
+            return found.rounded, take(found, w)
+
+        found = _native.run([functools.partial(block, c0, c1, 1, *operands) for c0, c1 in copy_spans], workers)
+        return joined([v for v, _ in found], (1, width)), [f for _, f in found]
+
+    def copy_terms(t: int, operands, workers, key=None, normal_key=None) -> Operand:
+        """Element t's copy terms as one operand of shape (1, width), with its bounds for ``key`` or its normal values
+        for ``normal_key`` computed now; any other arguments' are computed when asked."""
+        known_bounds, known_normal = {}, {}
+        if key is not None:
+            values, found = copies(t, lambda r, w: r._bounds_of(*key, w), operands, workers)
+            known_bounds[key] = joined_bounds(found, (1, width))
         else:
-            r = _quotient("reciprocal", 1, Y, workers=workers)
-            terms = multiply(_negated(G), conj(multiply(r, r, workers=workers)), workers=workers, **last)
-        if elementwise:
-            steps.append(terms.reshape(target.shape))
-        else:
-            steps.append(_sum(terms._view(gather, wide, None), axis=-1, dtype=out, rounding=rounding, overflow=overflow, workers=workers))
-        return steps[0]
+            values, found = copies(t, lambda r, w: r.normal(normal_key[0], flush_to_zero=normal_key[1], workers=w), operands, workers)
+            known_normal[normal_key] = joined(found, (1, width))
+
+        def bounds(compute, ulps, flush, standard, workers=None):
+            k = (compute, ulps, flush, standard)
+            if k not in known_bounds:
+                known_bounds[k] = joined_bounds(copies(t, lambda r, w: r._bounds_of(*k, w), operands, workers)[1], (1, width))
+            return known_bounds[k]
+
+        def normal(compute, flush, workers=None):
+            k = (compute, flush)
+            if k not in known_normal:
+                known_normal[k] = joined(copies(t, lambda r, w: r.normal(compute, flush_to_zero=flush, workers=w), operands, workers)[1], (1, width))
+            return known_normal[k]
+
+        return Operand(values, bounds, normal)
+
+    # blocks of the gradient's elements of about _CHAIN_TILE copies, so that only one block's steps are held at a time
+    # per worker; a gradient of one block keeps its chain, so that later calls reuse its steps
+    wide = width >= _CHAIN_TILE
+    per = max(1, _CHAIN_TILE // max(width, 1))
+    spans = [(t0, min(target.size, t0 + per)) for t0 in range(0, target.size, per)] or [(0, 0)]
+    kept = []
+
+    def whole() -> Result:
+        if not kept:
+            kept.append(chain(0, target.size, workers, G, X, Y).reshape(target.shape))
+        return kept[0]
+
+    def blocks(work, workers, operands) -> list:
+        """``work(t0, t1, w, *operands)`` over the blocks, each on one worker."""
+        return _native.run([functools.partial(work, t0, t1, 1, *operands) for t0, t1 in spans], workers)
 
     def tolerance(compute, ulps, flush, standard, workers=None) -> dict[str, Bounds]:
-        # the model's range, measured from this gradient's own reference (Lemma 3)
-        return {"g": _widest(rounded, [model()._bounds_of(compute, ulps, flush, standard, workers)])}
+        # the chain's range, measured from this gradient's own reference (Lemma 3)
+        if len(spans) == 1 and not wide:
+            return {"g": _widest(rounded, [whole()._bounds_of(compute, ulps, flush, standard, workers)], workers, hold=True)}
+        # an earlier result's bounds once, for every block
+        operands = [None if A is None else A.settled(compute, ulps, flush, standard, workers) for A in (G, X, Y)]
+        key = (compute, ulps, flush, standard)
+
+        def center(t0, t1):
+            return take_elements(rounded, range(t0, t1), (t1 - t0,))
+
+        if wide:
+            found = [_widest(center(t, t + 1), [summed(copy_terms(t, operands, workers, key=key), workers)._bounds_of(*key, workers)], workers, hold=True)
+                     for t in range(target.size)]
+        else:
+            def block(t0, t1, w, *operands):
+                return _widest(center(t0, t1), [chain(t0, t1, w, *operands)._bounds_of(compute, ulps, flush, standard, w)], w, hold=True)
+
+            found = blocks(block, workers, operands)
+        return {"g": joined_bounds(found, target.shape)}
 
     def normal(compute, flush, workers=None) -> dict[str, Array]:
-        return {"g": model().normal(compute, flush_to_zero=flush, workers=workers)}
+        if len(spans) == 1 and not wide:
+            return {"g": whole().normal(compute, flush_to_zero=flush, workers=workers)}
+        # an earlier result's normal values once, for every block
+        operands = [None if A is None else A.settled_normal(compute, flush, workers) for A in (G, X, Y)]
+        if wide:
+            found = [summed(copy_terms(t, operands, workers, normal_key=(compute, flush)), workers).normal(compute, flush_to_zero=flush, workers=workers)
+                     for t in range(target.size)]
+        else:
+            def block(t0, t1, w, *operands):
+                return chain(t0, t1, w, *operands).normal(compute, flush_to_zero=flush, workers=w)
+
+            found = blocks(block, workers, operands)
+        return {"g": joined(found, target.shape)}
 
     return Result(op, "correctly_rounded", {"g": rounded}, {"g": ExactArray._from_storage(target.shape, parts, flags, midpoints)}, tolerance, None,
                   normal)
@@ -338,4 +434,40 @@ def reciprocal(x, *, dtype: Format | str | None = None, rounding: Rounding = Rou
 divide.backward = _divide_backward
 reciprocal.backward = _reciprocal_backward
 
-__all__ = ["divide", "reciprocal"]
+
+class ReciprocalEstimate(EstimateAlgorithm):
+    """PyTorch's bfloat16 ``reciprocal`` on a Linux ARM CPU: per element either ``reciprocal``'s
+    value, correctly rounded (the kernel's scalar path), or Arm's reciprocal estimate of ``x``
+    rounded to bfloat16 (its vector path, ``vrecpeq_f32``: about 8 bits, up to 1.18 steps from
+    the exact value). Which path an element takes depends on its position, the input's strides
+    and the threads, and the two values are at most one step apart. ``covers`` and ``may_be``
+    hold where either path's do; ``tolerance`` and ``finite_range`` are for the range holding
+    both. The bounds are measured from ``reciprocal``'s reference; with ``flush_to_zero`` the
+    estimate is the one with flush to zero (FPCR.FZ). The backward forms bound PyTorch's formula
+    ``-grad * (result * result)`` on either path's result, each product rounded to bfloat16.
+    bfloat16 inputs and outputs only; ``compute`` is bfloat16 and there is no ``ulps``. No
+    ``run()`` and no normal answer: the path depends on positions and threads
+    (``proofs/reciprocal.md``, Arm's reciprocal estimate)."""
+
+    op = "reciprocal"
+    name = "reciprocal_estimate"
+    description = "PyTorch's Linux ARM bfloat16 reciprocal: per element 1 / x correctly rounded, or Arm's reciprocal estimate rounded to bfloat16"
+    _code = 0
+
+    def _scalar(self, x, dtype, rounding, overflow, workers) -> Result:
+        return reciprocal(x, dtype=dtype, rounding=rounding, overflow=overflow, workers=workers)
+
+    def _scalar_backward(self, x, grad, dtype, rounding, overflow, workers) -> Result:
+        return _reciprocal_backward(x, grad, dtype=dtype, rounding=rounding, overflow=overflow, workers=workers)["grad_x"]
+
+    def _formula(self, r, grad) -> Result:
+        # -grad * (r * r): the negation is exact, and rounding to nearest commutes with it
+        return multiply(multiply(multiply(r, r), grad), -1)
+
+
+def reciprocal_estimate() -> ReciprocalEstimate:
+    """The algorithm ``ReciprocalEstimate``: PyTorch's bfloat16 ``reciprocal`` on a Linux ARM CPU."""
+    return ReciprocalEstimate()
+
+
+__all__ = ["divide", "reciprocal", "reciprocal_estimate", "ReciprocalEstimate"]

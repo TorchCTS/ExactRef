@@ -75,6 +75,9 @@ static int root_cmp(int *sign, const root *v, const bigint *a, const bigint *b) 
     return rc;
 }
 
+/* root_cmp as library_values takes it */
+static int root_cmp_of(int *sign, const void *v, const bigint *a, const bigint *b) { return root_cmp(sign, v, a, b); }
+
 /* The exact entry of v (Lemma R, The exact entry). */
 static int root_entry(entry *e, const root *v) {
     bigint r, one;
@@ -139,107 +142,6 @@ static int root_gradient(root *v, const dyad *g, const dyad *x, int op) {
     return rc;
 }
 
-/* The values of the compute format a library square root within ulps_num / ulps_den units of
-   the exact |v| may return (proofs/sqrt.md, The model): the lowest and the highest, as values
-   (the lowest can be a zero or negative for a large ulps), and *over where one past the largest
-   finite value is within reach. With ulps 1/2 the function is correctly rounded: the nearest
-   value, or both neighbours at a tie, either of which is not finite where the root overflows. pt is |v|'s point (root_point at a precision of at least the
-   format's) and exact whether it is |v|. */
-static int library_values(value *lowest, value *highest, int *over, const root *v, const dyad *pt, int exact, const floatfmt *compute, int64_t ulps_num,
-                          int64_t ulps_den) {
-    *over = 0;
-    if (2 * ulps_num == ulps_den) {
-        /* a correct rounding: the nearest value, or both neighbours at a tie */
-        bigint bits;
-        big_init(&bits);
-        dyad mag = *pt; /* a read-only view of the magnitude */
-        mag.m.neg = 0;
-        /* of a magnitude, ties to even gives at most what ties away gives */
-        int rc = encode_dyad(&bits, compute, &mag, ROUND_NEAREST_EVEN, OVERFLOW_NAN);
-        if (!rc) rc = quotient_decode_value(lowest, compute, &bits);
-        if (!rc) rc = encode_dyad(&bits, compute, &mag, ROUND_NEAREST_AWAY, OVERFLOW_NAN);
-        if (!rc) rc = quotient_decode_value(highest, compute, &bits);
-        big_free(&bits);
-        return rc;
-    }
-    rat R, RU, delta, a, b, half;
-    rat *rats[] = {&R, &RU, &delta, &a, &b, &half};
-    for (size_t i = 0; i < sizeof rats / sizeof *rats; i++) rat_init(rats[i]);
-    bigint m, one, bits, bits2, num;
-    bigint *bigs[] = {&m, &one, &bits, &bits2, &num};
-    for (size_t i = 0; i < sizeof bigs / sizeof *bigs; i++) big_init(bigs[i]);
-    dyad top = *pt; /* a read-only view of the magnitude */
-    top.m.neg = 0;
-    int64_t at = top_bit(&top), unit = (at > compute->emin ? at : compute->emin) - compute->man_bits;
-    int rc = big_set_word(&one, 1, 0);
-    /* |v| lies in [R, RU]: the point itself, or the unit interval around it */
-    if (!rc && exact) {
-        if (!(rc = rat_set_dyad(&R, &top.m, top.e))) rc = rat_copy(&RU, &R);
-    } else if (!rc) {
-        one.neg = 1;
-        if (!(rc = big_add(&m, &top.m, &one))) rc = rat_set_dyad(&R, &m, top.e);
-        one.neg = 0;
-        if (!rc && !(rc = big_add(&m, &top.m, &one))) rc = rat_set_dyad(&RU, &m, top.e);
-    }
-    /* delta = ulps * ulp, and half an ulp */
-    if (!rc && !(rc = big_set_si(&m, ulps_num)) && !(rc = big_set_si(&num, ulps_den)) && !(rc = rat_set(&delta, &m, &num)) &&
-        !(rc = rat_set_dyad(&a, &one, unit)) && !(rc = rat_mul(&delta, &delta, &a)))
-        rc = rat_set_dyad(&half, &one, unit - 1);
-    for (int side = 0; !rc && side < 2; side++) {
-        /* side 0: the highest value at most |v| + delta; side 1: the lowest at least |v| - delta */
-        value *found = side ? lowest : highest;
-        int rnd = side ? ROUND_TOWARD_POSITIVE : ROUND_TOWARD_NEGATIVE, sign;
-        if (side && !(rc = rat_neg(&delta, &delta))) rc = rat_neg(&half, &half);
-        if (rc || (rc = rat_add(&a, &R, &delta)) || (rc = rat_add(&b, &RU, &delta))) break;
-        bigint am = big_magnitude(&a.num), bm = big_magnitude(&b.num);
-        if ((rc = floatfmt_encode_ratio(&bits, compute, a.num.neg, &am, &a.den, rnd, OVERFLOW_IEEE)) ||
-            (rc = floatfmt_encode_ratio(&bits2, compute, b.num.neg, &bm, &b.den, rnd, OVERFLOW_IEEE)))
-            break;
-        /* side 0 prefers b's value and side 1 a's: the one further out, in reach only if |v| is far enough that way */
-        const bigint *outer = side ? &bits : &bits2, *inner = side ? &bits2 : &bits;
-        if ((rc = quotient_decode_value(found, compute, outer))) break;
-        if (big_cmp_mag(&bits, &bits2) || bits.neg != bits2.neg) {
-            /* one grid value g lies between a and b: it is in reach when |v| >= g - delta (side 0) or |v| <= g - delta (side 1) */
-            rat g, t;
-            rat_init(&g);
-            rat_init(&t);
-            if (found->kind == VALUE_FINITE && !(rc = rat_set_dyad(&g, &found->v.m, found->v.e)) && !(rc = rat_neg(&t, &delta)) &&
-                !(rc = rat_add(&t, &g, &t))) {
-                if (t.num.neg) {
-                    sign = 1; /* |v| is above a negative bound */
-                } else {
-                    rc = root_cmp(&sign, v, &t.num, &t.den);
-                }
-                if (!rc && (side ? sign > 0 : sign < 0)) rc = quotient_decode_value(found, compute, inner);
-            } else if (!rc) {
-                rc = quotient_decode_value(found, compute, inner);
-            }
-            rat_free(&g);
-            rat_free(&t);
-        }
-        if (!rc && !side) {
-            /* past the largest value: |v| + delta - ulp / 2 rounds there to nearest */
-            if (!(rc = rat_neg(&a, &half)) && !(rc = rat_add(&a, &b, &a))) {
-                bigint mag = big_magnitude(&a.num);
-                value t;
-                dyad_init(&t.v);
-                if (!(rc = floatfmt_encode_ratio(&bits, compute, a.num.neg, &mag, &a.den, ROUND_NEAREST_EVEN, OVERFLOW_NAN)) &&
-                    !(rc = quotient_decode_value(&t, compute, &bits)))
-                    *over = t.kind != VALUE_FINITE;
-                dyad_free(&t.v);
-            }
-        }
-    }
-    /* |v| - delta past the largest value: no finite value is in reach, and the highest is not one either */
-    if (!rc && lowest->kind != VALUE_FINITE && highest->kind == VALUE_FINITE) {
-        highest->kind = lowest->kind;
-        highest->neg = lowest->neg;
-    }
-    for (size_t i = 0; i < sizeof rats / sizeof *rats; i++) rat_free(rats[i]);
-    for (size_t i = 0; i < sizeof bigs / sizeof *bigs; i++) big_free(bigs[i]);
-    return rc;
-}
-
 /* The kind of the forward's special value at x, or VALUE_FINITE with *zero for a zero and neither
    for a root to compute; *neg its sign. sqrt: a zero keeps its sign and +inf stays. rsqrt: a zero
    gives the infinity of its sign and +inf gives +0. A negative x, -inf and NaN give NaN. */
@@ -261,20 +163,6 @@ static int root_special(int *zero, int *neg, const value *x, int op) {
     return x->kind;
 }
 
-/* c gains a dyadic value, with the sign flipped for flip */
-static int add_dyad(candidates *c, const dyad *x, int flip, bigint *num, bigint *den) {
-    bigint mag = big_magnitude(&x->m);
-    int rc = big_shl(num, &mag, x->e > 0 ? x->e : 0);
-    if (!rc && !(rc = big_set_word(den, 1, 0))) rc = big_shl(den, den, x->e < 0 ? -x->e : 0);
-    return rc ? rc : quotient_add_candidate(c, VALUE_FINITE, (x->m.neg != 0) != (flip != 0), num, den);
-}
-
-static int add_special(candidates *c, int kind, int neg, bigint *num, bigint *den) {
-    int rc = big_set_word(num, 0, 0);
-    if (!rc) rc = big_set_word(den, 1, 0);
-    return rc ? rc : quotient_add_candidate(c, kind, neg, num, den);
-}
-
 /* One part written: its encoding and exact entry, for a special value, a zero or a root. */
 static int store_root(unsigned char *enc, unsigned char *flags, unsigned char *mids, size_t at, const floatfmt *out, size_t size, int rnd, int ovf,
                       int kind, int zero, int neg, const root *v, dyad *pt, bigint *bits) {
@@ -293,6 +181,105 @@ static int store_root(unsigned char *enc, unsigned char *flags, unsigned char *m
         for (int b = 0; b < ENTRY_WIDTH; b++) mids[at * ENTRY_WIDTH + b] = e.mid[b];
     }
     big_free(&none);
+    return rc;
+}
+
+/* The value offset + s sqrt(num / den) written with its entry, for dyadics num >= 0 and den > 0, the sign s (neg) and
+   a dyadic offset (NULL for none): std's, the normalizations' and their gradients' form (foundations.md, Lemma R and
+   A root beside a rational). A zero root leaves the offset, exactly; a zero value takes the sign zero_neg. Without
+   an offset the root is rounded by Lemma R. With one: a rational root (n d a perfect square) gives a fraction,
+   rounded exactly; an irrational one makes the value irrational, so it is strictly inside every dyadic enclosure,
+   and it is rounded from the root's unit interval at growing precision, which always ends. */
+int root_offset_store(unsigned char *enc, unsigned char *flags, unsigned char *mids, size_t at, const floatfmt *out, size_t size, int rnd, int ovf,
+                      const dyad *offset, int neg, const dyad *num, const dyad *den, int zero_neg) {
+    root v;
+    dyad pt, lo, hi, t;
+    bigint bits, r, one, sq, zero;
+    root_init(&v);
+    dyad_init(&pt);
+    dyad_init(&lo);
+    dyad_init(&hi);
+    dyad_init(&t);
+    bigint *bigs[] = {&bits, &r, &one, &sq, &zero};
+    for (size_t i = 0; i < sizeof bigs / sizeof *bigs; i++) big_init(bigs[i]);
+    entry e;
+    int rc = 0, has_offset = offset && offset->m.n, done = 0;
+    if (!num->m.n) {
+        /* the offset alone */
+        bigint mag = big_magnitude(has_offset ? &offset->m : &zero);
+        int sign = has_offset ? offset->m.neg : zero_neg;
+        if (!(rc = floatfmt_encode(&bits, out, VALUE_FINITE, sign, &mag, has_offset ? offset->e : 0, rnd, ovf)))
+            rc = entry_value(&e, VALUE_FINITE, sign, &mag, has_offset ? offset->e : 0);
+        done = 1;
+    } else {
+        /* sqrt(num / den) = sqrt(n / d) 2**k, an odd exponent's factor of 2 in n */
+        int64_t E = num->e - den->e;
+        int odd = (E & 1) != 0;
+        if (!(rc = big_shl(&v.n, &num->m, odd)) && !(rc = big_copy(&v.d, &den->m))) {
+            v.n.neg = v.d.neg = 0;
+            v.k = (E - odd) / 2;
+            v.neg = neg;
+        }
+    }
+    if (!rc && !done && !has_offset) {
+        rc = store_root(enc, flags, mids, at, out, size, rnd, ovf, VALUE_FINITE, 0, neg, &v, &pt, &bits);
+        goto finish;
+    }
+    if (!rc && !done) {
+        int square;
+        if ((rc = big_mul(&sq, &v.n, &v.d)) || (rc = big_isqrt(&r, &square, &sq))) goto finish;
+        if (square) {
+            /* the root is r 2**k / d: the value (offset d + s r 2**k) / d */
+            dyad dd, rd; /* read-only views of d and of the signed r 2**k */
+            dyad_view(&dd, &v.d, 0);
+            dyad_view(&rd, &r, v.k);
+            rd.m.neg = neg && r.n;
+            if ((rc = dyad_mul_exact(&t, offset, &dd)) || (rc = dyad_add_exact(&t, &t, &rd))) goto finish;
+            if (!t.m.n) {
+                if (!(rc = floatfmt_encode(&bits, out, VALUE_FINITE, zero_neg, &zero, 0, rnd, ovf))) rc = entry_value(&e, VALUE_FINITE, zero_neg, &zero, 0);
+            } else {
+                bigint mag = big_magnitude(&t.m);
+                if (!(rc = big_shl(&sq, &mag, t.e > 0 ? t.e : 0)) && !(rc = big_shl(&r, &v.d, t.e < 0 ? -t.e : 0)) &&
+                    !(rc = encode_quotient(&bits, out, VALUE_FINITE, t.m.neg, &sq, &r, rnd, ovf)))
+                    rc = entry_ratio(&e, t.m.neg, &sq, &r);
+            }
+            done = 1;
+        }
+    }
+    if (!rc && !done && !(rc = big_set_word(&one, 1, 0))) {
+        int none = 1;
+        for (int64_t p = (out->man_bits + 3 > 130 ? out->man_bits + 3 : 130) + 32; !rc && none; p *= 2) {
+            int64_t u;
+            int exact;
+            if (p > (int64_t)1 << 24) {
+                rc = EXACTREF_INTERNAL; /* an irrational value is decided long before */
+                break;
+            }
+            /* the root in [r, r + 1] 2**(k - u): a negative one in [-(r + 1), -r] */
+            dyad *near = neg ? &hi : &lo, *far = neg ? &lo : &hi;
+            if ((rc = root_floor(&r, &exact, &u, &v, p)) || (rc = dyad_from_big(near, &r, v.k - u)) || (rc = big_add(&sq, &r, &one)) ||
+                (rc = dyad_from_big(far, &sq, v.k - u)))
+                break;
+            if (neg) {
+                lo.m.neg = lo.m.n != 0;
+                hi.m.neg = hi.m.n != 0;
+            }
+            if ((rc = dyad_add_exact(&lo, &lo, offset)) || (rc = dyad_add_exact(&hi, &hi, offset))) break;
+            rc = interval_rounding(&bits, &e, &none, out, rnd, ovf, &lo, &hi);
+        }
+    }
+    if (!rc) {
+        bytes_store(enc + at * size, size, &bits);
+        flags[at] = e.flag;
+        for (int b = 0; b < ENTRY_WIDTH; b++) mids[at * ENTRY_WIDTH + b] = e.mid[b];
+    }
+finish:
+    root_free(&v);
+    dyad_free(&pt);
+    dyad_free(&lo);
+    dyad_free(&hi);
+    dyad_free(&t);
+    for (size_t i = 0; i < sizeof bigs / sizeof *bigs; i++) big_free(bigs[i]);
     return rc;
 }
 
@@ -473,11 +460,11 @@ static int rv_step(rv *t, int high, const floatfmt *compute, int flush, int64_t 
 /* c gains a model value with the sign given: its point, a zero, or an infinity (NaN in a compute
    format without one). */
 static int add_rv(candidates *c, const rv *t, int neg, const floatfmt *compute, int64_t p, work *k) {
-    if (t->kind == RV_NAN) return add_special(c, VALUE_NAN, 0, &k->num, &k->den);
-    if (t->kind == RV_ZERO) return add_special(c, VALUE_FINITE, neg, &k->num, &k->den);
-    if (t->kind == RV_INF) return add_special(c, compute->special == SPECIAL_IEEE ? VALUE_INFINITE : VALUE_NAN, neg, &k->num, &k->den);
+    if (t->kind == RV_NAN) return quotient_add_special(c, VALUE_NAN, 0, &k->num, &k->den);
+    if (t->kind == RV_ZERO) return quotient_add_special(c, VALUE_FINITE, neg, &k->num, &k->den);
+    if (t->kind == RV_INF) return quotient_add_special(c, compute->special == SPECIAL_IEEE ? VALUE_INFINITE : VALUE_NAN, neg, &k->num, &k->den);
     int exact, rc = root_point(&k->pt, &exact, &t->r, p);
-    return rc ? rc : add_dyad(c, &k->pt, neg, &k->num, &k->den);
+    return rc ? rc : quotient_add_dyad(c, &k->pt, neg, &k->num, &k->den);
 }
 
 /* The library function's values of one reading x (proofs/sqrt.md, The model), for the function
@@ -493,7 +480,7 @@ static int reading_values(work *k, int *kind, int *zero, int *neg, int *over, co
     if (*kind != VALUE_FINITE || *zero) return 0;
     int64_t p = (compute->man_bits > out->man_bits ? compute->man_bits : out->man_bits) + 1;
     if ((rc = forward_of(&k->v, &x->v, op == ROOT_RSQRT ? ROOT_SQRT : op)) || (rc = root_point(&k->pt, &exact, &k->v, p))) return rc;
-    return library_values(&k->lowest, &k->highest, over, &k->v, &k->pt, exact, compute, ulps_num, ulps_den);
+    return library_values(&k->lowest, &k->highest, over, root_cmp_of, &k->v, &k->pt, exact, compute, ulps_num, ulps_den);
 }
 
 /* Whether with flush the library function's value may be a zero, after reading_values: its exact value k->v, or
@@ -538,34 +525,6 @@ static int rsqrt_ends(work *k, int *any, int *root_zero, int op, int over, const
     return 0;
 }
 
-/* Lemma 1 for the library function and for one correct rounding, in the compute format. */
-static int boundaries(round_bound *lib, round_bound *half, const floatfmt *compute, int flush, int64_t ulps_num, int64_t ulps_den) {
-    round_to rt;
-    rt.active = 1;
-    rt.rnd = ROUND_NEAREST_EVEN;
-    rt.flush = 0;
-    rt.ulps_num = ulps_num;
-    rt.ulps_den = ulps_den;
-    rt.f = *compute;
-    int rc = lean_of(lib, &rt, flush);
-    rt.ulps_num = 1;
-    rt.ulps_den = 2;
-    return rc ? rc : lean_of(half, &rt, flush);
-}
-
-/* Lemma 1 at a boundary on an interval, joined with the interval itself: the values of a rounding that is made
-   (lean_ivl snaps those to the format's grid) and of one that is left out. */
-static int lean_or_left(ivl *x, const round_bound *b, int64_t w, int *unb) {
-    ivl kept;
-    ivl_init(&kept);
-    int rc = ivl_copy(&kept, x);
-    if (!rc) rc = lean_ivl(x, b, w, unb);
-    if (!rc && dyad_cmp(&kept.lo, &x->lo) < 0) rc = dyad_copy(&x->lo, &kept.lo);
-    if (!rc && dyad_cmp(&kept.hi, &x->hi) > 0) rc = dyad_copy(&x->hi, &kept.hi);
-    ivl_free(&kept);
-    return rc;
-}
-
 /* The interval of the forward before its final rounding over x in [x - r, x + r]
    (proofs/sqrt.md and proofs/rsqrt.md, Uncertain inputs). sqrt: the library square root over the
    interval clipped to [0, inf), with *negative where the input may be below 0 and *none where it
@@ -606,50 +565,6 @@ static int root_range(ivl *q, int *negative, int *none, int op, const dyad *x, c
     return rc;
 }
 
-/* An operand's radius (f64, or none) and marks at element i: *unbounded where nothing bounds the
-   stored value, *possible the non-finite values it may be. */
-static int stored(value *rad, int *unbounded, int *possible, const value *x, const unsigned char *radii, int radii_big, const unsigned char *marks,
-                  size_t i, const partfmt *f64p, int64_t emin, int flush) {
-    rad->kind = VALUE_FINITE;
-    rad->neg = 0;
-    int rc = dyad_set_si(&rad->v, 0, 0);
-    if (!rc && radii && !(rc = part_read(rad, f64p, radii, i, radii_big))) rc = part_radius(rad, x, flush ? &emin : NULL);
-    *possible = marks ? marks[i] : 0;
-    *unbounded = rad->kind != VALUE_FINITE || (*possible & FLAG_ANY);
-    return rc;
-}
-
-/* A square root's output is never below zero: where the final rounding's widening put the lowest
-   output there, it is 0, and the tolerance is measured again from the reference to the two ends. */
-static int clip_at_zero(bigint *tol, bigint *low, const bigint *high, const bigint *ref, const floatfmt *out, const floatfmt *f64) {
-    value lo, hi, r;
-    dyad gap;
-    dyad_init(&lo.v);
-    dyad_init(&hi.v);
-    dyad_init(&r.v);
-    dyad_init(&gap);
-    int rc = quotient_decode_value(&lo, out, low);
-    if (!rc && lo.kind == VALUE_FINITE && lo.v.m.neg && !(rc = quotient_decode_value(&hi, out, high)) && !(rc = quotient_decode_value(&r, out, ref)) &&
-        hi.kind == VALUE_FINITE && r.kind == VALUE_FINITE && !(rc = floatfmt_special(low, out, ENCODING_ZERO, 0)) &&
-        !(rc = sub_dir(&gap, &hi.v, &r.v, INT64_C(1) << 40, 1))) {
-        /* exact: far more bits than either has; the reference is at least 0, so its distance to 0 is itself */
-        const dyad *worst = dyad_cmp(&gap, &r.v) > 0 ? &gap : &r.v;
-        rc = encode_dyad(tol, f64, worst, ROUND_TOWARD_POSITIVE, OVERFLOW_IEEE);
-    }
-    dyad_free(&lo.v);
-    dyad_free(&hi.v);
-    dyad_free(&r.v);
-    dyad_free(&gap);
-    return rc;
-}
-
-/* The flags a non-finite reference adds, and its NaN tolerance. */
-static int own_value(bigint *tol, int *found, const value *ref, const floatfmt *f64) {
-    if (ref->kind == VALUE_FINITE) return 0;
-    *found |= ref->kind == VALUE_NAN ? FLAG_NAN : ref->neg ? FLAG_MINUS_INF : FLAG_PLUS_INF;
-    return floatfmt_special(tol, f64, ENCODING_NAN, 0);
-}
-
 /* The forward's bounds of elements i0 .. i1 - 1 (proofs/sqrt.md, proofs/rsqrt.md): per element the
    tolerance (f64's encoding), the lowest and highest finite output and the flags. rx holds the
    input's radii (f64) or is NULL, mx its marks or NULL; held is the format an integer input is
@@ -676,8 +591,8 @@ int root_bounds(unsigned char *tols, unsigned char *lows, unsigned char *highs, 
     f64p.is_int = 0;
     f64p.f = *f64;
     int64_t p = (compute->man_bits > out->man_bits ? compute->man_bits : out->man_bits) + 1;
-    int rc = held ? boundaries(&hb, &half, held, 0, 1, 2) : 0;
-    if (!rc) rc = boundaries(&lib, &half, compute, flush, ulps_num, ulps_den);
+    int rc = held ? library_boundaries(&hb, &half, held, 0, 1, 2) : 0;
+    if (!rc) rc = library_boundaries(&lib, &half, compute, flush, ulps_num, ulps_den);
     if (!rc) rc = floatfmt_special(&zero_ref, out, ENCODING_ZERO, 0);
     const floatfmt *held_x = px->is_int ? held : NULL;
     int inf_kind = compute->special == SPECIAL_IEEE ? VALUE_INFINITE : VALUE_NAN;
@@ -685,7 +600,7 @@ int root_bounds(unsigned char *tols, unsigned char *lows, unsigned char *highs, 
         size_t at = i - i0;
         int found = 0, unbounded, possible;
         if ((rc = part_read(&vx, px, x, i, x_big)) || (rc = bytes_load(&ref, refs + i * size, size, 0)) ||
-            (rc = quotient_decode_value(&ref_value, out, &ref)) || (rc = stored(&rad, &unbounded, &possible, &vx, rx, rx_big, mx, i, &f64p, part_flush_emin(px, compute->emin), flush)))
+            (rc = quotient_decode_value(&ref_value, out, &ref)) || (rc = stored_radius(&rad, &unbounded, &possible, &vx, rx, rx_big, mx, i, &f64p, part_flush_emin(px, compute->emin), flush)))
             break;
         int uncertain = !unbounded && (rad.v.m.n || possible);
         /* rsqrt turns a stored infinity into a zero, so a stored value that may not be finite bounds nothing there */
@@ -708,34 +623,34 @@ int root_bounds(unsigned char *tols, unsigned char *lows, unsigned char *highs, 
                 int kind, zero, neg, over, root_zero;
                 if ((rc = reading_values(k, &kind, &zero, &neg, &over, &reads[s], op, compute, out, ulps_num, ulps_den))) break;
                 if (kind != VALUE_FINITE || zero) {
-                    rc = add_special(&k->c, kind, neg, &k->num, &k->den);
+                    rc = quotient_add_special(&k->c, kind, neg, &k->num, &k->den);
                     continue;
                 }
                 if (op != ROOT_SQRT) {
                     /* rsqrt: the two ends before the final rounding */
                     if ((rc = rsqrt_ends(k, &any, &root_zero, op, over, compute, flush, p)) || any) break;
                     if ((rc = add_rv(&k->c, &k->q[0], 0, compute, p, k)) || (rc = add_rv(&k->c, &k->q[1], 0, compute, p, k))) break;
-                    if (root_zero) rc = add_special(&k->c, inf_kind, 0, &k->num, &k->den);
+                    if (root_zero) rc = quotient_add_special(&k->c, inf_kind, 0, &k->num, &k->den);
                     continue;
                 }
                 /* sqrt: the root itself (the rounding left out), and the library's lowest and highest values */
-                if ((rc = add_dyad(&k->c, &k->pt, 0, &k->num, &k->den))) break;
+                if ((rc = quotient_add_dyad(&k->c, &k->pt, 0, &k->num, &k->den))) break;
                 for (int e = 0; !rc && e < 2; e++) {
                     const value *end = e ? &k->highest : &k->lowest;
                     if (end->kind != VALUE_FINITE) {
                         over = 1;
                     } else if (dyad_sign(&end->v) >= 0) {
-                        rc = add_dyad(&k->c, &end->v, 0, &k->num, &k->den);
+                        rc = quotient_add_dyad(&k->c, &end->v, 0, &k->num, &k->den);
                     } else {
-                        rc = add_special(&k->c, VALUE_FINITE, 0, &k->num, &k->den);
+                        rc = quotient_add_special(&k->c, VALUE_FINITE, 0, &k->num, &k->den);
                     }
                 }
                 if (!rc && flush) {
                     /* a root below the smallest normal number, or a library value that is, may be a zero */
                     int flushed;
-                    if (!(rc = library_flushed(&flushed, k, compute)) && flushed) rc = add_special(&k->c, VALUE_FINITE, 0, &k->num, &k->den);
+                    if (!(rc = library_flushed(&flushed, k, compute)) && flushed) rc = quotient_add_special(&k->c, VALUE_FINITE, 0, &k->num, &k->den);
                 }
-                if (!rc && over) rc = add_special(&k->c, inf_kind, 0, &k->num, &k->den);
+                if (!rc && over) rc = quotient_add_special(&k->c, inf_kind, 0, &k->num, &k->den);
             }
             if (rc) break;
             if (any) {
@@ -743,7 +658,7 @@ int root_bounds(unsigned char *tols, unsigned char *lows, unsigned char *highs, 
             } else {
                 rc = candidate_bounds(&tol, &low, &high, &found, out, f64, rnd, ovf, flush, compute->emin, k->c.n, k->c.kinds, k->c.negs, k->c.nums, k->c.dens,
                                       ref_value.kind == VALUE_FINITE ? &ref : &zero_ref);
-                if (!rc) rc = own_value(&tol, &found, &ref_value, f64);
+                if (!rc) rc = nonfinite_reference(&tol, &found, &ref_value, f64);
             }
         }
         if (rc) break;
@@ -762,34 +677,6 @@ int root_bounds(unsigned char *tols, unsigned char *lows, unsigned char *highs, 
     return rc;
 }
 
-/* x read as the normal answer reads it: an integer converted to the format held, and with flush
-   a value below its read threshold (part_flush_emin) read as a zero of its sign. */
-static int normal_reading(value *x, const partfmt *px, const floatfmt *held, const floatfmt *compute, int flush, bigint *bits) {
-    int rc = 0;
-    if (held && px->is_int && x->v.m.n && !(rc = encode_dyad(bits, held, &x->v, ROUND_NEAREST_EVEN, OVERFLOW_NAN))) rc = quotient_decode_value(x, held, bits);
-    if (!rc) rc = value_flush(x, flush, part_flush_emin(px, compute->emin));
-    return rc;
-}
-
-/* r = the special value of the kind and sign given, in the compute format */
-static int normal_special(value *r, int kind, int neg, const floatfmt *compute, bigint *bits) {
-    bigint none;
-    big_init(&none);
-    int rc = floatfmt_encode(bits, compute, kind, neg, &none, 0, ROUND_NEAREST_EVEN, OVERFLOW_NAN);
-    if (!rc) rc = quotient_decode_value(r, compute, bits);
-    big_free(&none);
-    return rc;
-}
-
-/* r = x rounded to the compute format to nearest even, with flush a subnormal result a zero */
-static int normal_round(value *r, const dyad *x, const floatfmt *compute, int flush, bigint *bits) {
-    int rc = encode_dyad(bits, compute, x, ROUND_NEAREST_EVEN, OVERFLOW_NAN);
-    if (!rc) rc = quotient_decode_value(r, compute, bits);
-    /* R3: the value before the rounding is below 2**emin */
-    if (!rc && flush && r->kind == VALUE_FINITE && r->v.m.n && x->m.n && flush_below(top_bit(x), compute->emin)) rc = dyad_set_si(&r->v, 0, 0);
-    return rc;
-}
-
 /* r = fl(sqrt(x)) in the compute format, to nearest even. */
 static int normal_root(value *r, const value *x, const floatfmt *compute, int flush, root *v, dyad *pt, bigint *bits) {
     int zero, neg, exact, kind = root_special(&zero, &neg, x, ROOT_SQRT), rc;
@@ -799,7 +686,7 @@ static int normal_root(value *r, const value *x, const floatfmt *compute, int fl
 }
 
 /* r = fl(a / b) in the compute format by IEEE 754's rules, to nearest even. */
-static int normal_quotient(value *r, const value *a, const value *b, const floatfmt *compute, int flush, bigint *num, bigint *den, bigint *bits) {
+int normal_quotient(value *r, const value *a, const value *b, const floatfmt *compute, int flush, bigint *num, bigint *den, bigint *bits) {
     int kind, neg, rc = exact_quotient(&kind, &neg, num, den, a, b);
     if (!rc) rc = encode_quotient(bits, compute, kind, neg, num, den, ROUND_NEAREST_EVEN, OVERFLOW_NAN);
     if (!rc) rc = quotient_decode_value(r, compute, bits);
@@ -811,7 +698,7 @@ static int normal_quotient(value *r, const value *a, const value *b, const float
 }
 
 /* r = fl(a b) in the compute format by IEEE 754's rules, to nearest even; r is neither a nor b. */
-static int normal_product(value *r, const value *a, const value *b, const floatfmt *compute, int flush, bigint *bits) {
+int normal_product(value *r, const value *a, const value *b, const floatfmt *compute, int flush, bigint *bits) {
     int a_zero = a->kind == VALUE_FINITE && !a->v.m.n, b_zero = b->kind == VALUE_FINITE && !b->v.m.n, neg = a->neg != b->neg, rc;
     if (a->kind == VALUE_NAN || b->kind == VALUE_NAN || ((a->kind == VALUE_INFINITE || b->kind == VALUE_INFINITE) && (a_zero || b_zero)))
         return normal_special(r, VALUE_NAN, 0, compute, bits);
@@ -973,9 +860,9 @@ static int add_chains(work *k, const value *g, int root_zero, const floatfmt *co
     if (rc) return rc;
     /* the least H with the greatest cube, and the greatest H with the least cube */
     if ((h_kind[0] == RV_ZERO && (cube_kind[1] == RV_INF || root_zero)) || (h_kind[1] == RV_INF && cube_kind[0] == RV_ZERO))
-        rc = add_special(&k->c, VALUE_NAN, 0, &k->num, &k->den);
+        rc = quotient_add_special(&k->c, VALUE_NAN, 0, &k->num, &k->den);
     if (!rc && root_zero && h_kind[1] != RV_ZERO)
-        rc = add_special(&k->c, compute->special == SPECIAL_IEEE ? VALUE_INFINITE : VALUE_NAN, !g->neg, &k->num, &k->den);
+        rc = quotient_add_special(&k->c, compute->special == SPECIAL_IEEE ? VALUE_INFINITE : VALUE_NAN, !g->neg, &k->num, &k->den);
     return rc;
 }
 
@@ -1009,14 +896,14 @@ int root_backward_bounds(unsigned char *tols, unsigned char *lows, unsigned char
     f64p.is_int = 0;
     f64p.f = *f64;
     int64_t p = (compute->man_bits > out->man_bits ? compute->man_bits : out->man_bits) + 1;
-    int rc = boundaries(&lib, &half, compute, flush, ulps_num, ulps_den);
+    int rc = library_boundaries(&lib, &half, compute, flush, ulps_num, ulps_den);
     if (!rc) rc = floatfmt_special(&zero_ref, out, ENCODING_ZERO, 0);
     for (size_t i = i0; !rc && i < i1; i++) {
         size_t at = i - i0;
         int found = 0, ug, ux, pg_flags, px_flags;
         if ((rc = part_read(&vg, pg, g, i, g_big)) || (rc = part_read(&vx, px, x, i, x_big)) || (rc = bytes_load(&ref, refs + i * size, size, 0)) ||
-            (rc = quotient_decode_value(&ref_value, out, &ref)) || (rc = stored(&radg, &ug, &pg_flags, &vg, rg, rg_big, mg, i, &f64p, part_flush_emin(pg, compute->emin), flush)) ||
-            (rc = stored(&radx, &ux, &px_flags, &vx, rx, rx_big, mx, i, &f64p, part_flush_emin(px, compute->emin), flush)))
+            (rc = quotient_decode_value(&ref_value, out, &ref)) || (rc = stored_radius(&radg, &ug, &pg_flags, &vg, rg, rg_big, mg, i, &f64p, part_flush_emin(pg, compute->emin), flush)) ||
+            (rc = stored_radius(&radx, &ux, &px_flags, &vx, rx, rx_big, mx, i, &f64p, part_flush_emin(px, compute->emin), flush)))
             break;
         int uncertain = radg.v.m.n || radx.v.m.n;
         if (ug || ux || pg_flags || px_flags || (uncertain && (vg.kind != VALUE_FINITE || vx.kind != VALUE_FINITE))) {
@@ -1053,7 +940,7 @@ int root_backward_bounds(unsigned char *tols, unsigned char *lows, unsigned char
                 break;
             for (int a = 0; !rc && !any && a < ng; a++) {
                 for (int b = 0; !rc && !any && b < nx; b++) {
-                    int kind, zero, root_neg, over, out_kind, neg, exact, root_zero;
+                    int kind, zero, root_neg, over, out_kind, neg = 0, exact, root_zero;
                     if ((rc = reading_values(k, &kind, &zero, &root_neg, &over, &readx[b], op, compute, out, ulps_num, ulps_den))) break;
                     int plain = kind == VALUE_FINITE && !zero;
                     if (op != ROOT_SQRT && plain && readg[a].kind != VALUE_NAN) {
@@ -1063,11 +950,11 @@ int root_backward_bounds(unsigned char *tols, unsigned char *lows, unsigned char
                         continue;
                     }
                     if (gradient_is_special(&out_kind, &neg, &readg[a], kind, zero, root_neg, op)) {
-                        if ((rc = add_special(&k->c, out_kind, neg, &k->num, &k->den))) break;
+                        if ((rc = quotient_add_special(&k->c, out_kind, neg, &k->num, &k->den))) break;
                         if (op != ROOT_SQRT && kind == VALUE_INFINITE && readg[a].kind == VALUE_FINITE && readg[a].v.m.n) {
                             /* an infinite result's cube times an H = fl(-0.5 g) that may be a zero */
                             if ((rc = half_step(k, &readg[a], 0, compute, flush, p))) break;
-                            if (k->b.kind == RV_ZERO) rc = add_special(&k->c, VALUE_NAN, 0, &k->num, &k->den);
+                            if (k->b.kind == RV_ZERO) rc = quotient_add_special(&k->c, VALUE_NAN, 0, &k->num, &k->den);
                         } else if (op == ROOT_SQRT && plain) {
                             /* g a zero or an infinity over a library root that may be a zero (0 / 0) or past the largest value */
                             int flushed = 0;
@@ -1076,7 +963,7 @@ int root_backward_bounds(unsigned char *tols, unsigned char *lows, unsigned char
                                 break;
                             }
                             if (flush && (rc = library_flushed(&flushed, k, compute))) break;
-                            if (flushed && readg[a].kind == VALUE_FINITE) rc = add_special(&k->c, VALUE_NAN, 0, &k->num, &k->den);
+                            if (flushed && readg[a].kind == VALUE_FINITE) rc = quotient_add_special(&k->c, VALUE_NAN, 0, &k->num, &k->den);
                         }
                         continue;
                     }
@@ -1087,7 +974,7 @@ int root_backward_bounds(unsigned char *tols, unsigned char *lows, unsigned char
                     }
                     /* the root left unrounded: the reference's value, exact or rounded to the compute format */
                     if ((rc = root_gradient(&gv, &readg[a].v, &readx[b].v, op)) || (rc = root_point(&gpt, &exact, &gv, p)) ||
-                        (rc = add_dyad(&k->c, &gpt, 0, &k->num, &k->den)))
+                        (rc = quotient_add_dyad(&k->c, &gpt, 0, &k->num, &k->den)))
                         break;
                     bigint mag = big_magnitude(&k->c.nums[k->c.n - 1]);
                     if ((rc = big_copy(&k->num, &mag)) || (rc = big_copy(&k->den, &k->c.dens[k->c.n - 1])) ||
@@ -1100,7 +987,7 @@ int root_backward_bounds(unsigned char *tols, unsigned char *lows, unsigned char
                     /* with flush, a library root that may be a zero: the table's value at +0 */
                     if (flush) {
                         int flushed;
-                        if (!(rc = library_flushed(&flushed, k, compute)) && flushed) rc = add_special(&k->c, VALUE_INFINITE, readg[a].neg, &k->num, &k->den);
+                        if (!(rc = library_flushed(&flushed, k, compute)) && flushed) rc = quotient_add_special(&k->c, VALUE_INFINITE, readg[a].neg, &k->num, &k->den);
                     }
                 }
             }
@@ -1110,7 +997,7 @@ int root_backward_bounds(unsigned char *tols, unsigned char *lows, unsigned char
             } else {
                 rc = candidate_bounds(&tol, &low, &high, &found, out, f64, rnd, ovf, flush, compute->emin, k->c.n, k->c.kinds, k->c.negs, k->c.nums, k->c.dens,
                                       ref_value.kind == VALUE_FINITE ? &ref : &zero_ref);
-                if (!rc) rc = own_value(&tol, &found, &ref_value, f64);
+                if (!rc) rc = nonfinite_reference(&tol, &found, &ref_value, f64);
             }
         }
         if (rc) break;
@@ -1300,7 +1187,7 @@ static int store_nested(unsigned char *enc, unsigned char *flags, unsigned char 
     dyad_init(&lo);
     dyad_init(&hi);
     entry e;
-    int64_t k;
+    int64_t k = 0;
     int exact, zero, wide, rc = nested_floor(&r, &exact, &zero, &k, v, ENTRY_BITS + 2);
     if (!rc && zero) rc = EXACTREF_INTERNAL;
     if (!rc && !(rc = big_set_word(&one, 1, 0)) && !(rc = dyad_from_big(&lo, &r, k))) {
@@ -1638,7 +1525,7 @@ int complex_root_backward_reference(unsigned char *enc, unsigned char *flags, un
             /* with s = sgn(b): for a >= 0 the parts are q1 L - s q2 S and q2 L + s q1 S; for a < 0, -s q2 L + q1 S and
                s q1 L + q2 S; rsqrt's are these negated */
             const dyad *xs = &q[part != z.a_neg], *ys = &q[part == z.a_neg];
-            int x_flip = z.a_neg && z.b_neg == part, y_flip = !z.a_neg && z.b_neg == part, sign;
+            int x_flip = z.a_neg && z.b_neg == part, y_flip = !z.a_neg && z.b_neg == part, sign = 0;
             if (op != ROOT_SQRT) {
                 x_flip = !x_flip;
                 y_flip = !y_flip;
@@ -2209,7 +2096,7 @@ int complex_root_bounds(unsigned char *tols, unsigned char *lows, unsigned char 
                 if ((rc = big_set_word(&num, 0, 0)) ||
                     (rc = candidate_bounds(&tol, &low, &high, &found, out, f64, rnd, ovf, flush, compute->emin, 1, &kinds[s], &negs[s], &num, &den,
                                            ref_value.kind == VALUE_FINITE ? &ref : &zero_ref)) ||
-                    (rc = own_value(&tol, &found, &ref_value, f64)))
+                    (rc = nonfinite_reference(&tol, &found, &ref_value, f64)))
                     break;
                 /* sqrt(-inf + i NaN): the libraries give the infinity the NaN's sign bit */
                 if (s && op != ROOT_RSQRT && kinds[1] == VALUE_INFINITE && z[1].kind == VALUE_NAN) found |= FLAG_PLUS_INF | FLAG_MINUS_INF;

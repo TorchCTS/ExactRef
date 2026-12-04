@@ -50,7 +50,12 @@ _TILE = 1 << 21  # gathered window elements per product call
 
 
 def _ints(value, d: int, what: str, least: int) -> tuple:
-    found = (value,) * d if isinstance(value, int) and not isinstance(value, bool) else tuple(value)
+    if isinstance(value, int) and not isinstance(value, bool):
+        found = (value,) * d
+    elif isinstance(value, (tuple, list)):
+        found = tuple(value)
+    else:
+        raise TypeError(f"{what} must be an int or {d} ints, got {value!r}")
     if len(found) != d or any(isinstance(v, bool) or not isinstance(v, int) for v in found):
         raise TypeError(f"{what} must be an int or {d} ints, got {value!r}")
     if any(v < least for v in found):
@@ -239,7 +244,7 @@ def _contraction(op: str, name: str, tiles, rows_from: Operand, zero_at: int, co
             if not other:
                 other.extend(run(True)[0])
             second = [r._bounds_of(compute, ulps, flush, standard, workers) for r in other]
-            found = [_widest(r._single(), [a, b]) for r, a, b in zip(first, found, second)]
+            found = [_widest(r._single(), [a, b], workers) for r, a, b in zip(first, found, second)]
         return found
 
     return assembled(op, name, first, placed, shape, out, "correctly_rounded", backward, bounds_of)

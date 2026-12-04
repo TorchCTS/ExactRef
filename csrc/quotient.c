@@ -546,57 +546,65 @@ static int exact_sizes(dyad *nn, dyad *mm, dyad *p, const value *z, dyad *t /* t
     return dyad_add_exact(p, &t[0], &t[1]);
 }
 
-/* The complex reference of elements i0 .. i1 - 1: per part the encoding (size bytes) and the exact
-   entry's flag and midpoint. Where every part is finite and neither part of the quotient is zero,
-   the parts are (a c + b d) / (c c + d d) and (b c - a d) / (c c + d d) directly; elsewhere Smith's
-   formulas give the special value or the zero's sign. */
-int complex_quotient_reference(unsigned char *enc, unsigned char *flags, unsigned char *mids, const partfmt *px, const unsigned char *x, int x_big,
-                               const partfmt *py, const unsigned char *y, int y_big, size_t i0, size_t i1, const floatfmt *out, size_t size,
-                               int rnd, int ovf) {
-    value z[4];
+/* The exact quotient (a + b i) / (c + d i) of the four parts z, rounded and stored with its entries at element `at`
+   of a two-parts-per-element output. Where every part is finite and neither part of the quotient is zero, the parts
+   are (a c + b d) / (c c + d d) and (b c - a d) / (c c + d d) directly; elsewhere Smith's formulas give the special
+   value or the zero's sign. */
+int complex_quotient_store(unsigned char *enc, unsigned char *flags, unsigned char *mids, size_t at, const value *z, const floatfmt *out, size_t size,
+                           int rnd, int ovf) {
     xval k[SM_COUNT];
     dyad d[6];
     bigint num, den, bits, zero;
-    for (int s = 0; s < 4; s++) dyad_init(&z[s].v);
     for (int s = 0; s < SM_COUNT; s++) rat_init(&k[s].q);
     for (int s = 0; s < 6; s++) dyad_init(&d[s]);
     big_init(&num);
     big_init(&den);
     big_init(&bits);
     big_init(&zero);
-    int rc = 0;
-    for (size_t i = i0; !rc && i < i1; i++) {
-        if ((rc = read_parts(z, px, x, x_big, py, y, y_big, i))) break;
-        int direct = all_finite(z) && !(rc = exact_sizes(&d[0], &d[1], &d[2], z, d + 3)) && d[0].m.n && d[1].m.n, zero_rule;
-        if (rc || (!direct && (rc = smith(k, &zero_rule, z, NULL, 0, NULL)))) break;
-        for (int part = 0; !rc && part < 2; part++) {
-            int kind = VALUE_FINITE, neg;
-            entry e;
-            if (direct) {
-                neg = d[part].m.neg;
-                rc = dyad_fraction(&num, &den, &d[part], &d[2]);
-            } else {
-                const xval *v = &k[SM_RE + part];
-                bigint mag = big_magnitude(&v->q.num);
-                kind = v->kind;
-                neg = v->neg;
-                if (!(rc = big_copy(&num, &mag))) rc = big_copy(&den, &v->q.den);
-            }
-            if (rc || (rc = encode_quotient(&bits, out, kind, neg, &num, &den, rnd, ovf))) break;
-            if ((rc = kind == VALUE_FINITE ? entry_ratio(&e, neg, &num, &den) : entry_value(&e, kind, neg, &zero, 0))) break;
-            size_t at = 2 * (i - i0) + (size_t)part;
-            bytes_store(enc + at * size, size, &bits);
-            flags[at] = e.flag;
-            for (int b = 0; b < ENTRY_WIDTH; b++) mids[at * ENTRY_WIDTH + b] = e.mid[b];
+    int rc = 0, zero_rule;
+    int direct = all_finite(z) && !(rc = exact_sizes(&d[0], &d[1], &d[2], z, d + 3)) && d[0].m.n && d[1].m.n;
+    if (!rc && !direct) rc = smith(k, &zero_rule, z, NULL, 0, NULL);
+    for (int part = 0; !rc && part < 2; part++) {
+        int kind = VALUE_FINITE, neg;
+        entry e;
+        if (direct) {
+            neg = d[part].m.neg;
+            rc = dyad_fraction(&num, &den, &d[part], &d[2]);
+        } else {
+            const xval *v = &k[SM_RE + part];
+            bigint mag = big_magnitude(&v->q.num);
+            kind = v->kind;
+            neg = v->neg;
+            if (!(rc = big_copy(&num, &mag))) rc = big_copy(&den, &v->q.den);
         }
+        if (rc || (rc = encode_quotient(&bits, out, kind, neg, &num, &den, rnd, ovf))) break;
+        if ((rc = kind == VALUE_FINITE ? entry_ratio(&e, neg, &num, &den) : entry_value(&e, kind, neg, &zero, 0))) break;
+        size_t spot = 2 * at + (size_t)part;
+        bytes_store(enc + spot * size, size, &bits);
+        flags[spot] = e.flag;
+        for (int b = 0; b < ENTRY_WIDTH; b++) mids[spot * ENTRY_WIDTH + b] = e.mid[b];
     }
-    for (int s = 0; s < 4; s++) dyad_free(&z[s].v);
     for (int s = 0; s < SM_COUNT; s++) rat_free(&k[s].q);
     for (int s = 0; s < 6; s++) dyad_free(&d[s]);
     big_free(&num);
     big_free(&den);
     big_free(&bits);
     big_free(&zero);
+    return rc;
+}
+
+/* The complex reference of elements i0 .. i1 - 1: per part the encoding (size bytes) and the exact
+   entry's flag and midpoint (complex_quotient_store). */
+int complex_quotient_reference(unsigned char *enc, unsigned char *flags, unsigned char *mids, const partfmt *px, const unsigned char *x, int x_big,
+                               const partfmt *py, const unsigned char *y, int y_big, size_t i0, size_t i1, const floatfmt *out, size_t size,
+                               int rnd, int ovf) {
+    value z[4];
+    for (int s = 0; s < 4; s++) dyad_init(&z[s].v);
+    int rc = 0;
+    for (size_t i = i0; !rc && i < i1; i++) {
+        if (!(rc = read_parts(z, px, x, x_big, py, y, y_big, i))) rc = complex_quotient_store(enc, flags, mids, i - i0, z, out, size, rnd, ovf);
+    }
+    for (int s = 0; s < 4; s++) dyad_free(&z[s].v);
     return rc;
 }
 
@@ -1258,5 +1266,47 @@ int smith_normal_parts(unsigned char *enc, const value *z, const floatfmt *compu
     }
     for (int s = 0; s < SM_COUNT; s++) rat_free(&k[s].q);
     big_free(&bits);
+    return rc;
+}
+
+/* c gains a dyadic value, with the sign flipped for flip */
+int quotient_add_dyad(candidates *c, const dyad *x, int flip, bigint *num, bigint *den) {
+    bigint mag = big_magnitude(&x->m);
+    int rc = big_shl(num, &mag, x->e > 0 ? x->e : 0);
+    if (!rc && !(rc = big_set_word(den, 1, 0))) rc = big_shl(den, den, x->e < 0 ? -x->e : 0);
+    return rc ? rc : quotient_add_candidate(c, VALUE_FINITE, (x->m.neg != 0) != (flip != 0), num, den);
+}
+
+int quotient_add_special(candidates *c, int kind, int neg, bigint *num, bigint *den) {
+    int rc = big_set_word(num, 0, 0);
+    if (!rc) rc = big_set_word(den, 1, 0);
+    return rc ? rc : quotient_add_candidate(c, kind, neg, num, den);
+}
+
+/* x read as the normal answer reads it: an integer converted to the format held, and with flush
+   a value below its read threshold (part_flush_emin) read as a zero of its sign. */
+int normal_reading(value *x, const partfmt *px, const floatfmt *held, const floatfmt *compute, int flush, bigint *bits) {
+    int rc = 0;
+    if (held && px->is_int && x->v.m.n && !(rc = encode_dyad(bits, held, &x->v, ROUND_NEAREST_EVEN, OVERFLOW_NAN))) rc = quotient_decode_value(x, held, bits);
+    if (!rc) rc = value_flush(x, flush, part_flush_emin(px, compute->emin));
+    return rc;
+}
+
+/* r = the special value of the kind and sign given, in the compute format */
+int normal_special(value *r, int kind, int neg, const floatfmt *compute, bigint *bits) {
+    bigint none;
+    big_init(&none);
+    int rc = floatfmt_encode(bits, compute, kind, neg, &none, 0, ROUND_NEAREST_EVEN, OVERFLOW_NAN);
+    if (!rc) rc = quotient_decode_value(r, compute, bits);
+    big_free(&none);
+    return rc;
+}
+
+/* r = x rounded to the compute format to nearest even, with flush a subnormal result a zero */
+int normal_round(value *r, const dyad *x, const floatfmt *compute, int flush, bigint *bits) {
+    int rc = encode_dyad(bits, compute, x, ROUND_NEAREST_EVEN, OVERFLOW_NAN);
+    if (!rc) rc = quotient_decode_value(r, compute, bits);
+    /* R3: the value before the rounding is below 2**emin */
+    if (!rc && flush && r->kind == VALUE_FINITE && r->v.m.n && x->m.n && flush_below(top_bit(x), compute->emin)) rc = dyad_set_si(&r->v, 0, 0);
     return rc;
 }

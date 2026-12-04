@@ -398,6 +398,23 @@ void femu_add_exact(fvalue *r, const femu *x, const fvalue *a, const fvalue *b) 
 }
 
 /* r = the nonzero exact sum s rounded once, through formats.c. */
+/* r = fl(a b + c): a fused multiply-add of values of the format, the exact product added to c and rounded once;
+   IEEE's rules where a value is not finite, and the zero rules where the product is 0. */
+void femu_fma(fvalue *r, const femu *x, const fvalue *a, const fvalue *b, const fvalue *c) {
+    fterm t;
+    femu_mul(&t.v, x, a, b); /* the product's kind and sign by IEEE's rules */
+    t.hi = t.lo = 0;
+    t.e = 0;
+    if (a->kind == VALUE_FINITE && b->kind == VALUE_FINITE) {
+        /* the exact product is finite even where its rounding overflows */
+        t.v.kind = VALUE_FINITE;
+        t.v.neg = a->neg != b->neg;
+        t.lo = word_mul(&t.hi, a->sig, b->sig);
+        t.e = (t.hi | t.lo) ? a->e + b->e : 0;
+    }
+    term_add(r, x, c, &t);
+}
+
 static int round_exact(fvalue *r, const femu *x, const floatfmt *f, const dyad *s) {
     bigint bits, sig, mag = s->m; /* a read-only view of the magnitude */
     mag.neg = 0;

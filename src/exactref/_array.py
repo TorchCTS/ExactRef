@@ -15,7 +15,7 @@ from collections.abc import Sequence
 from typing import TypeVar
 
 from . import _native
-from .formats import BoolFormat, ComplexFormat, FloatFormat, Format, IntFormat, conjugated, flip_imaginary_signs, get_format
+from .formats import BoolFormat, ComplexFormat, FloatFormat, Format, IntFormat, flip_imaginary_signs, get_format
 from .values import ComplexValue, FloatValue
 
 
@@ -435,17 +435,13 @@ def take_elements(array: Array, positions: Sequence[int], shape, conjugate: bool
     dtype = array.dtype
     if positions == range(array.size) and array.byteorder == "little" and not (conjugate and dtype.kind == "complex"):
         return Array(dtype, shape, array.buffer)  # every element in order: the same bytes
-    width = next(w for w in (8, 4, 2, 1) if dtype.itemsize % w == 0)
-    if array.byteorder != "little" or width not in _TYPECODES:
-        encodings = conjugated(array.encodings(), dtype) if conjugate else array.encodings()
-        return Array.from_encodings(dtype, shape, [encodings[p] for p in positions])
-    words = dtype.itemsize // width
-    flat = memoryview(array.buffer).cast(_TYPECODES[width])
-    index = positions if words == 1 else [p * words + i for p in positions for i in range(words)]
-    if len(index) > 1:
-        data = _pyarray(_TYPECODES[width], operator.itemgetter(*index)(flat)).tobytes()
-    else:
-        data = _pyarray(_TYPECODES[width], [flat[i] for i in index]).tobytes()
+    data = _native.take_records(bytes(array.buffer), dtype.itemsize, positions)
+    if array.byteorder != "little":
+        # each part's bytes reversed: its encoding little-endian
+        part, swapped = dtype.itemsize // dtype.components, bytearray(len(data))
+        for b in range(part):
+            swapped[b::part] = data[part - 1 - b :: part]
+        data = bytes(swapped)
     if conjugate and dtype.kind == "complex":
         flipped = bytearray(data)
         flip_imaginary_signs(flipped, dtype.itemsize)

@@ -7,7 +7,7 @@ from collections.abc import Sequence
 from fractions import Fraction
 
 from .. import _native
-from .._array import Array, as_parts_layout, interleave_elements, row_major_strides, take_elements
+from .._array import Array, as_parts_layout, interleave_elements, take_elements
 from ..convert import asarray
 from ..formats import (
     ComplexFormat,
@@ -30,7 +30,7 @@ from ..formats import (
 from ..result import Bounds, BoundsCallback, NormalCallback, Result, exact_bounds
 from ..values import ComplexValue, FloatValue
 from ._rounding import compute_format
-from ._shapes import broadcast_index, iter_indices
+from ._shapes import broadcast_positions
 
 
 class Operand:
@@ -67,18 +67,44 @@ class Operand:
         if found is None:
             return None
         radius = found.tolerance
-        return radius if any(radius.buffer) else None
+        data = radius.buffer
+        return radius if data.count(0) != len(data) else None
 
-    def marks(self, compute, ulps, flush: bool, standard: str, workers=None) -> list | None:
-        """Per part, the non-finite values a stored value may be, and where it may be any
-        finite value though the reference is not finite (``Bounds.marks``); None when
+    def marks(self, compute, ulps, flush: bool, standard: str, workers=None) -> bytes | None:
+        """Per part, a byte of the non-finite values a stored value may be, and where it may be
+        any finite value though the reference is not finite (``Bounds.marks``); None when
         there are none."""
         found = self.bounds(compute, ulps, flush, standard, workers)
-        return None if found is None else found.marks(self.array)
+        return None if found is None else found.marks(self.array, workers)
 
     def normal(self, compute, flush: bool, workers=None) -> Array:
         """The values normal accumulation stores: the earlier result's ``normal()``."""
         return self.array if self._normal is None else self._normal(compute, flush, workers)
+
+    def settled(self, compute, ulps, flush: bool, standard: str, workers=None) -> Operand:
+        """This operand with its bounds for these arguments computed once now, on ``workers``, for callers that take
+        many parts of it; other arguments' bounds are this operand's own."""
+        if self._bounds is None:
+            return self
+        key = (compute, ulps, flush, standard)
+        found, own = self.bounds(*key, workers), self.bounds
+
+        def bounds(compute, ulps, flush, standard, workers=None):
+            return found if (compute, ulps, flush, standard) == key else own(compute, ulps, flush, standard, workers)
+
+        return Operand(self.array, bounds, self._normal, self._earlier, self.held)
+
+    def settled_normal(self, compute, flush: bool, workers=None) -> Operand:
+        """This operand with its normal values for ``compute`` and ``flush`` computed once now, on ``workers``; other
+        arguments' are this operand's own."""
+        if self._normal is None:
+            return self
+        found, own = self.normal(compute, flush, workers), self.normal
+
+        def normal(c, f, workers=None):
+            return found if (c, f) == (compute, flush) else own(c, f, workers)
+
+        return Operand(self.array, self._bounds, normal, self._earlier, self.held)
 
     def take(self, positions: Sequence[int], shape: tuple, conjugate: bool = False) -> Operand:
         """The elements at row-major ``positions`` (complex conjugates with ``conjugate``)
@@ -197,11 +223,7 @@ def broadcast_to(x: Operand, shape: tuple) -> Operand:
     """``x`` broadcast to ``shape`` (NumPy rules)."""
     if x.array.shape == shape:
         return x
-    if x.array.size == 1:  # a scalar or a one-element array: every position is its element's
-        return x.take([0] * math.prod(shape), shape)
-    strides = row_major_strides(x.array.shape)
-    positions = [sum(i * s for i, s in zip(broadcast_index(index, x.array.shape), strides)) for index in iter_indices(shape)]
-    return x.take(positions, shape)
+    return x.take(broadcast_positions(shape, x.array.shape), shape)
 
 
 def stacked(operands: list, shape: tuple) -> Operand:

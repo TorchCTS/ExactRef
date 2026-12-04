@@ -833,6 +833,44 @@ int exp_clamped(dyad *r, const dyad *x, int64_t p, int up) {
     return exp_end(r, x, p, up);
 }
 
+/* Lemma J: lo <= exp(x) - 1 <= hi for a dyadic x != 0 with |x| < 2**62, each end of at most p + 16 bits. Below 1/2 in
+   magnitude it is the series x + x**2 / 2 + ... of a = |x|, every term rounded down for the lower sum and up for the
+   upper one, through the first term below 2**-(p + 2) a, and one more such term for the rest; for x < 0,
+   -A / (1 + A) with A = exp(a) - 1. From 1/2 it is Lemma X's ends less 1. */
+int expm1_bounds(dyad *lo, dyad *hi, const dyad *x, int64_t p) {
+    int64_t w = p + 16;
+    dyad a, one, k, tl, th, sl, sh, t, u;
+    dyad *all[] = {&a, &one, &k, &tl, &th, &sl, &sh, &t, &u};
+    for (size_t i = 0; i < sizeof all / sizeof *all; i++) dyad_init(all[i]);
+    int negative = dyad_sign(x) < 0, rc = dyad_abs(&a, x);
+    if (!rc) rc = dyad_set_si(&one, 1, 0);
+    if (!rc && top_bit(&a) < -1) {
+        if (!(rc = dyad_copy(&tl, &a)) && !(rc = dyad_copy(&th, &a)) && !(rc = dyad_copy(&sl, &a))) rc = dyad_copy(&sh, &a);
+        for (int64_t n = 2; !rc; n++) {
+            if ((rc = dyad_set_si(&k, n, 0)) || (rc = dyad_mul(&t, &tl, &a, w, 0)) || (rc = dyad_div(&tl, &t, &k, w, 0)) ||
+                (rc = dyad_mul(&t, &th, &a, w, 1)) || (rc = dyad_div(&th, &t, &k, w, 1)) || (rc = dyad_add(&sl, &sl, &tl, w, 0)) ||
+                (rc = dyad_add(&sh, &sh, &th, w, 1)))
+                break;
+            if (top_bit(&th) < top_bit(&a) - p - 2) break;
+        }
+        /* the terms after the last fall by more than 4 each time: their sum is below it */
+        if (!rc) rc = dyad_add(&sh, &sh, &th, w, 1);
+        if (!rc && !negative) {
+            if (!(rc = dyad_copy(lo, &sl))) rc = dyad_copy(hi, &sh);
+        } else if (!rc) {
+            /* A / (1 + A) grows with A */
+            if (!(rc = dyad_add(&t, &one, &sl, w, 1)) && !(rc = dyad_div(&u, &sl, &t, w, 0)) && !(rc = dyad_neg(hi, &u)) &&
+                !(rc = dyad_add(&t, &one, &sh, w, 0)) && !(rc = dyad_div(&u, &sh, &t, w, 1)))
+                rc = dyad_neg(lo, &u);
+        }
+    } else if (!rc) {
+        one.m.neg = 1;
+        if (!(rc = exp_end(&t, x, p + 3, 0)) && !(rc = exp_end(&u, x, p + 3, 1)) && !(rc = dyad_add(lo, &t, &one, w, 0))) rc = dyad_add(hi, &u, &one, w, 1);
+    }
+    for (size_t i = 0; i < sizeof all / sizeof *all; i++) dyad_free(all[i]);
+    return rc;
+}
+
 /* log of a positive dyad rounded to the side (Lemma Y) */
 int log_end(dyad *r, const dyad *x, int64_t p, int up) {
     dyad lo, hi;

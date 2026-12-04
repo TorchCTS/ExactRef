@@ -14,10 +14,10 @@ from ...exact import ExactArray, start_precision
 from ...errors import ReferenceUnavailableError
 from ...formats import Format, Rounding, _float_codes, float64, uint8
 from ...result import Bounds, Result
-from .._rounding import bound_precision, compute_format, encode_options, output_format, tolerance_ulps
+from .._rounding import MAX_PRECISION, bound_precision, compute_format, encode_options, output_format, tolerance_ulps
 from .._shapes import unravel
 from . import _backward
-from ._problem import DEFAULT_ULPS, MAX_PRECISION, Problem, check_dropout, kernel_settings, radius_bytes, radius_operand, row_of
+from ._problem import DEFAULT_ULPS, Problem, check_dropout, kernel_settings, radius_bytes, radius_operand, row_of
 
 register(
     OpSpec(
@@ -108,7 +108,7 @@ def scaled_dot_product_attention(
 
     ``tolerance()`` budgets the required boundaries: the score and value
     accumulations, the scale factor, one rounding of each logit, the shift by
-    the row maximum, ``exp`` within ``ulps`` (default 2), the row sum, the
+    the row maximum, ``exp`` within ``ulps`` (default 1), the row sum, the
     final division, and the rounding to ``dtype``; for ``logsumexp``, ``log``
     of the row sum within ``ulps`` and one rounding of the row maximum plus
     that logarithm. The three sums (scores, row sum, value sums) are normal

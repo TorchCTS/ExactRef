@@ -1,5 +1,5 @@
 """Elementary functions (category ``elementary``)."""
 
-from . import power
+from . import exp_log, hyperbolic, logistic, power
 
-__all__ = ["power"]
+__all__ = ["exp_log", "hyperbolic", "logistic", "power"]

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import math
 from collections.abc import Mapping, Sequence
 from fractions import Fraction
@@ -59,6 +60,7 @@ ALL = PLUS_INF | MINUS_INF | NAN
 # reference used an infinity, so the output may be any finite value too.
 ANY = _native.FLAG_ANY
 _MAY_BE_FLAGS = {"+inf": PLUS_INF, "-inf": MINUS_INF, "nan": NAN}
+_MARKS_TILE = 1 << 17  # parts per call into the C for Bounds.marks, each on a worker
 
 
 _CONJUGATED_FLAGS = bytes(f & ~((PLUS_INF | MINUS_INF) << IMAG) | (f >> 1 & PLUS_INF << IMAG) | (f << 1 & MINUS_INF << IMAG) for f in range(256))
@@ -121,25 +123,28 @@ class Bounds:
         """Several equal-length bounds with their elements in turn, in ``shape``."""
         return Bounds(*(interleave_elements([b._arrays()[n] for b in found], shape) for n in range(4)))
 
-    def marks(self, values: Array) -> list | None:
-        """Per part (real and imaginary parts in turn for complex arrays), the non-finite values a
-        stored value may be (``PLUS_INF``, ``MINUS_INF``, ``NAN``), with ``ANY`` where the value
-        (``values``, the reference) is not finite but finite values may have been stored, or
-        where the tolerance is inf (nothing bounds the stored value); None when there are none."""
+    def marks(self, values: Array, workers: int | None = None) -> bytes | None:
+        """Per part (real and imaginary parts in turn for complex arrays), a byte of the non-finite
+        values a stored value may be (``PLUS_INF``, ``MINUS_INF``, ``NAN``), with ``ANY`` where the
+        value (``values``, the reference) is not finite but finite values may have been stored, or
+        where the tolerance is inf (nothing bounds the stored value); None when there are none.
+        Computed on up to ``workers`` threads."""
         dtype = self.low.dtype
         if dtype.kind == "int":
             return None
         component = _part_format(dtype)
-        marks = _native.marks(component._layout, float64._layout, *_data(values), *_data(self.low), *_data(self.tolerance),
-                              bytes(self.flags.buffer), dtype.components)
-        return marks if any(marks) else None
+        arguments = (component._layout, float64._layout, *_data(values), *_data(self.low), *_data(self.tolerance), bytes(self.flags.buffer),
+                     dtype.components)
+        count = values.size * dtype.components
+        marks = b"".join(_native.run([functools.partial(_native.marks, *arguments, k0, k1) for k0, k1 in _native.tiles(count, _MARKS_TILE)], workers))
+        return marks if marks.count(0) != len(marks) else None
 
     def paired(self, out: Format, shape: tuple) -> Bounds:
         """These bounds of real values, real and imaginary parts in turn, as a complex output's."""
 
         flags = bytes(self.flags.buffer)
         return Bounds(as_parts_layout(self.tolerance, complex128, shape), as_parts_layout(self.low, out, shape),
-                      as_parts_layout(self.high, out, shape), Array(uint8, shape, bytes(f | g << IMAG for f, g in zip(flags[0::2], flags[1::2]))))
+                      as_parts_layout(self.high, out, shape), Array(uint8, shape, _native.pair_flags(flags[0::2], flags[1::2])))
 
     def may_be(self, kind: str) -> Array:
         """Where a correct implementation may output ``kind``; a last axis of 2 (real part,
@@ -318,7 +323,7 @@ class Result:
         self.op = op
         self.guarantee = guarantee
         self._rounded = dict(rounded)
-        self._exact = dict(exact)
+        self._exact = dict(exact)  # per output an ExactArray, or a function that makes one when it is first read
         self._tolerance = tolerance
         self._bounds: dict = {}
         self._backward = backward
@@ -332,7 +337,20 @@ class Result:
 
     @property
     def exact(self) -> ExactArray | Outputs:
-        return self._unwrap(self._exact)
+        return self._unwrap({name: self._exact_of(name) for name in self._exact})
+
+    def _exact_of(self, name: str) -> ExactArray:
+        """Output ``name``'s exact entries, made once where they were given as a function."""
+        found = self._exact[name]
+        if not isinstance(found, ExactArray):
+            found = self._exact[name] = found()
+        return found
+
+    def _exact_entry(self, name: str):
+        """Output ``name``'s exact entries for another result: the ``ExactArray``, or a function that makes them from
+        this result once they are read."""
+        found = self._exact[name]
+        return found if isinstance(found, ExactArray) else functools.partial(self._exact_of, name)
 
     @property
     def boundaries(self) -> dict[str, Boundary]:
@@ -381,8 +399,10 @@ class Result:
         the compute format's may be produced as zero, and so may an output
         below the output format's. A format with less precision than float32
         counts as float32 here, since implementations hold its values in
-        float32, so float16 values are never flushed. An operand that is
-        promoted to a wider format is read by its own format's number.
+        float32: under the default compute format a float16 value is not
+        flushed, while under ``compute="float16"`` one below float16's
+        smallest normal number may be. An operand that is promoted to a wider
+        format is read by its own format's number.
 
         The result is a float64 array rounded upward, counting only finite
         output values the output format can represent. For complex outputs it
@@ -505,7 +525,7 @@ class Result:
         def normal(compute, flush, workers=None):
             return {name: self._normal_dict(compute, flush, workers)[name]}
 
-        return Result(self.op, self.guarantee, {name: self._rounded[name]}, {name: self._exact[name]}, tolerance, _view_backward,
+        return Result(self.op, self.guarantee, {name: self._rounded[name]}, {name: self._exact_entry(name)}, tolerance, _view_backward,
                       None if self._normal is None else normal)
 
     def _with_bounds(self, bounds: BoundsCallback[Bounds]) -> Result:
@@ -517,7 +537,7 @@ class Result:
         def by_name(compute, ulps, flush, standard, workers=None):
             return {name: bounds(compute, ulps, flush, standard, workers)}
 
-        return Result(self.op, self.guarantee, self._rounded, self._exact, by_name, self._backward, self._normal)
+        return Result(self.op, self.guarantee, self._rounded, {name: self._exact_entry(name)}, by_name, self._backward, self._normal)
 
     def reshape(self, shape) -> Result:
         """This result's one unnamed output with its elements in row-major order in a new ``shape``.
@@ -583,7 +603,10 @@ class Result:
         def normal(compute, flush, workers=None):
             return {name: moved(self._normal_dict(compute, flush, workers)[name])}
 
-        return Result(self.op, self.guarantee, {name: moved(self._rounded[name])}, {name: moved_parts(self._exact[name])},
+        def moved_exact():
+            return moved_parts(self._exact_of(name))
+
+        return Result(self.op, self.guarantee, {name: moved(self._rounded[name])}, {name: moved_exact},
                       tolerance, backward, None if self._normal is None else normal)
 
     @ieee

@@ -173,21 +173,30 @@ the largest element, so |mu_B| <= R and |delta| <= D at every merge. For
 disjoint blocks, the sum of their M_B is at most M, the whole input's:
 each block's own mean minimizes its sum of squares.
 
-**Lemma (Welford's error).** Let p >= 8 and 16 n u <= 1, let no step overflow, and let
-eta bound the error of a product or quotient that underflows (C's smallest
+**Lemma (Welford's error).** Let p >= 8, let no step overflow, and let eta
+bound the error of a product or quotient that underflows (C's smallest
 subnormal; with flush, its smallest normal value). Write m^_B and s^_B for
-the values an implementation holds for a block B of height h in its tree (a
-single element has height 0). With
+the values an implementation holds for a block B of height h in its merge
+tree (a single element has height 0). For that tree write H for its height
+and
 
-    G = 4.4 u (3 D + R) + 11.1 eta,
+    S2 = the sum over its merges of min(na, nb) h**2,
 
-1. |m^_B - mu_B| <= h (2 u (3 D + R) + 5.4 eta), and so the computed
-   difference of two blocks' means of height at most h - 1 is within h G of
-   the exact one;
+h the height of the block a merge makes, and let 16 H u <= 1. With
+
+    g = 2 u (3 D + R) + 5.4 eta,    G = 4.4 u (3 D + R) + 11.1 eta,
+
+1. |m^_B - mu_B| <= h g, and so the computed difference of two blocks' means
+   of height at most h - 1 is within h G of the exact one;
 2. for the whole input, |s^ - M| <= F with
 
-       F = 1.2 [ n (n - 1) (2 D G + (n - 1) G**2 (1 + 8.2 u) + 4.1 u D**2)
-                 + (n + 2) (n - 1) eta + 2.01 u (n - 1) M ].
+       F = 1.2 [ 2 G sqrt(2 M S2) + (1 + 8.2 u) G**2 S2 + 16.4 u M
+                 + (n + 2) (n - 1) eta + 2.01 u H M ].
+
+Every tree has H <= n - 1 and S2 <= n (n - 1)**2 (a merge has
+min(na, nb) h <= min(na, nb) (N - 1) < 2 na nb, the sum of na nb over the
+merges is n (n - 1) / 2, and h <= n - 1), which gives the bound for any
+tree; a kernel whose tree is known has its own H and S2.
 
 *Proof.* (1) By induction on h. Write e_a and e_b for the two blocks'
 errors, at most E, and theta_k for the relative errors of the roundings,
@@ -205,51 +214,67 @@ sum, which is within E and those terms of mu_B, at most
 R + E + 3.03 u (D + 2 E): together at most 1.01 u (3 D + R + 7 E) for
 u <= 2**-8. A product that underflows adds eta, and with flush the
 difference and the sum may each be flushed too: 3 eta in all. So with
-E_h the bound at height h, and E_h <= E_(n-1) throughout,
+E_h the bound at height h, and E_h <= E_H throughout,
 
-    E_h <= E_(h-1) + 1.01 u (3 D + R) + 3 eta + 7.07 u E_(n-1),
+    E_h <= E_(h-1) + 1.01 u (3 D + R) + 3 eta + 7.07 u E_H,
 
-which gives E_(n-1) (1 - 7.07 n u) <= (n - 1)(1.01 u (3 D + R) + 3 eta) and,
-put back, E_h <= h (1.01 u (3 D + R) + 3 eta) / (1 - 7.07 n u). With
-16 n u <= 1 the divisor is at least 0.558, so
-E_h <= h (2 u (3 D + R) + 5.4 eta). The computed difference of two means of
-height at most h - 1 is then off by at most
+which gives E_H (1 - 7.07 H u) <= H (1.01 u (3 D + R) + 3 eta) and, put
+back, E_h <= h (1.01 u (3 D + R) + 3 eta) / (1 - 7.07 H u). With
+16 H u <= 1 the divisor is at least 0.558, so E_h <= h g. The computed
+difference of two means of height at most h - 1 is then off by at most
 2 E_(h-1) + u (D + 2 E_(h-1)) <= 2.02 E_(h-1) + u D, which is at most
 h (4.04 u (3 D + R) + 10.91 eta) + (1/3) u (3 D + R) <= h G.
 
-(2) Write Delta = h G for that bound on |delta^ - delta| at a merge of
-height h. The merge's last term is exact as delta**2 na nb / N and computed
-with at most four roundings from delta^, so it is off by at most
-(na nb / N)(Delta (2 D + Delta) + 4.1 u (D + Delta)**2) plus (n + 2) eta
-where a product underflows (an underflow in delta^**2 is multiplied by at
-most na nb / N <= n). Adding one element computes delta^ (x - m^') with a
-rounded subtraction and a rounded product, off by at most
-2 D Delta + Delta**2 + 2.01 u (D + Delta)**2, which is inside the same
-bracket with na nb / N = na / N < 1. With na nb / N <= min(na, nb) =: w, each
-merge's own error is at most
+(2) Take one merge of blocks a and b into a block of height h, with
+delta = mu_b - mu_a exact and Delta = h G the bound on |delta^ - delta|.
+Write q = na nb / N.
 
-    X = w (2 D Delta + Delta**2 + 4.1 u (D + Delta)**2) + (n + 2) eta,
+- A merge of two blocks computes delta^**2 q with at most four roundings.
+  Its error is at most q (2 |delta| Delta + Delta**2 + 4.1 u (|delta| +
+  Delta)**2), plus (n + 2) eta where a product underflows (an underflow in
+  delta^**2 is multiplied by at most q <= n).
+- Adding one element (nb = 1) computes delta^ (x - m^') with a rounded
+  subtraction and a rounded product; its exact value is delta (x - mu') =
+  delta**2 q, and |x - mu'| = |delta| na / N <= |delta|. Its error is at
+  most 2 |delta| Delta + Delta**2 + 2.01 u (|delta| + Delta)**2.
 
-and the two additions into s add at most 2.01 u times the new sum: with
-F_B the bound for a block,
-F_B <= (1 + 2.01 u)(F_a + F_b + X) + 2.01 u M_B. Unrolled over the tree,
-whose height is at most n - 1,
+Set omega = q for a merge of two blocks and omega = 1 for an added element.
+Then every merge's own error is at most
 
-    F <= (1 + 2.01 u)**(n - 1) (sum of X over the merges + 2.01 u sum of M_B),
+    X = omega (2 |delta| Delta + Delta**2 + 4.1 u (|delta| + Delta)**2) + (n + 2) eta,
 
-and (1 + 2.01 u)**(n - 1) <= e**(2.01 / 16) < 1.2. The blocks made at one
-height are disjoint, so their M_B sum to at most M, and over all heights
-the sum of M_B is at most (n - 1) M. For the X: each pair of elements is
-joined by exactly one merge, so the sum of na nb over the merges is
-n (n - 1) / 2; and w h <= w (N - 1) < 2 na nb, since N - 1 < 2 max(na, nb).
-So the sum of w h is at most n (n - 1), the sum of w h**2 at most
-(n - 1) n (n - 1), and the sum of w at most n (n - 1) / 2. With
-Delta = h G and (D + Delta)**2 <= 2 D**2 + 2 Delta**2,
+and omega <= min(na, nb) in both cases.
 
-    sum of X <= n (n - 1) (2 D G + (n - 1) G**2 (1 + 8.2 u) + 4.1 u D**2)
-                + (n + 2)(n - 1) eta,
+Two facts about the exact values. First, M_B = M_a + M_b + delta**2 q at
+every merge and a single element has M = 0, so over the whole tree the sum
+of delta**2 q is M. Second, where an element is added, q = na / N >= 1/2, so
+delta**2 omega <= 2 delta**2 q there, and delta**2 omega = delta**2 q
+elsewhere. So the sum of omega delta**2 is at most 2 M.
 
-which is the bracket of F. []
+Now sum X over the merges, with Delta = h G.
+
+- By the Cauchy-Schwarz inequality, the sum of omega |delta| h is at most
+  sqrt(sum of omega delta**2) sqrt(sum of omega h**2) <= sqrt(2 M)
+  sqrt(S2), so the first terms sum to at most 2 G sqrt(2 M S2).
+- The second terms sum to G**2 times the sum of omega h**2, at most
+  G**2 S2.
+- (|delta| + Delta)**2 <= 2 delta**2 + 2 Delta**2, so the third terms sum
+  to at most 4.1 u (4 M + 2 G**2 S2) = 16.4 u M + 8.2 u G**2 S2.
+- There are n - 1 merges, so the underflow terms sum to (n + 2)(n - 1) eta.
+
+The two additions into s add at most 2.01 u times the new sum: with F_B the
+bound for a block, F_B <= (1 + 2.01 u)(F_a + F_b + X) + 2.01 u M_B.
+Unrolled over a tree of height H,
+
+    F <= (1 + 2.01 u)**H (sum of X + 2.01 u sum of M_B).
+
+The blocks made at one height are disjoint, so their M_B sum to at most M,
+and over all heights to at most H M. (1 + 2.01 u)**H <= e**(2.01 / 16)
+< 1.2. []
+
+**The mean.** By (1), the mean an implementation holds for the whole input
+is within H g of the exact mean. `layer_norm`'s model takes it from there
+(`layer_norm.md`).
 
 **The bounds.** The division by n - c, exact or rounded, and its own
 rounding add at most 2.1 u (M + F) / (n - c) + eta. So every
@@ -270,11 +295,12 @@ Lemma 3 gives the finite range, the tolerance, and the flags.
   float32 first, which moves it by at most 2**-24 of itself or half of
   float32's smallest step (Lemma 1): the interval is widened by that.
 
-- B is a worst-case bound. Its leading term, 2 D G n (n - 1) / (n - c), is
-  about 9 n u D (3 D + R): it grows with the count and with the mean beside
-  the spread, as Welford's error does in the worst case. Typical runs are
-  far inside it.
-- **Where it does not apply.** p < 8, 16 n u > 1, or 5 n R**2 or M + F at
+- B is a worst-case bound. For any tree its leading term is
+  2 G (n - 1) sqrt(2 M n) / (n - c), about 12 u (3 D + R) sqrt(n M): it
+  grows with the count and with the mean beside the spread, as Welford's
+  error does in the worst case. Typical runs are far inside it.
+- **Where it does not apply.** p < 8, 16 H u > 1 (for any tree,
+  16 (n - 1) u > 1), or 5 n R**2 or M + F at
   or past C's largest value (a step may overflow: the sum an implementation
   holds is at most M + F, and each new term at most 4 n R**2 before its
   roundings): no bound.
@@ -296,10 +322,11 @@ Lemma 3 gives the finite range, the tolerance, and the flags.
   gains 2**-p_O of its variance and half of O's smallest step, and the
   addition is the final rounding.
 
-**Checks.** Welford's method run in float16, bfloat16, and float32 with
-MPFR, sequentially and under random merges, on 9,000 inputs (means from 0 to
-30,000, spreads from 0.001 to 30, and inputs of two values only) stays
-inside the tolerance on every one, reaching at most 0.143 of it.
+**Checks.** Welford's method run in float32 over 7,270 inputs (5 to 4,096
+elements; normal, offset, wide-range, sorted, and two-valued data; a
+sequential pass, random trees, and PyTorch's CPU tree with 4, 8, and 16
+lanes) stays inside both parts: the largest |m^ - mu| is 0.25 of H g and
+the largest |s^ - M| is 0.042 of F.
 
 It has no `run()`, no normal answer, and no error model: the rounding
 sequence depends on the merging, and the error on the data.
@@ -333,4 +360,5 @@ reduction to a single output divides by max(0, n - c) = 0, so its gradient
 is an infinity or NaN: the three flags are set beside the formula's range. By Lemma 3 the tolerance is
 measured from this backward's reference to the last product's interval.
 The reference comes from the exact mean and the exact scalar, so it need
-not lie in that interval itself.
+not lie in that interval itself; the range holds it (`foundations.md`, A
+chain's range holds the reference).

@@ -1,6 +1,7 @@
 /* Earlier results as operands (internal): the radius within which an implementation may have
    stored each value, what it may have stored that is not finite, whether an output is one a
    correct implementation can give; and which formats hold every value of others. */
+#include <stdlib.h>
 #include <string.h>
 
 #include "exactref.h"
@@ -304,5 +305,99 @@ int rpack_fill(const rpack *x, size_t i0, size_t i1) {
     }
     dyad_free(&t[0].v);
     dyad_free(&t[1].v);
+    return rc;
+}
+
+/* Bounds.marks (covers 0) or Bounds.covers (covers 1) for parts k0 .. k1 - 1 of arrays of the parts' format p: per part
+   out[k - k0], from the part's value a (the reference, or the output covers checks), low lo, and third (the tolerance,
+   of f64, for marks; high, of p, for covers), and the flags (a byte per element of components parts). */
+int part_checks_run(unsigned char *out, int covers, const partfmt *p, const partfmt *f64, const unsigned char *a, int a_big, const unsigned char *lo,
+                    int lo_big, const unsigned char *third, int third_big, const unsigned char *flags, int components, size_t k0, size_t k1) {
+    value x, l, t;
+    dyad_init(&x.v);
+    dyad_init(&l.v);
+    dyad_init(&t.v);
+    int rc = 0;
+    for (size_t k = k0; !rc && k < k1; k++) {
+        int f = flags[k / (size_t)components] >> (components == 2 ? 3 * (int)(k & 1) : 0) & FLAG_ALL;
+        if ((rc = part_read(&x, p, a, k, a_big)) || (rc = part_read(&l, p, lo, k, lo_big)) || (rc = part_read(&t, covers ? p : f64, third, k, third_big))) break;
+        out[k - k0] = (unsigned char)(covers ? part_covers(&x, &l, &t, f) : part_marks(f, &x, &l, &t));
+    }
+    dyad_free(&x.v);
+    dyad_free(&l.v);
+    dyad_free(&t.v);
+    return rc;
+}
+
+/* The radii of parts k0 .. k1 - 1 of values of format p within radii (f64 parts), as Operand.radius widens them for a
+   flush (part_radius) under a compute format whose smallest normal number is 2**emin (NULL: no flush): per part the
+   radius as a float64 rounded up, into dst + 8 (k - k0). With exact_emin, an exact part read through a conversion at or
+   above 2**exact_emin and below the read threshold may be read as zero, so its radius is |x|. */
+int radius_parts_run(unsigned char *dst, const partfmt *p, const unsigned char *values, int values_big, const partfmt *f64, const unsigned char *radii,
+                     int radii_big, const int64_t *emin, const int64_t *exact_emin, size_t k0, size_t k1) {
+    value x, r;
+    bigint bits;
+    dyad_init(&x.v);
+    dyad_init(&r.v);
+    big_init(&bits);
+    int64_t read_emin = emin ? part_flush_emin(p, *emin) : 0; /* the values' read threshold */
+    int rc = 0;
+    for (size_t k = k0; !rc && k < k1; k++) {
+        if ((rc = part_read(&r, f64, radii, k, radii_big)) || (rc = part_read(&x, p, values, k, values_big)) || (rc = part_radius(&r, &x, emin ? &read_emin : NULL)))
+            break;
+        if (exact_emin && emin && r.kind == VALUE_FINITE && !r.v.m.n && x.kind == VALUE_FINITE && x.v.m.n && flush_below(top_bit(&x.v), read_emin) &&
+            !flush_below(top_bit(&x.v), *exact_emin) && (rc = dyad_abs(&r.v, &x.v)))
+            break;
+        /* the radius as a float64, rounded up: exact unless a wider format's |x| has more bits */
+        bigint a = r.v.m;
+        a.neg = 0;
+        if (!(rc = floatfmt_encode(&bits, &f64->f, r.kind, r.neg, &a, r.v.e, ROUND_TOWARD_POSITIVE, OVERFLOW_IEEE))) bytes_store(dst + 8 * (k - k0), 8, &bits);
+    }
+    dyad_free(&x.v);
+    dyad_free(&r.v);
+    big_free(&bits);
+    return rc;
+}
+
+/* any_of's widest range for parts k0 .. k1 - 1 (k0 even for complex values): per part, of the n results' bounds in found
+   measured from the center (widest_part), the tolerance into tol_out + 8 (k - k0), the range's ends (NaN where it is
+   empty) into low_out and high_out at k - k0, and the flags into flag_out at (k - k0) / components; with hold each range
+   also holds a finite center (widest_part). */
+int widest_run(unsigned char *tol_out, unsigned char *low_out, unsigned char *high_out, unsigned char *flag_out, const partfmt *p, const partfmt *f64,
+               const unsigned char *center, int center_big, const bounds_view *found, size_t n, int components, size_t k0, size_t k1, int hold) {
+    value *vals = calloc(3 * n + 3, sizeof *vals);
+    int *part_flags = calloc(n + 1, sizeof *part_flags);
+    bigint tol;
+    big_init(&tol);
+    int rc = vals && part_flags ? 0 : EXACTREF_NOMEM;
+    for (size_t i = 0; vals && i < 3 * n + 3; i++) dyad_init(&vals[i].v);
+    value *c = rc ? NULL : &vals[3 * n], *lo = c ? c + 1 : NULL, *hi = c ? c + 2 : NULL, *t = vals, *l = vals ? vals + n : NULL, *h = vals ? vals + 2 * n : NULL;
+    for (size_t k = k0; !rc && k < k1; k++) {
+        if ((rc = part_read(c, p, center, k, center_big))) break;
+        for (size_t i = 0; !rc && i < n; i++) {
+            int shift = components == 2 ? 3 * (int)(k & 1) : 0;
+            part_flags[i] = found[i].flags[k / (size_t)components] >> shift & FLAG_ALL;
+            if (!(rc = part_read(&t[i], f64, found[i].tol, k, found[i].tol_big)) && !(rc = part_read(&l[i], p, found[i].low, k, found[i].low_big)))
+                rc = part_read(&h[i], p, found[i].high, k, found[i].high_big);
+        }
+        int empty, part;
+        if (rc || (rc = widest_part(&tol, lo, hi, &empty, &part, &f64->f, c, n, t, l, h, part_flags, hold))) break;
+        bytes_store(tol_out + 8 * (k - k0), 8, &tol);
+        if (empty) {
+            lo->kind = hi->kind = VALUE_NAN; /* an empty range's ends are NaN */
+            lo->neg = hi->neg = 0;
+        }
+        if ((rc = part_write(low_out, k - k0, p, lo)) || (rc = part_write(high_out, k - k0, p, hi))) break;
+        size_t at = (k - k0) / (size_t)components;
+        if (components == 2 && k & 1) {
+            flag_out[at] = (unsigned char)(flag_out[at] | part << 3);
+        } else {
+            flag_out[at] = (unsigned char)part;
+        }
+    }
+    for (size_t i = 0; vals && i < 3 * n + 3; i++) dyad_free(&vals[i].v);
+    free(vals);
+    free(part_flags);
+    big_free(&tol);
     return rc;
 }

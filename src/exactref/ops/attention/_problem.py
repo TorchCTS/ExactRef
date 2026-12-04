@@ -19,8 +19,7 @@ from .._operands import operand, unflagged_radius
 from .._shapes import Grid, broadcast_index, broadcast_shapes, iter_indices, unravel
 
 
-MAX_PRECISION = 1 << 14
-DEFAULT_ULPS = 2
+DEFAULT_ULPS = 1
 
 
 class Problem:

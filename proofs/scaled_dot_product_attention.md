@@ -216,7 +216,7 @@ terms nearly cancel needs more precision, as before; the cap still applies.
 ## The tolerance
 
 **Model.** An implementation rounds only at the required boundaries, in the
-compute format F, with library `exp` within c ulps (`ulps`, default 2):
+compute format F, with library `exp` within c ulps (`ulps`, default 1):
 
 1. scores `q . k_j`: a sum of E products (the accumulation, below), then rounded to F (`scores.output`);
 2. the scale: sigma rounded to F within c ulps (`scale_factor`);

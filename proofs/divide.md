@@ -353,10 +353,21 @@ model, a product by `multiply.md`'s, and the sum over copies by `sum.md`'s,
 each taking the earlier result with its bounds (`foundations.md`, Results as
 inputs). So the interval X that the model's value lies in is the chain's,
 and by Lemma 3, which holds for any reference, the tolerance is measured
-from the backward's own reference to X. The sum over copies takes the
+from the backward's own reference to X, and the range holds that reference
+(`foundations.md`, A chain's range holds the reference). The sum over copies takes the
 standard the tolerance is asked for (`sum.md`: normal accumulation, or any
 order); where one copy is summed there is no accumulation and the two
 standards agree.
+
+The chain is evaluated on blocks of the gradient's elements, each block with
+all of its elements' copies. Every step bounds an element from that
+element's own inputs and their bounds alone (a division and a product
+element by element, the sum over one element's copies), so a block gives
+each of its elements the same interval as the chain over every element. An
+element with more copies than a block takes its division and products on
+blocks of copies, by the same argument per copy, and its sum over the
+blocks' results joined in the copies' order: the same terms with the same
+bounds, so the same interval.
 
 **Special values.** The derivative does not exist where y = 0, and there
 PyTorch's choice is followed (the scope's Conventions): its formulas by IEEE

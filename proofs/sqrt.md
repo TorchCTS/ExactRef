@@ -542,7 +542,8 @@ Lemma 3, which holds for any reference, the tolerance is measured from this
 backward's reference to the division's interval. That interval holds what
 implementations compute from a forward output they stored, which is a value
 of the output format; the reference comes from the exact square root, so it
-need not lie in the interval itself.
+need not lie in the interval itself, and the range is widened to hold it
+(`foundations.md`, A chain's range holds the reference).
 
 **Uncertain inputs** go through the same division, the forward's bounds
 taken on the uncertain z. **The normal answer** is `divide.md`'s normal

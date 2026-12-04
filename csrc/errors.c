@@ -291,3 +291,177 @@ int lean_error(dyad *err, const dyad *lo, const dyad *hi, const round_bound *b, 
     dyad_free(&mag);
     return rc;
 }
+
+/* The values of the compute format a library function within ulps_num / ulps_den units of
+   the exact |v| may return (proofs/sqrt.md, The model; proofs/exp.md, The model): the lowest and the highest, as values
+   (the lowest can be a zero or negative for a large ulps), and *over where one past the largest
+   finite value is within reach. With ulps 1/2 the function is correctly rounded: the nearest
+   value, or both neighbours at a tie, either of which is not finite where the root overflows. pt is |v|'s point (the dyadic that rounds as |v| does at a precision of at least the
+   format's: |v| itself, or the middle of the unit interval that holds it) and exact whether it is |v|; cmp gives
+   the sign of |v| - a / b for integers a >= 0 and b > 0. */
+int library_values(value *lowest, value *highest, int *over, library_cmp cmp, const void *v, const dyad *pt, int exact, const floatfmt *compute,
+                   int64_t ulps_num, int64_t ulps_den) {
+    *over = 0;
+    if (2 * ulps_num == ulps_den) {
+        /* a correct rounding: the nearest value, or both neighbours at a tie */
+        bigint bits;
+        big_init(&bits);
+        dyad mag = *pt; /* a read-only view of the magnitude */
+        mag.m.neg = 0;
+        /* of a magnitude, ties to even gives at most what ties away gives */
+        int rc = encode_dyad(&bits, compute, &mag, ROUND_NEAREST_EVEN, OVERFLOW_NAN);
+        if (!rc) rc = quotient_decode_value(lowest, compute, &bits);
+        if (!rc) rc = encode_dyad(&bits, compute, &mag, ROUND_NEAREST_AWAY, OVERFLOW_NAN);
+        if (!rc) rc = quotient_decode_value(highest, compute, &bits);
+        big_free(&bits);
+        return rc;
+    }
+    rat R, RU, delta, a, b, half;
+    rat *rats[] = {&R, &RU, &delta, &a, &b, &half};
+    for (size_t i = 0; i < sizeof rats / sizeof *rats; i++) rat_init(rats[i]);
+    bigint m, one, bits, bits2, num;
+    bigint *bigs[] = {&m, &one, &bits, &bits2, &num};
+    for (size_t i = 0; i < sizeof bigs / sizeof *bigs; i++) big_init(bigs[i]);
+    dyad top = *pt; /* a read-only view of the magnitude */
+    top.m.neg = 0;
+    int64_t at = top_bit(&top), unit = (at > compute->emin ? at : compute->emin) - compute->man_bits;
+    int rc = big_set_word(&one, 1, 0);
+    /* |v| lies in [R, RU]: the point itself, or the unit interval around it */
+    if (!rc && exact) {
+        if (!(rc = rat_set_dyad(&R, &top.m, top.e))) rc = rat_copy(&RU, &R);
+    } else if (!rc) {
+        one.neg = 1;
+        if (!(rc = big_add(&m, &top.m, &one))) rc = rat_set_dyad(&R, &m, top.e);
+        one.neg = 0;
+        if (!rc && !(rc = big_add(&m, &top.m, &one))) rc = rat_set_dyad(&RU, &m, top.e);
+    }
+    /* delta = ulps * ulp, and half an ulp */
+    if (!rc && !(rc = big_set_si(&m, ulps_num)) && !(rc = big_set_si(&num, ulps_den)) && !(rc = rat_set(&delta, &m, &num)) &&
+        !(rc = rat_set_dyad(&a, &one, unit)) && !(rc = rat_mul(&delta, &delta, &a)))
+        rc = rat_set_dyad(&half, &one, unit - 1);
+    for (int side = 0; !rc && side < 2; side++) {
+        /* side 0: the highest value at most |v| + delta; side 1: the lowest at least |v| - delta */
+        value *found = side ? lowest : highest;
+        int rnd = side ? ROUND_TOWARD_POSITIVE : ROUND_TOWARD_NEGATIVE, sign;
+        if (side && !(rc = rat_neg(&delta, &delta))) rc = rat_neg(&half, &half);
+        if (rc || (rc = rat_add(&a, &R, &delta)) || (rc = rat_add(&b, &RU, &delta))) break;
+        bigint am = big_magnitude(&a.num), bm = big_magnitude(&b.num);
+        if ((rc = floatfmt_encode_ratio(&bits, compute, a.num.neg, &am, &a.den, rnd, OVERFLOW_IEEE)) ||
+            (rc = floatfmt_encode_ratio(&bits2, compute, b.num.neg, &bm, &b.den, rnd, OVERFLOW_IEEE)))
+            break;
+        /* side 0 prefers b's value and side 1 a's: the one further out, in reach only if |v| is far enough that way */
+        const bigint *outer = side ? &bits : &bits2, *inner = side ? &bits2 : &bits;
+        if ((rc = quotient_decode_value(found, compute, outer))) break;
+        if (big_cmp_mag(&bits, &bits2) || bits.neg != bits2.neg) {
+            /* one grid value g lies between a and b: it is in reach when |v| >= g - delta (side 0) or |v| <= g - delta (side 1) */
+            rat g, t;
+            rat_init(&g);
+            rat_init(&t);
+            if (found->kind == VALUE_FINITE && !(rc = rat_set_dyad(&g, &found->v.m, found->v.e)) && !(rc = rat_neg(&t, &delta)) &&
+                !(rc = rat_add(&t, &g, &t))) {
+                if (t.num.neg) {
+                    sign = 1; /* |v| is above a negative bound */
+                } else {
+                    rc = cmp(&sign, v, &t.num, &t.den);
+                }
+                if (!rc && (side ? sign > 0 : sign < 0)) rc = quotient_decode_value(found, compute, inner);
+            } else if (!rc) {
+                rc = quotient_decode_value(found, compute, inner);
+            }
+            rat_free(&g);
+            rat_free(&t);
+        }
+        if (!rc && !side) {
+            /* past the largest value: |v| + delta - ulp / 2 rounds there to nearest */
+            if (!(rc = rat_neg(&a, &half)) && !(rc = rat_add(&a, &b, &a))) {
+                bigint mag = big_magnitude(&a.num);
+                value t;
+                dyad_init(&t.v);
+                if (!(rc = floatfmt_encode_ratio(&bits, compute, a.num.neg, &mag, &a.den, ROUND_NEAREST_EVEN, OVERFLOW_NAN)) &&
+                    !(rc = quotient_decode_value(&t, compute, &bits)))
+                    *over = t.kind != VALUE_FINITE;
+                dyad_free(&t.v);
+            }
+        }
+    }
+    /* |v| - delta past the largest value: no finite value is in reach, and the highest is not one either */
+    if (!rc && lowest->kind != VALUE_FINITE && highest->kind == VALUE_FINITE) {
+        highest->kind = lowest->kind;
+        highest->neg = lowest->neg;
+    }
+    for (size_t i = 0; i < sizeof rats / sizeof *rats; i++) rat_free(rats[i]);
+    for (size_t i = 0; i < sizeof bigs / sizeof *bigs; i++) big_free(bigs[i]);
+    return rc;
+}
+
+/* Lemma 1 for the library function and for one correct rounding, in the compute format. */
+int library_boundaries(round_bound *lib, round_bound *half, const floatfmt *compute, int flush, int64_t ulps_num, int64_t ulps_den) {
+    round_to rt;
+    rt.active = 1;
+    rt.rnd = ROUND_NEAREST_EVEN;
+    rt.flush = 0;
+    rt.ulps_num = ulps_num;
+    rt.ulps_den = ulps_den;
+    rt.f = *compute;
+    int rc = lean_of(lib, &rt, flush);
+    rt.ulps_num = 1;
+    rt.ulps_den = 2;
+    return rc ? rc : lean_of(half, &rt, flush);
+}
+
+/* Lemma 1 at a boundary on an interval, joined with the interval itself: the values of a rounding that is made
+   (lean_ivl snaps those to the format's grid) and of one that is left out. */
+int lean_or_left(ivl *x, const round_bound *b, int64_t w, int *unb) {
+    ivl kept;
+    ivl_init(&kept);
+    int rc = ivl_copy(&kept, x);
+    if (!rc) rc = lean_ivl(x, b, w, unb);
+    if (!rc && dyad_cmp(&kept.lo, &x->lo) < 0) rc = dyad_copy(&x->lo, &kept.lo);
+    if (!rc && dyad_cmp(&kept.hi, &x->hi) > 0) rc = dyad_copy(&x->hi, &kept.hi);
+    ivl_free(&kept);
+    return rc;
+}
+
+/* An operand's radius (f64, or none) and marks at element i: *unbounded where nothing bounds the
+   stored value, *possible the non-finite values it may be. */
+int stored_radius(value *rad, int *unbounded, int *possible, const value *x, const unsigned char *radii, int radii_big, const unsigned char *marks,
+                  size_t i, const partfmt *f64p, int64_t emin, int flush) {
+    rad->kind = VALUE_FINITE;
+    rad->neg = 0;
+    int rc = dyad_set_si(&rad->v, 0, 0);
+    if (!rc && radii && !(rc = part_read(rad, f64p, radii, i, radii_big))) rc = part_radius(rad, x, flush ? &emin : NULL);
+    *possible = marks ? marks[i] : 0;
+    *unbounded = rad->kind != VALUE_FINITE || (*possible & FLAG_ANY);
+    return rc;
+}
+
+/* The flags a non-finite reference adds, and its NaN tolerance. */
+int nonfinite_reference(bigint *tol, int *found, const value *ref, const floatfmt *f64) {
+    if (ref->kind == VALUE_FINITE) return 0;
+    *found |= ref->kind == VALUE_NAN ? FLAG_NAN : ref->neg ? FLAG_MINUS_INF : FLAG_PLUS_INF;
+    return floatfmt_special(tol, f64, ENCODING_NAN, 0);
+}
+
+/* A square root's output is never below zero, and neither is an exponential's: where the final rounding's widening put the lowest
+   output there, it is 0, and the tolerance is measured again from the reference to the two ends. */
+int clip_at_zero(bigint *tol, bigint *low, const bigint *high, const bigint *ref, const floatfmt *out, const floatfmt *f64) {
+    value lo, hi, r;
+    dyad gap;
+    dyad_init(&lo.v);
+    dyad_init(&hi.v);
+    dyad_init(&r.v);
+    dyad_init(&gap);
+    int rc = quotient_decode_value(&lo, out, low);
+    if (!rc && lo.kind == VALUE_FINITE && lo.v.m.neg && !(rc = quotient_decode_value(&hi, out, high)) && !(rc = quotient_decode_value(&r, out, ref)) &&
+        hi.kind == VALUE_FINITE && r.kind == VALUE_FINITE && !(rc = floatfmt_special(low, out, ENCODING_ZERO, 0)) &&
+        !(rc = sub_dir(&gap, &hi.v, &r.v, INT64_C(1) << 40, 1))) {
+        /* exact: far more bits than either has; the reference is at least 0, so its distance to 0 is itself */
+        const dyad *worst = dyad_cmp(&gap, &r.v) > 0 ? &gap : &r.v;
+        rc = encode_dyad(tol, f64, worst, ROUND_TOWARD_POSITIVE, OVERFLOW_IEEE);
+    }
+    dyad_free(&lo.v);
+    dyad_free(&hi.v);
+    dyad_free(&r.v);
+    dyad_free(&gap);
+    return rc;
+}

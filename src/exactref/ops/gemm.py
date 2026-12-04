@@ -213,7 +213,7 @@ def _gemm(op: str, A: Operand, B: Operand, C: Operand, alpha, beta, out, roundin
     return Result(op, guarantee, {name: D}, {name: exact_array}, tolerance, backward, normal)
 
 
-def _epilogue(scale: _Scalars, C: Array, c_terms: int = _TERMS_HELD, c_radius: Array | None = None, c_marks: list | None = None,
+def _epilogue(scale: _Scalars, C: Array, c_terms: int = _TERMS_HELD, c_radius: Array | None = None, c_marks: bytes | None = None,
               flush_format=None) -> tuple:
     """The product kernel's epilogue for gemm (``kernel_epilogue``)."""
     return kernel_epilogue(scale.alpha, scale.beta, C if scale.has_C else None, c_terms, c_radius, c_marks, flush_format)

@@ -165,15 +165,22 @@ whose exact answer is not finite. For complex outputs, `tolerance()` is complex1
 | `foundations.conversion.convert_float_format` | `er.convert_float_format` | real, complex | yes | yes |
 | `arithmetic.basic.divide`, `arithmetic.basic.reciprocal` | `er.divide`, `er.reciprocal` | real, complex, integer, bool | yes | yes |
 | `elementary.power.sqrt`, `elementary.power.rsqrt` | `er.sqrt`, `er.rsqrt` | real, complex, integer, bool | yes | yes |
+| `elementary.exp_log.exp`, `expm1`, `log`, `log1p` | `er.exp`, `er.expm1`, `er.log`, `er.log1p` | real, complex, integer, bool | yes | real inputs |
+| `elementary.hyperbolic.tanh` | `er.tanh` | real, complex, integer, bool | yes | real inputs |
+| `elementary.logistic.sigmoid` | `er.sigmoid` | real, complex, integer, bool | yes | real inputs |
 | `array.indexing.scatter.scatter_add` | `er.scatter_add` | real, complex, integer | yes | yes |
 | `reduction.arithmetic.sum` | `er.sum` | real, complex, integer, bool | yes | yes |
+| `reduction.arithmetic.logsumexp` | `er.logsumexp` | real, complex, integer, bool | yes | real inputs |
 | `scan.cumulative.cumulative_sum` | `er.cumulative_sum` | real, complex, integer, bool | yes | yes |
 | `statistics.descriptive.location.mean` | `er.mean` | real, complex | yes | yes |
 | `statistics.descriptive.dispersion.var` (outputs `var`, `mean`) | `er.var` | real, complex | yes | yes |
+| `statistics.descriptive.dispersion.std` (outputs `std`, `mean`) | `er.std` | real, complex | yes | yes |
 | `linalg.matrix_function.matrix_exp` | `er.matrix_exp` | real, complex | yes | no |
 | `linalg.matrix_function.matrix_exp_frechet` | `er.matrix_exp_frechet` | real, complex | no | no |
 | `nn.attention.scaled_dot_product_attention` | `er.scaled_dot_product_attention` | real | yes | yes |
 | `nn.conv.convolution` (and its transposed form) | `er.convolution` | real | yes | yes |
+| `nn.softmax.softmax`, `nn.softmax.log_softmax` | `er.softmax`, `er.log_softmax` | real | yes | yes |
+| `nn.normalization.rms_norm`, `nn.normalization.layer_norm`, `nn.normalization.batch_norm` | `er.rms_norm`, `er.layer_norm`, `er.batch_norm` | real | yes | yes |
 | `fft.dft.fft`, `fft.dft.ifft` | none: `er.fft.fft`, `er.fft.ifft` | real (not float8), complex, integer, bool | yes | no |
 | `fft.dft.rfft`, `fft.dft.ihfft` | none: `er.fft.rfft`, `er.fft.ihfft` | real (not float8), integer, bool | yes | no |
 | `fft.dft.irfft`, `fft.dft.hfft` | none: `er.fft.irfft`, `er.fft.hfft` | real (not float8), complex, integer, bool | yes | no |

@@ -931,6 +931,24 @@ finite outputs that can occur, and is empty when every value of X rounds past
 M. If no finite enclosure exists, the tolerance is infinite, the range holds
 every finite value and every flag is set.
 
+### A chain's range holds the reference
+
+An operation whose bounds are those of a chain of this library's operations on
+a stored intermediate (a backward on the forward's stored result, std's square
+root of a variance held in C, a normalization's steps) measures the chain's
+range from its own reference, by Lemma 3, and widens that range to hold the
+reference: a finite one joins the range, and an infinite or NaN one sets its
+flag (`any_of.py`'s `_widest` with `hold`). The
+reference is an output a correct implementation gives, one that computes the
+exact value and rounds it once, though the chain's formula on a rounded
+intermediate need not reach it: for float16 exp(0.021453857421875) with the
+gradient 2180, the forward's range is the one value 1.021484375 while the
+exact forward value is about 1.0216853, and the chain gives only 2226 where the
+reference is 2228. The widening leaves the tolerance as it is, the
+reference's distance from itself being 0, and adds no flag but a non-finite
+reference's own. A named algorithm's bounds are its own computations' and are
+not widened.
+
 ### A finite part next to a non-finite input
 
 Any term with a non-finite factor is non-finite (inf * 0 = NaN, inf * x = inf
@@ -1031,6 +1049,62 @@ f's sign: hi >= c + d >= c + f, and the entry stores [c, hi] or [lo, c], or,
 for c = 0, d of f's sign, wholly below 2**-LIMIT and so stored as a zero of
 that sign marked out of range, which holds for x as well.
 
+### Transcendental values, rounded from one unit interval
+
+**Never a grid point.** For an algebraic x != 0, e**x is transcendental
+(Lindemann's theorem). So for a dyadic x:
+
+- exp(x) is transcendental for x != 0;
+- log(x) is transcendental for x > 0, x != 1: were it an algebraic a, a would
+  be nonzero and e**a = x algebraic;
+- c t is transcendental for a rational c != 0 and a transcendental t, and so
+  is every value obtained from one transcendental t by a nonconstant rational
+  function with rational coefficients (t would otherwise be a root of a
+  polynomial).
+
+**Sums of exponentials.** By the Lindemann-Weierstrass theorem, for distinct
+algebraic numbers a_1, ..., a_n the numbers e**a_1, ..., e**a_n are linearly
+independent over the algebraic numbers. So a sum c_1 e**a_1 + ... + c_n e**a_n
+with algebraic coefficients, not all zero, and distinct algebraic exponents
+is not zero, and it is irrational whenever some a_k != 0 has c_k != 0 (the
+constant e**0 would otherwise join a vanishing sum). The parts of the
+elementary functions of a complex dyadic z = x + i y are of this kind or
+quotients of two such sums: e**x cos y = (e**(x + i y) + e**(x - i y)) / 2,
+and so on. A quotient N / D of two such sums equals a rational q only if
+N - q D vanishes, which the theorem excludes whenever N - q D keeps a
+nonzero coefficient on some exponent; each function's proof names the
+exponents.
+
+Every grid point of every format is rational (Deciding a rounding by a sign).
+So such a value v is no grid point, no value of a format, and equal to no
+rational a / b.
+
+**One unit interval.** Let v be such a value, P >= 1, and u the integer for
+which r = floor(|v| 2**u) has exactly P + 2 bits. Then |v| lies strictly
+inside (r, r + 1) 2**-u, and the midpoint (2 r + 1) 2**-(u + 1), with v's
+sign, rounds as v does to every format of precision at most P, in every
+rounding mode: 2**-u divides every grid point of such a format at |v|'s
+magnitude and above (Lemma R, 2, whose argument uses only that the value lies
+strictly inside the interval), so no grid point lies strictly between the
+interval's ends, and rounding is constant there.
+
+**Finding r** (`elementary.c`'s `fn_floor`). Take an enclosure
+lo <= |v| <= hi from the function's lemma at a precision q, and the u that
+gives floor(lo 2**u) exactly P + 2 bits. If floor(hi 2**u) is the same
+integer r, then |v| is in [r, r + 1) 2**-u and is not r 2**-u. Otherwise q
+doubles and the step repeats, from q = P + 18. The enclosures' widths go to
+0 and |v| is no multiple of 2**-u, so the step ends; if q passes the cap
+first (2**14 bits; `ops/_rounding.py`), the operation raises
+`ReferenceUnavailableError` and returns nothing.
+
+**Comparing with a rational** (`fn_cmp`). The sign of |v| - a / b, for
+integers a >= 0 and b > 0, is +1 once lo b > a and -1 once hi b < a, with
+the enclosure refined the same way; the two are never equal.
+
+**The exact entry.** `exact` stores the interval [r, r + 1] 2**-u at
+P + 2 >= 130 bits, with v's sign: one unit in the 130th bit, which an entry
+holds (The exact output).
+
 ### Lemma R: the square root of a fraction, rounded by integers
 
 The square-root operations' values are all of one form,
@@ -1120,6 +1194,83 @@ of natural numbers). The interval operations built on them
 (`bigfloat.c`'s `ivl_add`, `ivl_sub`, `ivl_mul`, `ivl_div`, `ivl_max`)
 round each end outward, so an interval contains every value of its formula
 over its operands' intervals (the inclusion property).
+
+### A root beside a rational
+
+The normalizations' values have the form
+
+    v = q + s * sqrt(n / d) * 2**k,
+
+Lemma R's root with a rational offset q, which here is always a dyadic (a
+bias, a value of a format).
+
+**Statement.** (1) If n d is a perfect square, sqrt(n / d) = sqrt(n d) / d
+is rational, v is the fraction (q d + s sqrt(n d) 2**k) / d, and it is
+rounded exactly as any fraction is, ties included. (2) Otherwise
+sqrt(n / d) is irrational, so v is irrational: it is no grid point of any
+format and lies strictly inside every interval with dyadic ends that holds
+it. With r = floor(sqrt(n / d) 2**u) from Lemma R, 1,
+
+    q + s r 2**(k - u)  and  q + s (r + 1) 2**(k - u)
+
+enclose v, exactly computed. Once both ends have one sign and their
+magnitudes lie in one unit interval at P + 2 bits, v rounds as that
+interval's middle does to every format of precision at most P, in every
+rounding mode (Transcendental values, One unit interval, whose argument
+uses only that the value is strictly inside).
+
+**Proof.** (1) n / d = n d / d**2. (2) A rational root would make n d a
+square of a rational, so of an integer. The enclosure's width is 2**(k - u),
+which halves as u grows by one, and v is at a positive distance from 0 and
+from every multiple of the unit, so both conditions hold from some u on. []
+
+So no precision cap is involved: `root.c`'s `root_offset_store` takes the
+root at 32 bits more than the unit interval's width (130 bits, or the
+format's precision plus 3 if that is more) and doubles them until the value
+is decided. q = 0 is Lemma R itself,
+which the kernel then takes. Where the root is 0 the value is q.
+
+### Sums of square roots
+
+A normalization's weight gradient is a sum over slices
+
+    v = sum over i of c_i sqrt(a_i),
+
+with rational c_i and positive rational a_i (the slices' K / V_i).
+
+**Classes.** Put i and j in one class where a_i a_j is the square of a
+rational. This is an equivalence: (a_i a_j)(a_j a_k) = a_i a_k a_j**2. For
+dyadics it is decided by integers: the product m 2**e with m odd is a
+rational square exactly where e is even and m is the square of an integer,
+which one integer square root tells. Within a class with first member 0,
+
+    sqrt(a_i) = sqrt(a_0) sqrt(a_0 a_i) / a_0,
+
+a rational multiple of sqrt(a_0). So each class contributes
+C sqrt(a_0) with one rational C, computed exactly.
+
+**Statement.** (1) v = 0 exactly where every class has C = 0. (2) Where
+exactly one class has C != 0, v = C sqrt(a_0) = sign(C) sqrt(C**2 a_0): a
+signed root of a fraction, rounded by Lemma R, ties included where the
+root is rational. (3) Where two classes or more have C != 0, v is
+irrational: it is not 0 and no dyadic, it lies strictly inside every
+enclosure with dyadic ends that holds it, and the enclosure's widths go
+to 0 as the precision doubles, so it is decided at some precision.
+
+**Proof.** Write each class's sqrt(a_0) as a rational times sqrt(s) with s
+a square-free positive integer; classes differ exactly where their s do.
+Square roots of distinct square-free positive integers are linearly
+independent over the rationals (Besicovitch, 1940; among them sqrt(1) = 1).
+So a combination of the classes' roots with rational coefficients is 0
+only where every coefficient is 0, which is (1); and it is rational only
+where every class other than that of s = 1 has coefficient 0, so with two
+classes that have C != 0 the sum is irrational, which is (3). (2) is the
+identity. []
+
+`normalize.c`'s `norm_weight_gradient_reference` takes one enclosure of the
+sum, which decides nearly every element; `norm_weight_gradient_exact`
+forms the classes once (the rows with equal a_i joined by comparison
+first) and decides the rest by (1) to (3). No precision cap is involved.
 
 ### Lemma Q: ln 2
 
@@ -1576,11 +1727,47 @@ sum's rounding adds less than 2**(1 - w) |log x|; so the ends lie within
 2**(1 - p) of itself, so for p >= 3 the width is at most 2**(3 - p) |log x|.
 []
 
+### Lemma J: exp(x) - 1
+
+For a dyadic x != 0 with |x| < 2**62 and p >= 3, `expm1_bounds(x, p)` returns
+dyadics lo <= exp(x) - 1 <= hi of the value's sign, with
+hi - lo <= 2**(6 - p) |exp(x) - 1|. Write a = |x| and w = p + 16 for the
+working precision; every operation below is rounded down for a lower bound
+and up for an upper one, to w bits.
+
+1. **0 < a < 1/2.** exp(a) - 1 is the sum of the positive terms
+   t_k = a**k / k!, with t_1 = a and t_k = t_(k - 1) a / k. The lower sum
+   adds the terms rounded down and the upper sum the terms rounded up, both
+   through the first term t_n below 2**-(p + 2) a. The terms after t_n fall
+   by a factor a / (k + 1) < 1/4 each, so their sum is below t_n / 3, and
+   the upper sum adds t_n once more. So A_lo <= exp(a) - 1 <= A_hi. The
+   lower sum leaves out less than t_n / 3, the upper one adds t_n more than
+   the terms it bounds, and n <= p + 4 terms each carry a relative rounding
+   error below 2**(3 - w): the width is below 2**(1 - p) a, and a is at
+   most the value.
+2. **x in (0, 1/2):** lo = A_lo and hi = A_hi.
+3. **x in (-1/2, 0):** exp(x) - 1 = -A / (1 + A) with A = exp(a) - 1, and
+   A / (1 + A) increases with A. So the value's magnitude lies between
+   A_lo / (1 + A_lo) and A_hi / (1 + A_hi), the first quotient and its sum
+   rounded down and up for a lower bound, and the second the other way.
+   1 + A is in (1, 2), so the quotient's relative width is that of A plus
+   the two roundings.
+4. **a >= 1/2.** With Lemma X's ends E_lo <= exp(x) <= E_hi at p + 3 bits,
+   lo = E_lo - 1 and hi = E_hi - 1, each rounded outward. For x >= 1/2 the
+   value is at least 0.64 and exp(x) at most 2.6 times it; for x <= -1/2 the
+   value is in (-1, -0.39) and exp(x) below 1.6 times its magnitude. So
+   Lemma X's width 2**(-p) exp(x) is at most 2**(2 - p) of the value's
+   magnitude, and the subtraction's rounding adds 2**(1 - w).
+
+Past the saturation point, a = 2**21 and beyond, the kernel does not call
+this lemma (`exp.md`, Far outside the format; `expm1.md`).
+
 ## The normal standard
 
 Normal accumulation is how ordinary kernels add up a sum. It adds the terms
 in index order, or in 2 or 4 SIMD-style lanes (lane i adds the terms
-i, i + L, i + 2L, ... in order, then the lanes are combined), in the
+i, i + L, i + 2L, ... in order, then the lanes are combined; softmax's
+sums also in 8, 16, or 32, as x86 and 16-bit kernels keep them), in the
 accumulator format A, rounding each product and then adding it. Where adding
 the next value would overflow, it starts a new partial sum (Lemma O). Its
 index-order output is the normal answer.
@@ -1664,10 +1851,16 @@ products of column blocks of A with row blocks of B, added up block by block.
 
 With L lanes, lane i adds the terms i, i + L, i + 2L, ... in order, then the L
 lane sums are combined: in order, pairwise (the first ceil(L/2), then the
-rest), or by folding the upper half onto the lower ((T_0 + T_2), (T_1 + T_3),
-then their sum). This is a summation tree, so Lemma S applies: its internal
-nodes are each lane's running sums from its second term on and the
-combination's nodes. Each lane is a chain, so Lemma B bounds its running sums
+rest), by folding the upper half onto the lower until one total is left
+(lane i joins lane i + h for h = L/2, L/4, ..., 1; with 4 lanes
+(T_0 + T_2), (T_1 + T_3), then their sum), or by folding once (h = L/2)
+and then joining the L/2 results in order. With a tail, the lanes take
+only the whole blocks, the first m = n - (n mod L) terms, and the other
+terms are then added to the combined total one at a time, in index order.
+This is a summation tree, so Lemma S applies: its internal
+nodes are each lane's running sums from its second term on, the
+combination's nodes, and with a tail the running sums of index order from
+term m + 1 on (each tail addition gives the sum of every term up to it). Each lane is a chain, so Lemma B bounds its running sums
 from its sums at block ends, or they are taken exactly (blocks of one term).
 The lane totals are exact, so the combination's nodes are exact. A tree with n leaves has at most n - 1 additions on any path,
 so Growth(n - 1) serves every order.
@@ -1687,7 +1880,9 @@ empty lane joins none).
 ### The normal bound
 
 The normal tolerance bounds index order and lanes 2 and 4 (with every
-combination above) at once: it is Lemma S with Growth(n - 1) and the largest of
+combination above), and for softmax's sums lanes 8 and 16 as well (combined in
+order and folded) and the trees of the kernels in a narrower format
+(`logsumexp.md`, The sum), at once: it is Lemma S with Growth(n - 1) and the largest of
 their node sums. Per output element it takes, for each order, an integer
 N >= 2 (mass + sum of |node|):
 

@@ -64,15 +64,20 @@ from .formats import (
 from .arithmetic.basic import add, divide, multiply, reciprocal, subtract
 from .array.indexing.scatter import scatter_add
 from .foundations.conversion import convert_float_format
+from .elementary.exp_log import exp, expm1, log, log1p
+from .elementary.hyperbolic import tanh
+from .elementary.logistic import sigmoid
 from .elementary.power import rsqrt, sqrt
 from .linalg.matrix_function import matrix_exp, matrix_exp_frechet
 from .linalg.products import gemm, matmul
 from .nn.attention import scaled_dot_product_attention
 from .nn.conv import convolution
+from .nn.normalization import batch_norm, layer_norm, rms_norm
+from .nn.softmax import log_softmax, softmax
 from .ops.any_of import any_of
-from .reduction.arithmetic import sum
+from .reduction.arithmetic import logsumexp, sum
 from .scan.cumulative import cumulative_sum
-from .statistics.descriptive.dispersion import var
+from .statistics.descriptive.dispersion import std, var
 from .statistics.descriptive.location import mean
 from .result import Outputs, Result
 from .values import ComplexValue, FloatValue
@@ -121,11 +126,24 @@ __all__ = [
     "scatter_add",
     "cumulative_sum",
     "convolution",
+    "exp",
+    "expm1",
+    "log",
+    "log1p",
     "rsqrt",
+    "sigmoid",
     "sqrt",
+    "tanh",
     "sum",
+    "logsumexp",
+    "softmax",
+    "log_softmax",
+    "rms_norm",
+    "layer_norm",
+    "batch_norm",
     "mean",
     "var",
+    "std",
     "matmul",
     "gemm",
     "scaled_dot_product_attention",

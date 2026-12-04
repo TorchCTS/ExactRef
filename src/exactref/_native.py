@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import functools
 import math
+from array import array as _pyarray
 from collections.abc import Callable, Sequence
 from typing import TypeVar
 
@@ -119,6 +120,23 @@ scan_flagged = _c.scan_flagged
 operand_parts = _c.operand_parts
 interleave = _c.interleave
 pair_flags = _c.pair_flags
+
+
+def take_records(data: bytes, width: int, positions: Sequence[int]) -> bytes:
+    """The ``width``-byte records of ``data`` at ``positions``: a ``range``, an ``array("q")``, or any sequence of
+    ints (converted once). A position outside the records raises IndexError."""
+    if isinstance(positions, range):
+        return _c.take_records(data, width, None, positions.start, positions.step, len(positions))
+    if not isinstance(positions, _pyarray) or positions.typecode != "q":
+        positions = _pyarray("q", positions)
+    return _c.take_records(data, width, positions.tobytes(), 0, 0, 0)
+
+
+def strided_positions(sizes: Sequence[int], strides: Sequence[int]) -> _pyarray:
+    """``sum(i[a] * strides[a])`` for each index ``i`` of ``sizes``, row-major, as an ``array("q")``."""
+    found = _pyarray("q")
+    found.frombytes(_c.strided_positions(tuple(sizes), tuple(strides)))
+    return found
 product_reference = _c.product_reference
 product_bounds = _c.product_bounds
 product_normal = _c.product_normal
@@ -206,9 +224,34 @@ quotient_reference = _c.quotient_reference
 quotient_bounds = _c.quotient_bounds
 quotient_normal = _c.quotient_normal
 quotient_backward_reference = _c.quotient_backward_reference
+complex_function_reference = _c.complex_function_reference
+complex_function_bounds = _c.complex_function_bounds
+complex_function_normal = _c.complex_function_normal
+complex_function_gradient_reference = _c.complex_function_gradient_reference
+function_reference = _c.function_reference
+function_bounds = _c.function_bounds
+function_normal = _c.function_normal
+# softmax, log_softmax and logsumexp over a range of rows (csrc/softmax.c)
+softmax_reference = _c.softmax_reference
+softmax_backward_bounds = _c.softmax_backward_bounds
+softmax_backward_normal = _c.softmax_backward_normal
+softmax_bounds = _c.softmax_bounds
+softmax_normal = _c.softmax_normal
+# rms_norm, layer_norm and batch_norm (csrc/normalize.c)
+norm_reference = _c.norm_reference
+norm_gradient_reference = _c.norm_gradient_reference
+norm_rows = _c.norm_rows
+norm_rows_fill = _c.norm_rows_fill
+norm_running_reference = _c.norm_running_reference
+complex_logsumexp_reference = _c.complex_logsumexp_reference
+complex_logsumexp_normal = _c.complex_logsumexp_normal
+complex_logsumexp_bounds = _c.complex_logsumexp_bounds
+complex_logsumexp_gradient_reference = _c.complex_logsumexp_gradient_reference
 root_reference = _c.root_reference
 root_bounds = _c.root_bounds
 root_normal = _c.root_normal
+estimate_bounds = _c.estimate_bounds
+estimate_values = _c.estimate_values
 complex_root_reference = _c.complex_root_reference
 complex_root_bounds = _c.complex_root_bounds
 complex_root_normal = _c.complex_root_normal
@@ -219,6 +262,7 @@ running_normal = _c.running_normal
 # var's kernels over a range of outputs (csrc/product.c, proofs/var.md)
 var_reference = _c.var_reference
 var_welford = _c.var_welford
+welford_normal = _c.welford_normal
 var_backward_reference = _c.var_backward_reference
 fft_reference = _c.fft_reference
 fft_tolerance = _c.fft_tolerance
@@ -238,10 +282,10 @@ mma_slack = _c.mma_slack
 
 
 def run(calls: Sequence[Callable[[], _T]], workers: int | None = None) -> list[_T]:
-    """The results of ``calls``, in order: functions of no arguments, each a call into the C,
-    which releases the GIL while it computes, run on up to ``workers`` threads (default
-    ``default_workers()``). Only the C calls run on the threads' behalf; their results come
-    back to the calling thread."""
+    """The results of ``calls``, in order: functions of no arguments, run on up to ``workers``
+    threads (default ``default_workers()``), their results coming back to the calling thread.
+    Each is a call into the C, which releases the GIL while it computes, or Python whose work is
+    mostly such calls (a block of a backward's chain)."""
     workers = default_workers() if workers is None else workers
     if workers <= 1 or len(calls) <= 1:
         return [call() for call in calls]
@@ -345,6 +389,11 @@ def expm1_end(x, p: int, up: bool):
     """e**x - 1 for a dyadic ``x >= 0`` (below 2**4), rounded down or up to ``p`` bits: the end the
     attention tolerance takes (``csrc/attention_tol.c``). OverflowError for an exponent beyond 2**61."""
     return _c.expm1_end(x, p, up)
+
+
+def expm1_bounds(x, p: int):
+    """``(lo, hi)``: dyadics enclosing e**x - 1 for a dyadic ``x != 0`` below 2**62 in magnitude (Lemma J)."""
+    return _c.expm1_bounds(x, p)
 
 
 def exp_near_one(x, p: int):

@@ -123,6 +123,45 @@ float64: NVIDIA documents `rsqrtf` within 2 units and `rsqrt` within 1 unit
 of the correctly rounded result, which is at most half a unit from the exact
 value. It has no `run()`: a one-step function fixes no rounding sequence.
 
+## rsqrt_estimate
+
+`rsqrt_estimate()` describes PyTorch's bfloat16 `rsqrt` (and `x.pow(-0.5)`) on
+a Linux ARM CPU: the kernel of `reciprocal.md`, Arm's reciprocal estimate,
+with the same two paths. The scalar path is 1 / sqrt(x) with the square root
+taken in float32 and rounded to bfloat16 (equal to the correctly rounded
+square root on every bfloat16 input, checked in MPFR), then its reciprocal
+rounded to bfloat16: this section's model with C bfloat16. The vector path is
+`sqrt().reciprocal()`: the square root in float32 rounded to bfloat16 (two
+roundings, as the hardware makes them; `csrc/estimate.c` computes the float32
+root with an integer square root and its remainder), then the estimate
+E of `reciprocal.md`. With FPCR.FZ set the square root reads a subnormal x as
+a zero of its sign, whose estimate is an infinity of that sign.
+
+The square root is non-decreasing and the estimate non-increasing in its
+input's magnitude (`reciprocal.md`, Lemma E1), so the vector path is
+non-increasing in x, and its bounds for an earlier result are found as in
+`reciprocal.md`, from the bfloat16 values in reach nearest to zero and
+furthest from it; a negative input gives NaN. Over every positive finite
+bfloat16 input the vector path and the two roundings are equal on 23,972 and
+one step apart on 8,667 (checked exhaustively). The model's range for an
+exact input holds the two roundings' value and the correctly rounded
+1 / sqrt(x) (The model, the bounds), which differ on some inputs: on 381
+positive inputs the range holding both paths spans three values, of which the
+middle one is a path's.
+
+The answers are `reciprocal.md`'s: `covers` and `may_be` hold where either
+path's do, `tolerance` and `finite_range` are those of the range holding both.
+The backward takes PyTorch's formula `(-0.5 * grad) * result**3`, the cube as
+two products, each step rounded to bfloat16: on the scalar path `multiply`
+three times on the scalar path's forward result, as this section's backward
+with C bfloat16 but with the range not widened to hold the reference, on the
+vector path `multiply` three times
+on an operand holding the estimates, as in `reciprocal.md`. Between the two
+paths' gradients up to 5 bfloat16 values lie that neither path gives (MPFR,
+the inputs where the paths differ, the gradients 1, 0.7109375, and
+1.3671875), so the backward's answers too hold where either path's do. It has
+no `run()` and no normal answer.
+
 ## Uncertain inputs
 
 An input that is an earlier result is any value in [x_lo, x_hi]
@@ -387,7 +426,8 @@ rounding. Conjugating is exact. By Lemma 3 the tolerance is measured from
 this backward's reference to the last product's interval. That interval
 holds what implementations compute from a forward output they stored; the
 reference comes from the exact value, so it need not lie in the interval
-itself.
+itself, and the range is widened to hold it (`foundations.md`, A chain's
+range holds the reference).
 
 **Uncertain inputs** go through the same products. **The normal answer** is
 the chain's: `multiply.md`'s normal answer at each step, on the forward's

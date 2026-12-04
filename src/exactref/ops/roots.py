@@ -18,13 +18,15 @@ from fractions import Fraction
 from .. import _native
 from .._array import Array
 from .._fenv import ieee
-from ..algorithm import Algorithm, ErrorModel
+from ..algorithm import ErrorModel
 from ..boundaries import NO_INTEGER_GRADIENT, Boundary, OpSpec, Uses, register
 from ..convert import asarray
 from ..exact import ExactArray
 from ..formats import Format, Rounding, _float_codes, _part_format, float32, float64, get_format, uint8
-from ..result import Bounds, Result, check_standard, check_ulps
+from ..result import Bounds, Result, check_ulps
+from ._estimate import EstimateAlgorithm
 from ._operands import Operand, grad_operand, operand
+from ._paths import ElementwiseAlgorithm
 from ._product_core import combined
 from ._rounding import bound_precision, compute_format, encode_options, output_format, tolerance_ulps
 from .any_of import _widest
@@ -263,7 +265,7 @@ def _complex_gradient(op: str, name: str, z, grad, dtype, rounding, overflow, wo
 
     def tolerance(compute, ulps, flush, standard, workers=None) -> dict[str, Bounds]:
         # the chain's range, measured from this gradient's own reference (Lemma 3)
-        return {"g": _widest(rounded, [chain()._bounds_of(compute, ulps, flush, standard, workers)])}
+        return {"g": _widest(rounded, [chain()._bounds_of(compute, ulps, flush, standard, workers)], workers, hold=model in (_SQRT, _RSQRT))}
 
     def normal(compute, flush, workers=None) -> dict[str, Array]:
         return {"g": chain().normal(compute, flush_to_zero=flush, workers=workers)}
@@ -436,13 +438,7 @@ def rsqrt(x, *, dtype: Format | str | None = None, rounding: Rounding = Rounding
 rsqrt.backward = _rsqrt_backward
 
 
-def _check(standard: str, ulps) -> None:
-    """A query's ``standard`` and ``ulps``, checked before any work."""
-    check_standard(standard)
-    check_ulps(ulps)
-
-
-class RsqrtDirect(Algorithm):
+class RsqrtDirect(ElementwiseAlgorithm):
     """``rsqrt`` by one library function: a value of the compute format within ``ulps`` units in
     the last place of the exact ``1 / sqrt(x)``, then the rounding to the output
     (``proofs/rsqrt.md``, rsqrt_direct). ``ulps`` defaults to 5/2 for a compute format of
@@ -484,91 +480,12 @@ class RsqrtDirect(Algorithm):
     def _backward(self, x, grad, dtype, rounding, overflow, workers) -> Result:
         return _rsqrt_gradient(x, grad, dtype, rounding, overflow, workers, _RSQRT_DIRECT, self._default)["grad_x"]
 
-    @ieee
-    def tolerance(self, x, *, dtype: Format | str | None = None, rounding: Rounding = Rounding.NEAREST_EVEN, overflow: str | None = None,
-                  compute: Format | str | None = None, ulps=None, flush_to_zero: bool = False, standard: str = "normal",
-                  workers: int | None = None) -> Array:
-        """Worst-case ``|output - rsqrt(x).rounded|`` per element over this algorithm's finite outputs, as
-        ``Result.tolerance`` describes; the arguments are ``rsqrt``'s and ``Result.tolerance``'s."""
-        _check(standard, ulps)
-        return self._forward(x, dtype, rounding, overflow, workers).tolerance(compute, ulps=ulps, flush_to_zero=flush_to_zero, standard=standard,
-                                                                             workers=workers)
-
-    @ieee
-    def finite_range(self, x, *, dtype: Format | str | None = None, rounding: Rounding = Rounding.NEAREST_EVEN, overflow: str | None = None,
-                     compute: Format | str | None = None, ulps=None, flush_to_zero: bool = False, standard: str = "normal",
-                     workers: int | None = None) -> tuple[Array, Array]:
-        """The lowest and highest finite output per element, as ``Result.finite_range`` describes; the arguments are
-        ``tolerance``'s."""
-        _check(standard, ulps)
-        return self._forward(x, dtype, rounding, overflow, workers).finite_range(compute, ulps=ulps, flush_to_zero=flush_to_zero, standard=standard,
-                                                                                workers=workers)
-
-    @ieee
-    def may_be(self, kind: str, x, *, dtype: Format | str | None = None, rounding: Rounding = Rounding.NEAREST_EVEN, overflow: str | None = None,
-               compute: Format | str | None = None, ulps=None, flush_to_zero: bool = False, standard: str = "normal",
-               workers: int | None = None) -> Array:
-        """Where this algorithm may output ``kind`` (``"+inf"``, ``"-inf"`` or ``"nan"``), as ``Result.may_be``
-        describes; the arguments after ``kind`` are ``tolerance``'s."""
-        _check(standard, ulps)
-        return self._forward(x, dtype, rounding, overflow, workers).may_be(kind, compute, ulps=ulps, flush_to_zero=flush_to_zero, standard=standard,
-                                                                          workers=workers)
-
-    @ieee
-    def covers(self, output, x, *, dtype: Format | str | None = None, rounding: Rounding = Rounding.NEAREST_EVEN, overflow: str | None = None,
-               compute: Format | str | None = None, ulps=None, flush_to_zero: bool = False, standard: str = "normal",
-               workers: int | None = None) -> Array:
-        """Where this algorithm can produce ``output``'s value, as ``Result.covers`` describes; the arguments after
-        ``output`` are ``tolerance``'s."""
-        _check(standard, ulps)
-        return self._forward(x, dtype, rounding, overflow, workers).covers(output, compute, ulps=ulps, flush_to_zero=flush_to_zero,
-                                                                          standard=standard, workers=workers)
-
-    @ieee
-    def backward_tolerance(self, x, grad, *, dtype: Format | str | None = None, rounding: Rounding = Rounding.NEAREST_EVEN,
-                           overflow: str | None = None, compute: Format | str | None = None, ulps=None, flush_to_zero: bool = False,
-                           standard: str = "normal", workers: int | None = None) -> Array:
-        """Worst-case ``|output - rsqrt.backward(x, grad).rounded.grad_x|`` per element over the finite gradients of
-        PyTorch's formula on this algorithm's result; the arguments are ``rsqrt.backward``'s and
-        ``Result.tolerance``'s."""
-        _check(standard, ulps)
-        return self._backward(x, grad, dtype, rounding, overflow, workers).tolerance(compute, ulps=ulps, flush_to_zero=flush_to_zero,
-                                                                                    standard=standard, workers=workers)
-
-    @ieee
-    def backward_finite_range(self, x, grad, *, dtype: Format | str | None = None, rounding: Rounding = Rounding.NEAREST_EVEN,
-                              overflow: str | None = None, compute: Format | str | None = None, ulps=None, flush_to_zero: bool = False,
-                              standard: str = "normal", workers: int | None = None) -> tuple[Array, Array]:
-        """The lowest and highest finite gradient per element; the arguments are ``backward_tolerance``'s."""
-        _check(standard, ulps)
-        return self._backward(x, grad, dtype, rounding, overflow, workers).finite_range(compute, ulps=ulps, flush_to_zero=flush_to_zero,
-                                                                                       standard=standard, workers=workers)
-
-    @ieee
-    def backward_may_be(self, kind: str, x, grad, *, dtype: Format | str | None = None, rounding: Rounding = Rounding.NEAREST_EVEN,
-                        overflow: str | None = None, compute: Format | str | None = None, ulps=None, flush_to_zero: bool = False,
-                        standard: str = "normal", workers: int | None = None) -> Array:
-        """Where the gradient may be ``kind``; the arguments after ``kind`` are ``backward_tolerance``'s."""
-        _check(standard, ulps)
-        return self._backward(x, grad, dtype, rounding, overflow, workers).may_be(kind, compute, ulps=ulps, flush_to_zero=flush_to_zero,
-                                                                                 standard=standard, workers=workers)
-
-    @ieee
-    def backward_covers(self, output, x, grad, *, dtype: Format | str | None = None, rounding: Rounding = Rounding.NEAREST_EVEN,
-                        overflow: str | None = None, compute: Format | str | None = None, ulps=None, flush_to_zero: bool = False,
-                        standard: str = "normal", workers: int | None = None) -> Array:
-        """Where the gradient can be ``output``'s value; the arguments after ``output`` are ``backward_tolerance``'s."""
-        _check(standard, ulps)
-        return self._backward(x, grad, dtype, rounding, overflow, workers).covers(output, compute, ulps=ulps, flush_to_zero=flush_to_zero,
-                                                                                 standard=standard, workers=workers)
-
-
 def rsqrt_direct(ulps=None) -> RsqrtDirect:
     """The algorithm ``RsqrtDirect``: ``1 / sqrt(x)`` by one library function within ``ulps``."""
     return RsqrtDirect(ulps)
 
 
-class SqrtPolar(Algorithm):
+class SqrtPolar(ElementwiseAlgorithm):
     """A complex ``sqrt`` by the polar method, as PyTorch's CUDA kernels compute it:
     ``r = sqrt(hypot(a, b))`` and ``th = atan2(b, a) / 2``, then ``r * cos(th)`` and
     ``r * sin(th)``, each library function within its ``ulps`` units in the last place in the
@@ -604,90 +521,46 @@ class SqrtPolar(Algorithm):
             raise TypeError(f"sqrt_polar supports complex inputs, not {operand(z).array.dtype.name}")
         return _complex_gradient("sqrt", "grad_z", z, grad, dtype, rounding, overflow, workers, _SQRT_POLAR, self.ulps)["grad_z"]
 
-    @ieee
-    def tolerance(self, z, *, dtype: Format | str | None = None, rounding: Rounding = Rounding.NEAREST_EVEN, overflow: str | None = None,
-                  compute: Format | str | None = None, ulps=None, flush_to_zero: bool = False, standard: str = "normal",
-                  workers: int | None = None) -> Array:
-        """Worst-case ``|output - sqrt(z).rounded|`` per element over this algorithm's finite outputs, as
-        ``Result.tolerance`` describes; the arguments are ``sqrt``'s and ``Result.tolerance``'s."""
-        _check(standard, ulps)
-        return self._forward(z, dtype, rounding, overflow, workers).tolerance(compute, ulps=ulps, flush_to_zero=flush_to_zero, standard=standard,
-                                                                             workers=workers)
-
-    @ieee
-    def finite_range(self, z, *, dtype: Format | str | None = None, rounding: Rounding = Rounding.NEAREST_EVEN, overflow: str | None = None,
-                     compute: Format | str | None = None, ulps=None, flush_to_zero: bool = False, standard: str = "normal",
-                     workers: int | None = None) -> tuple[Array, Array]:
-        """The lowest and highest finite output per element, as ``Result.finite_range`` describes; the arguments are
-        ``tolerance``'s."""
-        _check(standard, ulps)
-        return self._forward(z, dtype, rounding, overflow, workers).finite_range(compute, ulps=ulps, flush_to_zero=flush_to_zero, standard=standard,
-                                                                                workers=workers)
-
-    @ieee
-    def may_be(self, kind: str, z, *, dtype: Format | str | None = None, rounding: Rounding = Rounding.NEAREST_EVEN, overflow: str | None = None,
-               compute: Format | str | None = None, ulps=None, flush_to_zero: bool = False, standard: str = "normal",
-               workers: int | None = None) -> Array:
-        """Where this algorithm may output ``kind`` (``"+inf"``, ``"-inf"`` or ``"nan"``), as ``Result.may_be``
-        describes; the arguments after ``kind`` are ``tolerance``'s."""
-        _check(standard, ulps)
-        return self._forward(z, dtype, rounding, overflow, workers).may_be(kind, compute, ulps=ulps, flush_to_zero=flush_to_zero, standard=standard,
-                                                                          workers=workers)
-
-    @ieee
-    def covers(self, output, z, *, dtype: Format | str | None = None, rounding: Rounding = Rounding.NEAREST_EVEN, overflow: str | None = None,
-               compute: Format | str | None = None, ulps=None, flush_to_zero: bool = False, standard: str = "normal",
-               workers: int | None = None) -> Array:
-        """Where this algorithm can produce ``output``'s value, as ``Result.covers`` describes; the arguments after
-        ``output`` are ``tolerance``'s."""
-        _check(standard, ulps)
-        return self._forward(z, dtype, rounding, overflow, workers).covers(output, compute, ulps=ulps, flush_to_zero=flush_to_zero,
-                                                                          standard=standard, workers=workers)
-
-    @ieee
-    def backward_tolerance(self, z, grad, *, dtype: Format | str | None = None, rounding: Rounding = Rounding.NEAREST_EVEN,
-                           overflow: str | None = None, compute: Format | str | None = None, ulps=None, flush_to_zero: bool = False,
-                           standard: str = "normal", workers: int | None = None) -> Array:
-        """Worst-case ``|output - sqrt.backward(z, grad).rounded.grad_z|`` per element over the finite gradients of
-        PyTorch's formula on this algorithm's result; the arguments are ``sqrt.backward``'s and
-        ``Result.tolerance``'s."""
-        _check(standard, ulps)
-        return self._backward(z, grad, dtype, rounding, overflow, workers).tolerance(compute, ulps=ulps, flush_to_zero=flush_to_zero,
-                                                                                    standard=standard, workers=workers)
-
-    @ieee
-    def backward_finite_range(self, z, grad, *, dtype: Format | str | None = None, rounding: Rounding = Rounding.NEAREST_EVEN,
-                              overflow: str | None = None, compute: Format | str | None = None, ulps=None, flush_to_zero: bool = False,
-                              standard: str = "normal", workers: int | None = None) -> tuple[Array, Array]:
-        """The lowest and highest finite gradient per element; the arguments are ``backward_tolerance``'s."""
-        _check(standard, ulps)
-        return self._backward(z, grad, dtype, rounding, overflow, workers).finite_range(compute, ulps=ulps, flush_to_zero=flush_to_zero,
-                                                                                       standard=standard, workers=workers)
-
-    @ieee
-    def backward_may_be(self, kind: str, z, grad, *, dtype: Format | str | None = None, rounding: Rounding = Rounding.NEAREST_EVEN,
-                        overflow: str | None = None, compute: Format | str | None = None, ulps=None, flush_to_zero: bool = False,
-                        standard: str = "normal", workers: int | None = None) -> Array:
-        """Where the gradient may be ``kind``; the arguments after ``kind`` are ``backward_tolerance``'s."""
-        _check(standard, ulps)
-        return self._backward(z, grad, dtype, rounding, overflow, workers).may_be(kind, compute, ulps=ulps, flush_to_zero=flush_to_zero,
-                                                                                 standard=standard, workers=workers)
-
-    @ieee
-    def backward_covers(self, output, z, grad, *, dtype: Format | str | None = None, rounding: Rounding = Rounding.NEAREST_EVEN,
-                        overflow: str | None = None, compute: Format | str | None = None, ulps=None, flush_to_zero: bool = False,
-                        standard: str = "normal", workers: int | None = None) -> Array:
-        """Where the gradient can be ``output``'s value; the arguments after ``output`` are ``backward_tolerance``'s."""
-        _check(standard, ulps)
-        return self._backward(z, grad, dtype, rounding, overflow, workers).covers(output, compute, ulps=ulps, flush_to_zero=flush_to_zero,
-                                                                                 standard=standard, workers=workers)
-
-
-
-
 def sqrt_polar(ulps=None) -> SqrtPolar:
     """The algorithm ``SqrtPolar``: a complex ``sqrt`` by the polar method, each library function within its ``ulps``."""
     return SqrtPolar(ulps)
 
 
-__all__ = ["sqrt", "rsqrt", "rsqrt_direct", "RsqrtDirect", "sqrt_polar", "SqrtPolar"]
+class RsqrtEstimate(EstimateAlgorithm):
+    """PyTorch's bfloat16 ``rsqrt`` (and ``x.pow(-0.5)``) on a Linux ARM CPU: per element either
+    ``rsqrt``'s two roundings in bfloat16 (the kernel's scalar path), or Arm's reciprocal
+    estimate of the rounded square root, itself rounded to bfloat16 (its vector path,
+    ``sqrt().reciprocal()`` with ``vrecpeq_f32``: the square root rounded to float32 and then
+    to bfloat16; up to 1.70 steps from the exact value). Which path an element takes depends on its position, the input's strides and
+    the threads, and the two values are at most one step apart. ``covers`` and ``may_be`` hold
+    where either path's do; ``tolerance`` and ``finite_range`` are for the range holding both.
+    The bounds are measured from ``rsqrt``'s reference; with ``flush_to_zero`` a subnormal input
+    reads as zero and the estimate is the one with flush to zero (FPCR.FZ). The backward forms
+    bound PyTorch's formula ``(-0.5 * grad) * result**3`` on either path's result, the cube as
+    two products, each step rounded to bfloat16. bfloat16 inputs and outputs only; ``compute``
+    is bfloat16 and there is no ``ulps``. No ``run()`` and no normal answer: the path depends on
+    positions and threads (``proofs/rsqrt.md``, Arm's reciprocal estimate)."""
+
+    op = "rsqrt"
+    name = "rsqrt_estimate"
+    description = ("PyTorch's Linux ARM bfloat16 rsqrt: per element the square root and its reciprocal each rounded to bfloat16, or Arm's "
+                   "reciprocal estimate of the rounded square root, rounded to bfloat16")
+    _code = 1
+
+    def _scalar(self, x, dtype, rounding, overflow, workers) -> Result:
+        return rsqrt(x, dtype=dtype, rounding=rounding, overflow=overflow, workers=workers)
+
+    def _scalar_backward(self, x, grad, dtype, rounding, overflow, workers) -> Result:
+        return _rsqrt_backward(x, grad, dtype=dtype, rounding=rounding, overflow=overflow, workers=workers)["grad_x"]
+
+    def _formula(self, r, grad) -> Result:
+        # (-0.5 * grad) * ((r * r) * r)
+        return multiply(multiply(grad, -0.5), multiply(multiply(r, r), r))
+
+
+def rsqrt_estimate() -> RsqrtEstimate:
+    """The algorithm ``RsqrtEstimate``: PyTorch's bfloat16 ``rsqrt`` on a Linux ARM CPU."""
+    return RsqrtEstimate()
+
+
+__all__ = ["sqrt", "rsqrt", "rsqrt_direct", "rsqrt_estimate", "RsqrtDirect", "RsqrtEstimate", "sqrt_polar", "SqrtPolar"]

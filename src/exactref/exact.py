@@ -127,9 +127,8 @@ class ExactArray:
                 positions = [p % size for p in positions]
         if len(positions) != math.prod(shape):
             raise ValueError(f"{len(positions)} positions do not fill shape {shape}")
-        rows = [p * c + j for p in positions for j in range(c)]
-        return ExactArray._from_storage(shape, c, bytes(self._flags[i] for i in rows),
-                                        b"".join(self._midpoints[i * _WIDTH : (i + 1) * _WIDTH] for i in rows))
+        return ExactArray._from_storage(shape, c, _native.take_records(bytes(self._flags), c, positions),
+                                        _native.take_records(bytes(self._midpoints), c * _WIDTH, positions))
 
     def paired(self, shape) -> ExactArray:
         """A real array's entries read in pairs (real part, imaginary part) as a complex array

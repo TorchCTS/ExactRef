@@ -409,7 +409,7 @@ limitations.
 
 **Model.** An implementation computes the gradients from the inputs, rounding
 only at these boundaries in the compute format F (library `exp` within c ulps,
-`ulps`, default 2):
+`ulps`, default 1):
 
 1. to 6. the forward's steps 1 to 6 (`scaled_dot_product_attention.md`): the
    scores, the scale factor, the logits, the row maximum, the shift and exp,

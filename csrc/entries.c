@@ -324,6 +324,81 @@ int decide_rounding(bigint *bits, entry *x, int *none, const floatfmt *f, int rn
     return rc;
 }
 
+/* The encoding and entry of a value that lies strictly inside the enclosure (lo, hi) of its magnitude, 0 <= lo <= hi,
+   with the sign neg: a transcendental value equals no dyadic, so it is strictly inside (foundations.md,
+   Transcendental values). It is decided where both ends lie in one unit interval [r, r + 1] 2**-u at 130 bits or
+   the format's precision plus 3, whichever is more: no rounding of f changes strictly inside that interval, so the
+   value rounds as its middle does, even where an end of the enclosure is an end of the interval. An enclosure from
+   0 is decided where its upper end is below a quarter of f's smallest value: every such value rounds alike, and a
+   point there stands for it. *none while the enclosure must narrow. */
+int unit_rounding(bigint *bits, entry *x, int *none, const floatfmt *f, int rnd, int ovf, const dyad *lo, const dyad *hi, int neg) {
+    *none = 1;
+    if (!hi->m.n) return 0;
+    int64_t width = f->man_bits + 3 > 130 ? f->man_bits + 3 : 130;
+    dyad a, b, pt;
+    bigint r, t, one;
+    dyad_init(&a);
+    dyad_init(&b);
+    dyad_init(&pt);
+    big_init(&r);
+    big_init(&t);
+    big_init(&one);
+    int rc = big_set_word(&one, 1, 0), wide = 0;
+    if (!rc && !lo->m.n) {
+        /* (0, hi]: every such value rounds as one point does */
+        int64_t top = hi->e + big_bits(&hi->m) - 1;
+        if (top < f->emin - f->man_bits - 3) {
+            int64_t at = top > -4 * EXACT_LIMIT ? top : -4 * EXACT_LIMIT;
+            /* a point there stands for the value, in the rounding and in the entry (exp.md, Far outside the format) */
+            if (!(rc = big_set_bit(&r, width - 1)) && !(rc = big_add(&t, &r, &one)) && !(rc = dyad_from_big(&a, &r, at - (width - 1))) &&
+                !(rc = dyad_from_big(&b, &t, at - (width - 1))) && !(rc = big_shl(&pt.m, &r, 1)) && !(rc = big_add(&pt.m, &pt.m, &one))) {
+                pt.e = at - width;
+                *none = 0;
+            }
+        }
+    } else if (!rc) {
+        int64_t u = width - 1 - (lo->e + big_bits(&lo->m) - 1);
+        if (!(rc = dyad_to_fixed(&r, lo, u, 0)) && !(rc = dyad_to_fixed(&t, hi, u, 1))) {
+            /* t = ceil(hi 2**u): r where the ends are one grid point, and at most r + 1 inside one unit interval */
+            bigint next;
+            big_init(&next);
+            if (!(rc = big_add(&next, &r, &one)) && (!big_cmp_mag(&t, &r) || !big_cmp_mag(&t, &next)) && !(rc = dyad_from_big(&a, &r, -u)) &&
+                !(rc = dyad_from_big(&b, &next, -u)) && !(rc = big_shl(&pt.m, &r, 1)) && !(rc = big_add(&pt.m, &pt.m, &one))) {
+                pt.e = -u - 1;
+                *none = 0;
+            }
+            big_free(&next);
+        }
+    }
+    if (!rc && !*none) {
+        a.m.neg = a.m.n && neg;
+        b.m.neg = b.m.n && neg;
+        pt.m.neg = neg;
+        if (!(rc = encode_dyad(bits, f, &pt, rnd, ovf))) rc = neg ? entry_interval(x, &wide, &b, &a) : entry_interval(x, &wide, &a, &b);
+        if (!rc && wide) rc = EXACTREF_INTERNAL;
+    }
+    dyad_free(&a);
+    dyad_free(&b);
+    dyad_free(&pt);
+    big_free(&r);
+    big_free(&t);
+    big_free(&one);
+    return rc;
+}
+
+/* unit_rounding for a signed enclosure [lo, hi] of a value that is no dyadic: *none also while the enclosure holds
+   numbers of both signs. */
+int interval_rounding(bigint *bits, entry *x, int *none, const floatfmt *f, int rnd, int ovf, const dyad *lo, const dyad *hi) {
+    *none = 1;
+    int low = lo->m.n ? (lo->m.neg ? -1 : 1) : 0, high = hi->m.n ? (hi->m.neg ? -1 : 1) : 0;
+    if (low >= 0 && high > 0) return unit_rounding(bits, x, none, f, rnd, ovf, lo, hi, 0);
+    if (high > 0 || low >= 0) return 0;
+    /* below zero: the magnitude's ends change places */
+    dyad a = *hi, b = *lo; /* read-only views of -hi and -lo */
+    a.m.neg = b.m.neg = 0;
+    return unit_rounding(bits, x, none, f, rnd, ovf, &a, &b, 1);
+}
+
 /* Whether the dyadic b is 0 or a multiple of ulp(b) / 2 in f: every point where rounding to f
    changes is such a grid point. */
 static int on_grid(const floatfmt *f, const dyad *b) {

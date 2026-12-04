@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import math
 import operator
 from collections.abc import Iterator, Sequence
 
+from .. import _native
 from .._array import row_major_strides
 
 
@@ -24,6 +26,46 @@ def broadcast_index(index: tuple[int, ...], shape: tuple[int, ...]) -> tuple[int
     """Map an index of a broadcast shape back to an operand of ``shape``."""
     trimmed = index[len(index) - len(shape) :] if shape else ()
     return tuple(0 if n == 1 else i for i, n in zip(trimmed, shape))
+
+
+def strided_positions(sizes: Sequence[int], strides: Sequence[int]) -> Sequence[int]:
+    """``sum(i[a] * strides[a])`` for each index ``i`` of ``sizes``, row-major: a ``range``
+    where the positions are one (``range(size)`` for every position in order), else an
+    ``array("q")``."""
+    if 0 in sizes:
+        return range(0)
+    # from the last axis outward, the positions so far are a range while each axis continues its even step
+    unit = range(1)
+    for n, s in zip(reversed(sizes), reversed(strides)):
+        if n == 1:
+            continue
+        if s != 0 and (len(unit) == 1 or s == unit.step * len(unit)):
+            step = s if len(unit) == 1 else unit.step
+            unit = range(unit.start, unit.start + step * len(unit) * n, step)
+            continue
+        return _native.strided_positions(sizes, strides)
+    return unit
+
+
+def broadcast_positions(shape: tuple[int, ...], operand_shape: tuple[int, ...]) -> Sequence[int]:
+    """For each element of ``shape`` (row-major), the position of the element of an operand of
+    ``operand_shape`` that broadcasting places there."""
+    pad = len(shape) - len(operand_shape)
+    strides = row_major_strides(operand_shape)
+    return strided_positions(shape, (0,) * pad + tuple(0 if m == 1 else s for m, s in zip(operand_shape, strides)))
+
+
+def broadcast_copies(shape: tuple[int, ...], operand_shape: tuple[int, ...]) -> tuple[Sequence[int], int]:
+    """``(gather, width)``: the positions in ``shape`` of each element's broadcast copies, the
+    elements of an operand of ``operand_shape`` in row-major order and each one's ``width``
+    copies in increasing position (width 0 for an operand with no elements)."""
+    full = (1,) * (len(shape) - len(operand_shape)) + tuple(operand_shape)
+    kept = [a for a, m in enumerate(full) if m != 1]
+    folded = [a for a, m in enumerate(full) if m == 1]
+    width = math.prod(shape[a] for a in folded) if math.prod(operand_shape) else 0
+    strides = row_major_strides(shape)
+    order = kept + folded
+    return strided_positions([shape[a] for a in order], [strides[a] for a in order]), width
 
 
 def unravel(flat: int, shape: tuple[int, ...]) -> tuple[int, ...]:

@@ -17,9 +17,9 @@ from ...exact import ExactArray
 from ...formats import Format, Rounding, _float_codes, float64, uint8
 from ...result import Bounds, Result
 from .._operands import operand, unflagged_radius
-from .._rounding import bound_precision, compute_format, encode_options, output_format, tolerance_ulps
+from .._rounding import MAX_PRECISION, bound_precision, compute_format, encode_options, output_format, tolerance_ulps
 from .._shapes import unravel
-from ._problem import DEFAULT_ULPS, MAX_PRECISION, Problem, check_dropout, kernel_settings, radius_bytes, radius_operand, read_rows, row_of
+from ._problem import DEFAULT_ULPS, Problem, check_dropout, kernel_settings, radius_bytes, radius_operand, read_rows, row_of
 
 register(
     OpSpec(
@@ -127,7 +127,7 @@ def scaled_dot_product_attention_backward(
 
     ``tolerance()`` budgets the required boundaries of the gradient
     computation: the forward's scores, scale factor, logits, shift, ``exp``
-    within ``ulps`` (default 2) and row sum, then the probabilities ``P``
+    within ``ulps`` (default 1) and row sum, then the probabilities ``P``
     (one rounding each), the accumulations of ``dP``, ``D``, ``grad_value``,
     ``dS K`` and ``dS^T Q``, the rounding of ``dP - D``, of ``dS`` and of the
     scale product, and the rounding to ``dtype``. The accumulations are normal
