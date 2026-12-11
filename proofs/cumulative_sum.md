@@ -49,8 +49,19 @@ gives each prefix's finite range, tolerance, and flags. The bound uses the
 line's own partial sums, so it is as tight as one rounding per addition
 allows; later prefixes have larger tolerances.
 
+**The last addition.** Where C is O and `rounding` is to nearest, the j-th
+prefix's last addition rounds to O itself, and that rounding is the output's
+(`foundations.md`, Lemma 3, The root's rounding). The interval is then the
+value before it, acc_(j-1) + x_j, within E_(j-1) of S_j with the j-th
+element's own rounding and read below added, and Lemma 3 rounds it to O
+with either tie and, with flush, R2 at C's smallest normal value; the flush
+of a running sum below that value (below) is then R2's. E_j itself keeps
+the rounding, for the next prefix. With a C wider than O, or a directed
+`rounding`, the interval is E_j's.
+
 - **A compute format that does not hold the inputs** rounds each element
-  first: E_j gains half a unit at |x_j|, and the first addition rounds too.
+  first: E_j gains half a unit at |x_j|. The first addition, of that value
+  to zero, stays exact, so E_1 is the half unit at |x_1| alone.
 - **Overflow.** Where |S_j| + E_j reaches C's overflow threshold the
   running sum may be an infinity, and every later prefix depends on it:
   from there on the line has no bound, and every flag is set. The same
@@ -61,6 +72,25 @@ allows; later prefixes have larger tolerances.
   threshold (`foundations.md`, Flush to zero between formats, R1)
   may be read as zero, or rounded to one where C does not hold it: E_j
   gains |x_j| for it.
+- **The first prefix.** S_1 = x_1 has no addition to round, and the
+  interval above would still meet Lemma 3's widening by the final
+  rounding, which charges an x_1 at a power of two the spacing of the
+  binade below it. So for an exact, finite x_1 the bounds come from the
+  values an implementation can have before its final rounding
+  (`foundations.md`, Lemma F with one term): x_1 itself, since adding it to
+  zero is exact; where C does not hold the inputs, also x_1 rounded to
+  nearest in C with either tie (an infinity where that rounding
+  overflows); and with flush, a zero where |x_1| is below its read
+  threshold (R1, at least C's smallest normal value, below which C's
+  rounding may flush too). Each is rounded to O as `rounding` says, R2
+  adding a zero where one lies below t(O), and the bounds are those values'
+  exact worst case (`finish.c`'s `candidate_bounds`). Where C holds the
+  inputs and no flush acts, the only value is x_1, whose rounding to O is
+  the reference: the tolerance is 0, also where O is narrower than the
+  input. Where C does not hold them, the bound is the conversion of x_1
+  through C to O, as `convert_float_format.md` bounds it. One term has one
+  order, so both standards take it. An earlier result's first element,
+  with its radius, keeps the interval.
 - **A wider accumulator.** PyTorch's CPU kernel keeps a float32 running sum
   in float64 and rounds each prefix to float32. That is this model with
   C = float64, `tolerance(compute="float64")`.
@@ -79,7 +109,14 @@ order is one of the orders. Where D u >= 1 there is no bound. Where the
 prefix's interval under this bound reaches C's overflow threshold on a side,
 some order's last addition may overflow there, and that side's infinity is
 flagged for the prefix (`foundations.md`, Lemma A); the later prefixes are
-their own sums and keep their bounds.
+their own sums and keep their bounds. Where the last addition's rounding is
+the output's (The last addition above), the interval is the value before it:
+gamma(D - 1) with D - 1 roundings below the last addition, j - 2 (j - 1
+where C does not hold the inputs, each element's own rounding staying), with
+flush 2 D 2**emin (1 + gamma(D - 1)) (the 2 D + 1 roundings above but the
+last addition's), and without it the same D elements' subnormal roundings;
+the larger of this and the value before the last addition in index order,
+while the overflow sides stay those of the rounded prefix.
 
 **Uncertain inputs.** For elements within radii r_i of their midpoints, the
 exact prefix moves by at most R_j = r_1 + ... + r_j, and the values that

@@ -1,1 +1,1 @@
-recursive-include csrc *.c *.h
+recursive-include csrc *.c *.h *.inc

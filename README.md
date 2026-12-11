@@ -38,7 +38,7 @@ A sum where the order of additions matters:
 >>> r.normal().tolist()     # what adding in index order in float64 gives
 0.0
 >>> r.tolerance().tolist()  # how far a correct float64 implementation can be from 1.0
-1.1102230246251574
+1.110223024625157
 ```
 
 The exact sum is 1.0. Adding left to right in float64 loses the 1.0 and gives 0.0, which is still correct: a correct
@@ -165,22 +165,29 @@ whose exact answer is not finite. For complex outputs, `tolerance()` is complex1
 | `foundations.conversion.convert_float_format` | `er.convert_float_format` | real, complex | yes | yes |
 | `arithmetic.basic.divide`, `arithmetic.basic.reciprocal` | `er.divide`, `er.reciprocal` | real, complex, integer, bool | yes | yes |
 | `elementary.power.sqrt`, `elementary.power.rsqrt` | `er.sqrt`, `er.rsqrt` | real, complex, integer, bool | yes | yes |
-| `elementary.exp_log.exp`, `expm1`, `log`, `log1p` | `er.exp`, `er.expm1`, `er.log`, `er.log1p` | real, complex, integer, bool | yes | real inputs |
-| `elementary.hyperbolic.tanh` | `er.tanh` | real, complex, integer, bool | yes | real inputs |
-| `elementary.logistic.sigmoid` | `er.sigmoid` | real, complex, integer, bool | yes | real inputs |
+| `elementary.power.pow` | `er.pow` | real, complex, integer | real inputs | yes |
+| `elementary.exp_log.exp`, `expm1`, `log`, `log1p` | `er.exp`, `er.expm1`, `er.log`, `er.log1p` | real, complex, integer, bool | yes | yes |
+| `elementary.hyperbolic.tanh` | `er.tanh` | real, complex, integer, bool | yes | yes |
+| `elementary.logistic.sigmoid` | `er.sigmoid` | real, complex, integer, bool | yes | yes |
+| `elementary.trig.sin`, `cos` | `er.sin`, `er.cos` | real, complex, integer, bool | yes | yes |
+| `special.error_function.erf`, `erfc`, `erfcx` | `er.erf`, `er.erfc`, `er.erfcx` | real, integer, bool | yes | yes |
+| `special.gamma.log_gamma`, `digamma`, `polygamma` | `er.log_gamma`, `er.digamma`, `er.polygamma` | real, integer, bool | yes | yes |
+| `special.incomplete_gamma.regularized_gamma_p`, `regularized_gamma_q` | `er.regularized_gamma_p`, `er.regularized_gamma_q` | real, integer, bool | in x | yes |
 | `array.indexing.scatter.scatter_add` | `er.scatter_add` | real, complex, integer | yes | yes |
 | `reduction.arithmetic.sum` | `er.sum` | real, complex, integer, bool | yes | yes |
-| `reduction.arithmetic.logsumexp` | `er.logsumexp` | real, complex, integer, bool | yes | real inputs |
+| `reduction.arithmetic.logsumexp` | `er.logsumexp` | real, complex, integer, bool | yes | yes |
 | `scan.cumulative.cumulative_sum` | `er.cumulative_sum` | real, complex, integer, bool | yes | yes |
 | `statistics.descriptive.location.mean` | `er.mean` | real, complex | yes | yes |
 | `statistics.descriptive.dispersion.var` (outputs `var`, `mean`) | `er.var` | real, complex | yes | yes |
 | `statistics.descriptive.dispersion.std` (outputs `std`, `mean`) | `er.std` | real, complex | yes | yes |
 | `linalg.matrix_function.matrix_exp` | `er.matrix_exp` | real, complex | yes | no |
 | `linalg.matrix_function.matrix_exp_frechet` | `er.matrix_exp_frechet` | real, complex | no | no |
+| `nn.activation.gelu`, `silu`, `softplus` | `er.gelu`, `er.silu`, `er.softplus` | real, integer, bool | yes | yes |
 | `nn.attention.scaled_dot_product_attention` | `er.scaled_dot_product_attention` | real | yes | yes |
 | `nn.conv.convolution` (and its transposed form) | `er.convolution` | real | yes | yes |
 | `nn.softmax.softmax`, `nn.softmax.log_softmax` | `er.softmax`, `er.log_softmax` | real | yes | yes |
 | `nn.normalization.rms_norm`, `nn.normalization.layer_norm`, `nn.normalization.batch_norm` | `er.rms_norm`, `er.layer_norm`, `er.batch_norm` | real | yes | yes |
+| `nn.normalization.group_norm`, `nn.normalization.instance_norm` | `er.group_norm`, `er.instance_norm` | real | yes | yes |
 | `fft.dft.fft`, `fft.dft.ifft` | none: `er.fft.fft`, `er.fft.ifft` | real (not float8), complex, integer, bool | yes | no |
 | `fft.dft.rfft`, `fft.dft.ihfft` | none: `er.fft.rfft`, `er.fft.ihfft` | real (not float8), integer, bool | yes | no |
 | `fft.dft.irfft`, `fft.dft.hfft` | none: `er.fft.irfft`, `er.fft.hfft` | real (not float8), complex, integer, bool | yes | no |
@@ -197,21 +204,32 @@ rounding modes.
   also emulates them exactly, as above), NVIDIA tensor cores (with your GPU's measured parameters), fused attention
   kernels and PyTorch's attention math path, Fourier transforms by the passes a library runs (tighter bounds for a
   known factorization, and a proven bound for Bluestein's algorithm, which libraries use for lengths with a large prime
-  factor), and an `add` or a `multiply` that rounds a scalar operand to a format first, as PyTorch's CPU kernels do when
-  you write `x * 0.1`.
+  factor), an `add` or a `multiply` that rounds a scalar operand to a format first, as PyTorch's CPU kernels do when
+  you write `x * 0.1`, elementwise functions computed step by step as libraries write them (PyTorch's CPU and CUDA
+  formulas for `gelu`, `silu`, `pow`, `erf`, `erfc`, and the incomplete gamma functions, PyTorch's `softplus` kernel
+  with its threshold and its `erfcx` kernel and gradient, and the products by which the macOS CPU, CUDA, and MPS
+  compute a complex `sin` and `cos`, with each library call within a number of ulps you give, and oneDNN's `gelu`
+  kernels exactly), and normalizations whose statistics follow the
+  reduction trees of PyTorch's CPU and CUDA kernels and of cuDNN (`layer_norm`, `batch_norm`, `group_norm`, and
+  `instance_norm`).
 
 ## Guarantees and limits
 
 - **The reference is exact or the call raises.** Every element of `rounded` is the exact answer rounded once, or the
   call raises `ReferenceUnavailableError`. ExactRef raises its working precision until it knows which way each exact
-  value rounds, up to a cap. Two kinds of call can reach the cap:
+  value rounds, up to a cap. These calls can reach the cap:
   - attention's backward, where `grad_key`, `grad_value`, and `grad_query` summed over broadcast copies of a query row
     add terms from rows with different softmax denominators. Unless every term is rational, such a sum that lands
     exactly on a rounding boundary, or cancels to exactly zero, reaches the cap, and so can an element very close to a
     rounding boundary where the effect of a heavily masked key cancels exactly;
   - the matrix exponential, its Frechet derivative, and its backward, for an entry that needs more than 8192 bits, a
     very large matrix (from about 6600 x 6600 real or 3300 x 3300 complex), or a matrix that is not diagonal with
-    `||A||_inf` of 2**60 or more. Their docstrings give the limits exactly.
+    `||A||_inf` of 2**60 or more;
+  - `regularized_gamma_p` and `regularized_gamma_q` for `a` from 2**22 to about 2**30 with `x` near `a`, where Temme's
+    uniform expansion is the only method and reaches about 8800 to 16000 bits, for an element that needs more (none is
+    known).
+
+  Their docstrings give the limits exactly.
 - **What the tolerance covers.** Every implementation that loses precision only at the operation's rounding boundaries
   and rounds to nearest there. The `rounding` argument sets the rounding of the reference and of the final rounding to
   the output format.
@@ -243,7 +261,8 @@ reference maps PyTorch's calls onto ExactRef's.
 ## How ExactRef is tested
 
 The tests are developed separately. They check ExactRef's answers against independent references: MPFR and MPC
-(through gmpy2), FLINT (through python-flint), SymPy, NumPy (for integer wraparound), and the Python standard library.
+(through gmpy2), FLINT and its Arb ball arithmetic (through python-flint), mpmath, SymPy, NumPy (for integer
+wraparound), and the Python standard library.
 PyTorch is never a reference there: it is an implementation whose outputs the tests check against ExactRef's bounds.
 Each operation's guarantees and tolerances are proven in [`proofs/`](https://github.com/TorchCTS/ExactRef/tree/main/proofs).
 

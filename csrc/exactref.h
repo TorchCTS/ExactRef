@@ -364,6 +364,7 @@ typedef struct {
 
 int floatfmt_set(floatfmt *f, int64_t exp_bits, int64_t man_bits, int special, const int64_t *bias, int whole_bytes);
 int floatfmt_copy(floatfmt *f, bigint own[2], const floatfmt *g);
+int floatfmt_same(const floatfmt *f, const floatfmt *g);
 int floatfmt_special(bigint *bits, const floatfmt *f, int which, int neg);
 int floatfmt_decode(int *kind, int *neg, bigint *sig, int64_t *exp, const floatfmt *f, const bigint *bits);
 void floatfmt_decode_word(int *kind, int *neg, uint64_t *sig, int64_t *exp, const floatfmt *f, uint64_t bits);
@@ -458,8 +459,10 @@ int part_checks_run(unsigned char *out, int covers, const partfmt *p, const part
                     int lo_big, const unsigned char *third, int third_big, const unsigned char *flags, int components, size_t k0, size_t k1);
 int radius_parts_run(unsigned char *dst, const partfmt *p, const unsigned char *values, int values_big, const partfmt *f64, const unsigned char *radii,
                      int radii_big, const int64_t *emin, const int64_t *exact_emin, size_t k0, size_t k1);
+int conversion_gaps_run(unsigned char *radii, unsigned char *flags, int *any, const partfmt *ip, const unsigned char *data, int big_endian,
+                        const partfmt *fp, const partfmt *through, const partfmt *f64, size_t k0, size_t k1);
 int widest_run(unsigned char *tol_out, unsigned char *low_out, unsigned char *high_out, unsigned char *flag_out, const partfmt *p, const partfmt *f64,
-               const unsigned char *center, int center_big, const bounds_view *found, size_t n, int components, size_t k0, size_t k1, int hold);
+               const unsigned char *center, int center_big, const bounds_view *found, size_t n, int components, size_t k0, size_t k1, int hold, int meet);
 
 typedef struct {             /* an earlier result's values and radii packed at one exponent (radius_packed) */
     partfmt p, f64;          /* the values' and the radii's formats (decoded only: no NaN encodings) */
@@ -567,6 +570,10 @@ int lean_error(dyad *err, const dyad *lo, const dyad *hi, const round_bound *b, 
 
 int final_bounds(bigint *tol, bigint *low, bigint *high, int *flags, const floatfmt *out, const floatfmt *f64, int rnd, int ovf, int flush, int64_t compute_emin,
                  const dyad *x_lo, const dyad *x_hi, const bigint *reference, int64_t w, int possible);
+int final_bounds_each(bigint *tol, bigint *low, bigint *high, int *flags, const floatfmt *out, const floatfmt *f64, int rnd, int ovf, int flush,
+                      int64_t compute_emin, const dyad *x_lo, const dyad *x_hi, const bigint *reference, int64_t w, int possible);
+int final_bounds_root(bigint *tol, bigint *low, bigint *high, int *flags, const floatfmt *out, const floatfmt *f64, int rnd, int ovf, int flush,
+                      int64_t compute_emin, const dyad *x_lo, const dyad *x_hi, const bigint *reference, int64_t w, int possible);
 int candidate_bounds(bigint *tol, bigint *low, bigint *high, int *flags, const floatfmt *out, const floatfmt *f64, int rnd, int ovf, int flush, int64_t compute_emin,
                      size_t n, const int *kinds, const int *negs, const bigint *nums, const bigint *dens, const bigint *reference);
 int rounding_interval(dyad *lo, dyad *hi, int *flags, const floatfmt *f, int64_t w);
@@ -574,6 +581,8 @@ int int_bounds(bigint *tol, bigint *low, bigint *high, const floatfmt *f64, int6
                const bigint *hi, const bigint *ref);
 int widest_part(bigint *tol, value *lo, value *hi, int *empty, int *flags, const floatfmt *f64, const value *c, size_t n,
                 const value *tols, const value *los, const value *his, const int *part_flags, int hold);
+int narrowest_part(bigint *tol, value *lo, value *hi, int *empty, int *flags, const floatfmt *f64, const value *c, size_t n,
+                   const value *tols, const value *los, const value *his, const int *part_flags);
 
 /* quotient.c: divide's reference, bounds and normal answer, for real, integer and complex operands (proofs/divide.md) */
 int quotient_reference(unsigned char *enc, unsigned char *flags, unsigned char *mids, const partfmt *px, const unsigned char *x, int x_big,
@@ -600,8 +609,8 @@ int complex_quotient_bounds(unsigned char *tols, unsigned char *lows, unsigned c
 int complex_quotient_normal(unsigned char *enc, const partfmt *px, const unsigned char *x, int x_big, const partfmt *py, const unsigned char *y,
                             int y_big, size_t i0, size_t i1, const floatfmt *compute, int flush, const floatfmt *out, size_t size, int rnd, int ovf);
 int quotient_backward_reference(unsigned char *enc, unsigned char *flags, unsigned char *mids, int which, int parts, const partfmt *pg,
-                                const unsigned char *g, int g_big, const partfmt *pf, const unsigned char *x, int x_big, const unsigned char *y,
-                                int y_big, size_t width, int reduction, size_t i0, size_t i1, const floatfmt *out, size_t size, int rnd, int ovf);
+                                const unsigned char *g, int g_big, const partfmt *px, const unsigned char *x, int x_big, const partfmt *pf,
+                                const unsigned char *y, int y_big, size_t width, int reduction, size_t i0, size_t i1, const floatfmt *out, size_t size, int rnd, int ovf);
 /* The values one element can take before its final rounding, for candidate_bounds: at most three
    readings of each operand (as given, converted, flushed), each pair's exact value, its two
    roundings and a flushed zero. */
@@ -678,21 +687,57 @@ int complex_root_bounds(unsigned char *tols, unsigned char *lows, unsigned char 
 int complex_root_normal(unsigned char *enc, int op, const partfmt *px, const unsigned char *x, int x_big, size_t i0, size_t i1,
                         const floatfmt *compute, int flush, const floatfmt *out, size_t size, int rnd, int ovf);
 
-/* elementary.c: the elementary functions' reference, bounds and normal answer, and their gradients' reference
-   (proofs/exp.md, proofs/log.md) */
+/* elementary.c: the elementary and special functions' reference, bounds and normal answer, and their gradients' reference
+   (proofs/exp.md, proofs/log.md, proofs/erf.md, proofs/erfc.md) */
 #define FN_EXP 0
 #define FN_LOG 1
 #define FN_EXPM1 2
 #define FN_LOG1P 3
 #define FN_TANH 4
 #define FN_SIGMOID 5
-#define FN_COUNT 6
+#define FN_ERF 6
+#define FN_ERFC 7
+#define FN_ERFCX 8
+#define FN_LGAMMA 9
+#define FN_DIGAMMA 10
+#define FN_SIN 11
+#define FN_COS 12
+#define FN_COUNT 13
+#define FN_PSI_BASE 200 /* polygamma(n): FN_PSI_BASE + n, n >= 1 */
+#define FN_PSI_MAX 100000
 #define FN_EXACT 100    /* internal: a value that is its argument, exactly */
 #define FN_DTANH 101    /* internal: 1 - tanh(x)**2 */
 #define FN_DSIGMOID 102 /* internal: s (1 - s) with s = sigmoid(x) */
+#define FN_DERF 103     /* internal: erf's derivative, 2 / sqrt(pi) e**(-x x) */
+#define FN_DERFC 104    /* internal: erfc's derivative, -2 / sqrt(pi) e**(-x x) */
+#define FN_DERFCX 105   /* internal: erfcx's derivative, 2 x erfcx(x) - 2 / sqrt(pi) */
+#define FN_NSIN 106     /* internal: cos's derivative, -sin(x) */
+#define FN_IGP 120       /* internal: the regularized incomplete gamma P(a, x), two operands */
+#define FN_IGQ 121       /* internal: Q(a, x) = 1 - P(a, x) */
+#define FN_DIGP 122      /* internal: P's derivative in x, x**(a - 1) e**(-x) / Gamma(a) */
+#define FN_DIGQ 123      /* internal: Q's derivative in x, its negation */
+#define FN_POW 124       /* internal: the real power x**y, two operands */
+#define FN_DPOWX 125     /* internal: pow's derivative in x, y x**(y - 1) */
+#define FN_DPOWY 126     /* internal: pow's derivative in y, x**y log x */
+#define FN_RATIO 107     /* internal: an exact rational |num| c / den, den odd */
+#define FN_FAR 108       /* internal: a point beyond every format, which stands for a value past it */
+#define FN_POWER 109     /* internal: a transcendental or irrational power term (power.c's power_bounds) */
+/* The compositions (activation.c; their own entry points, not function_bounds's): forward values and derivatives */
+#define FN_GELU 140      /* (x / 2) erfc(-x / sqrt 2) */
+#define FN_GELUT 141     /* gelu's tanh form, (x / 2)(1 + tanh(sqrt(2 / pi)(x + 0.044715 x**3))) */
+#define FN_SILU 142      /* x / (1 + e**-x) */
+#define FN_SOFTPLUS 143  /* log(1 + e**(beta x)) / beta, with fval's a the beta */
+#define FN_DGELU 144     /* internal: gelu's derivative */
+#define FN_DGELUT 145    /* internal: the tanh form's derivative */
+#define FN_DSILU 146     /* internal: silu's derivative */
+#define FN_DSOFTPLUS 147 /* internal: softplus's derivative, sigmoid(beta x) */
+#define FN_IS_ACTIVATION(fn) ((fn) >= FN_GELU && (fn) <= FN_DSOFTPLUS)
+#define FN_GELUC 148     /* internal: erfc(-x / sqrt 2), gelu's C */
+#define FN_GELUTC 149    /* internal: 1 + tanh(w), the tanh form's C */
+#define FN_LOG1PE 150    /* internal: log1p(x) for a dyadic x >= 0 of any magnitude */
 int function_reference(unsigned char *enc, unsigned char *flags, unsigned char *mids, int fn, const partfmt *pg, const unsigned char *g, int g_big,
                        const partfmt *px, const unsigned char *x, int x_big, size_t i0, size_t i1, const floatfmt *out, size_t size, int rnd, int ovf,
-                       int64_t cap, size_t *at);
+                       int64_t cap, const dyad *param, size_t *at);
 int function_bounds(unsigned char *tols, unsigned char *lows, unsigned char *highs, unsigned char *flags, int fn, const partfmt *px,
                     const unsigned char *x, int x_big, const unsigned char *rx, int rx_big, const unsigned char *mx, size_t i0, size_t i1,
                     const floatfmt *compute, const floatfmt *held, int flush, int64_t ulps_num, int64_t ulps_den, const floatfmt *out,
@@ -700,6 +745,104 @@ int function_bounds(unsigned char *tols, unsigned char *lows, unsigned char *hig
 int function_normal(unsigned char *enc, int fn, const partfmt *px, const unsigned char *x, int x_big, size_t i0, size_t i1, const floatfmt *compute,
                     const floatfmt *held, int flush, const floatfmt *out, size_t size, int rnd, int ovf, int64_t cap, size_t *at);
 int function_correct(value *r, int fn, const value *x, const floatfmt *compute, const floatfmt *out, int flush, int64_t cap);
+int function_gradient_normal(unsigned char *enc, int fn, const partfmt *pg, const unsigned char *g, int g_big, const partfmt *px, const unsigned char *x,
+                             int x_big, size_t i0, size_t i1, const floatfmt *compute, int flush, const floatfmt *out, size_t size, int rnd, int ovf,
+                             int64_t cap, size_t *at);
+int activation_bounds(unsigned char *tols, unsigned char *lows, unsigned char *highs, unsigned char *flags, int fn, const dyad *beta, const partfmt *px,
+                      const unsigned char *x, int x_big, const unsigned char *rx, int rx_big, const unsigned char *mx, size_t i0, size_t i1,
+                      const floatfmt *compute, int flush, int64_t ulps_num, int64_t ulps_den, const floatfmt *out, const floatfmt *f64, size_t size,
+                      int rnd, int ovf, const unsigned char *refs, int64_t w, int64_t cap, size_t *at);
+int activation_normal(unsigned char *enc, int fn, const dyad *beta, const partfmt *pg, const unsigned char *g, int g_big, const partfmt *px,
+                      const unsigned char *x, int x_big, size_t i0, size_t i1, const floatfmt *compute, int flush, const floatfmt *out, size_t size,
+                      int rnd, int ovf, int64_t cap, size_t *at);
+int activation_gradient_bounds(unsigned char *tols, unsigned char *lows, unsigned char *highs, unsigned char *flags, int fn, const dyad *beta,
+                               const partfmt *pg, const unsigned char *g, int g_big, const unsigned char *rg, int rg_big, const unsigned char *mg,
+                               const partfmt *px, const unsigned char *x, int x_big, const unsigned char *rx, int rx_big, const unsigned char *mx,
+                               size_t i0, size_t i1, const floatfmt *compute, int flush, int64_t ulps_num, int64_t ulps_den, const floatfmt *out,
+                               const floatfmt *f64, size_t size, int rnd, int ovf, const unsigned char *refs, int64_t w, int64_t cap, size_t *at);
+int erf_polynomial_bounds(unsigned char *tols, unsigned char *lows, unsigned char *highs, unsigned char *flags, const partfmt *px, const unsigned char *x,
+                          int x_big, const unsigned char *rx, int rx_big, const unsigned char *mx, size_t i0, size_t i1, const floatfmt *compute,
+                          int flush, int64_t eu_num, int64_t eu_den, const floatfmt *out, const floatfmt *f64, size_t size, int rnd, int ovf,
+                          const unsigned char *refs, int64_t w, size_t *at);
+int erfcx_squared_bounds(unsigned char *tols, unsigned char *lows, unsigned char *highs, unsigned char *flags, const partfmt *px, const unsigned char *x,
+                         int x_big, const unsigned char *rx, int rx_big, const unsigned char *mx, size_t i0, size_t i1, const floatfmt *compute,
+                         int flush, int64_t eu_num, int64_t eu_den, int64_t fu_num, int64_t fu_den, const floatfmt *out, const floatfmt *f64, size_t size,
+                         int rnd, int ovf, const unsigned char *refs, int64_t w, size_t *at);
+int function_gradient_bounds(unsigned char *tols, unsigned char *lows, unsigned char *highs, unsigned char *flags, int fn, const partfmt *pg,
+                             const unsigned char *g, int g_big, const unsigned char *rg, int rg_big, const unsigned char *mg, const partfmt *px,
+                             const unsigned char *x, int x_big, const unsigned char *rx, int rx_big, const unsigned char *mx, size_t i0, size_t i1,
+                             const floatfmt *compute, int flush, int64_t ulps_num, int64_t ulps_den, const floatfmt *out, const floatfmt *f64,
+                             size_t size, int rnd, int ovf, const unsigned char *refs, int64_t w, int64_t cap, size_t *at);
+/* special.c: the special functions' enclosures (foundations.md, Lemma D) */
+#define SP_ERF 0
+#define SP_ERFC 1
+#define SP_DERF 2 /* erf's derivative factor 2 / sqrt(pi) e**(-x x) */
+#define SP_ERFCX 3
+#define SP_DERFCX 4 /* erfcx's derivative 2 x erfcx(x) - 2 / sqrt(pi), in magnitude */
+int sqrt_pi_bounds(dyad *lo, dyad *hi, int64_t p);
+/* activation.c: the compositions' enclosures (proofs/gelu.md, proofs/silu.md, proofs/softplus.md) */
+#define ACT_GELU 0
+#define ACT_GELUT 1
+#define ACT_SILU 2
+#define ACT_SOFTPLUS 3
+#define ACT_DGELU 4
+#define ACT_DGELUT 5
+#define ACT_DSILU 6
+#define ACT_DSOFTPLUS 7
+#define ACT_GELU_C 8  /* erfc(-x / sqrt 2) */
+#define ACT_GELUT_C 9 /* 1 + tanh(w) */
+int activation_point(dyad *lo, dyad *hi, int which, const dyad *x, const dyad *beta, int64_t p);
+int activation_box(dyad *lo, dyad *hi, int which, const dyad *xl, const dyad *xh, const dyad *beta, int64_t p);
+int log1p_any_end(dyad *r, const dyad *e, int64_t p, int up);
+int exp_side(dyad *r, int *inf, const dyad *a, int64_t q, int up);
+int softplus_model_end(dyad *r, const dyad *t, const dyad *t_ulp, const dyad *cu, int64_t pc, int64_t w, int up);
+int box_product(dyad *lo, dyad *hi, const dyad *al, const dyad *ah, const dyad *bl, const dyad *bh, int64_t q);
+int erf_series(dyad *lo, dyad *hi, const dyad *x, int64_t p);
+int erfc_fraction(dyad *lo, dyad *hi, const dyad *x, int64_t p);
+int special_ends(dyad *lo, dyad *hi, int which, const dyad *x, int64_t p);
+int lgamma_bounds(dyad *lo, dyad *hi, const dyad *x, int64_t p);
+int lgamma_star_bounds(dyad *lo, dyad *hi, const dyad *x, int64_t p);
+int psi_bounds(dyad *lo, dyad *hi, int n, const dyad *x, int64_t p);
+int igamma_bounds(dyad *lo, dyad *hi, int *far, int *far_neg, int *ok, int q, const dyad *a, const dyad *x, int64_t p);
+/* power.c: |x|**y (foundations.md, Lemma P2) */
+#define POW_FAR_SHIFT 21                       /* past every format: |log2 |x|**y| above 2**POW_FAR_SHIFT */
+#define POW_FAR_BITS ((int64_t)1 << POW_FAR_SHIFT) /* 2 EXACT_LIMIT, so that a factor of a format keeps it past */
+#define POW_DYADIC 0                           /* d */
+#define POW_RATIO 1                            /* d / den, den odd and > 1 */
+#define POW_FAR 2                              /* beyond 2**POW_FAR_BITS (far 1) or below 2**-POW_FAR_BITS (far 2) */
+#define POW_ENCLOSE 3                          /* irrational, or past the exact size: exp(y log |x|) */
+typedef struct {
+    int kind, far;
+    dyad d, den;
+} pow_kind;
+void pow_kind_init(pow_kind *c);
+void pow_kind_free(pow_kind *c);
+int pow_classify(pow_kind *c, const dyad *x, const dyad *y, int64_t cap);
+int power_bounds(dyad *lo, dyad *hi, const pow_kind *c, const dyad *x, const dyad *y, const dyad *s, int with_log, int64_t p);
+int igamma_derivative_bounds(dyad *lo, dyad *hi, int *far, int *far_neg, int *ok, const dyad *a, const dyad *x, int64_t p);
+/* elementary.c: the two-operand functions' kernels (P, Q, pow; fn their code, or a derivative's with g) */
+#define BINARY_SCALAR_HALF 1 /* pow's exponent is a scalar: sqrt's and rsqrt's signs at x = -0 are allowed for 0.5, -0.5 */
+int binary_reference(unsigned char *enc, unsigned char *flags, unsigned char *mids, int fn, const partfmt *pg, const unsigned char *g, int g_big,
+                     const partfmt *pa, const unsigned char *a, int a_big, const partfmt *px, const unsigned char *x, int x_big, size_t i0, size_t i1,
+                     const floatfmt *out, size_t size, int rnd, int ovf, int64_t cap, size_t *at);
+int binary_function_bounds(unsigned char *tols, unsigned char *lows, unsigned char *highs, unsigned char *flags, int fn, int options, const partfmt *pa,
+                           const unsigned char *a, int a_big, const unsigned char *ra, int ra_big, const unsigned char *ma, const partfmt *px,
+                           const unsigned char *x, int x_big, const unsigned char *rx, int rx_big, const unsigned char *mx, size_t i0, size_t i1,
+                           const floatfmt *compute, const floatfmt *held, int flush, int64_t ulps_num, int64_t ulps_den, const floatfmt *out,
+                           const floatfmt *f64, size_t size, int rnd, int ovf, const unsigned char *refs, int64_t w, int64_t cap, size_t *at);
+int binary_normal(unsigned char *enc, int fn, const partfmt *pa, const unsigned char *a, int a_big, const partfmt *px, const unsigned char *x,
+                  int x_big, size_t i0, size_t i1, const floatfmt *compute, const floatfmt *held, int flush, const floatfmt *out, size_t size, int rnd,
+                  int ovf, int64_t cap, size_t *at);
+int binary_gradient_bounds(unsigned char *tols, unsigned char *lows, unsigned char *highs, unsigned char *flags, int fn, const partfmt *pg,
+                           const unsigned char *g, int g_big, const unsigned char *rg, int rg_big, const unsigned char *mg, const partfmt *pa,
+                           const unsigned char *a, int a_big, const unsigned char *ra, int ra_big, const unsigned char *ma, const partfmt *px,
+                           const unsigned char *x, int x_big, const unsigned char *rx, int rx_big, const unsigned char *mx, size_t i0, size_t i1,
+                           const floatfmt *compute, int flush, int64_t ulps_num, int64_t ulps_den, const floatfmt *out, const floatfmt *f64,
+                           size_t size, int rnd, int ovf, const unsigned char *refs, int64_t w, int64_t cap, int formula, int64_t log_num,
+                           int64_t log_den, const floatfmt *mid, size_t *at);
+int binary_gradient_normal(unsigned char *enc, int fn, const partfmt *pg, const unsigned char *g, int g_big, const partfmt *pa, const unsigned char *a,
+                           int a_big, const partfmt *px, const unsigned char *x, int x_big, size_t i0, size_t i1, const floatfmt *compute, int flush,
+                           const floatfmt *out, size_t size, int rnd, int ovf, int64_t cap, size_t *at);
 /* softmax.c: softmax, log_softmax and logsumexp over rows (proofs/logsumexp.md, proofs/softmax.md, proofs/log_softmax.md) */
 enum { SM_LOGSUMEXP, SM_SOFTMAX, SM_LOG_SOFTMAX, SM_GRAD_LOG_SOFTMAX, SM_GRAD_LOGSUMEXP, SM_KINDS };
 enum { SM_RECIPROCAL = 1, SM_STORED_EXP = 2, SM_STORED_SUM = 4, SM_PRODUCTS = 8 }; /* a named algorithm's methods; SM_PRODUCTS is the backward's */
@@ -745,16 +888,24 @@ int norm_rows_fill(norm_rows *s, int mode, const partfmt *px, const unsigned cha
 int norm_weight_gradient_reference(unsigned char *enc, unsigned char *fl, unsigned char *mid, int mode, const partfmt *px, const unsigned char *x,
                                    int x_big, const unsigned char *g, int g_big, const norm_rows *s, size_t n, int per_row, size_t i0, size_t i1,
                                    const partfmt *pw, const unsigned char *mean, const unsigned char *var, int stats_big, const dyad *eps,
-                                   const floatfmt *out, size_t size, int rnd, int ovf, unsigned char *undecided);
+                                   const floatfmt *out, size_t size, int rnd, int ovf, unsigned char *undecided, size_t span);
 int norm_weight_gradient_exact(unsigned char *enc, unsigned char *fl, unsigned char *mid, int mode, const partfmt *px, const unsigned char *x,
                                int x_big, const unsigned char *g, int g_big, const norm_rows *s, size_t n, const unsigned char *only,
-                               const floatfmt *out, size_t size, int rnd, int ovf);
+                               const floatfmt *out, size_t size, int rnd, int ovf, size_t span);
 int norm_running_reference(unsigned char *enc, unsigned char *fl, unsigned char *mid, int variance, const partfmt *px, const unsigned char *x,
                            int x_big, size_t r0, size_t r1, size_t n, const unsigned char *running, int running_big, const dyad *mom,
-                           const floatfmt *out, size_t size, int rnd, int ovf);
+                           const floatfmt *out, size_t size, int rnd, int ovf, size_t group);
 /* elementary_complex.c: the same functions of a complex argument */
+int complex_pow_reference(unsigned char *enc, unsigned char *flags, unsigned char *mids, const partfmt *pz, const unsigned char *z, int z_big,
+                          const partfmt *pw, const unsigned char *wv, int w_big, size_t i0, size_t i1, const floatfmt *out, size_t size, int rnd,
+                          int ovf, int64_t cap, size_t *at);
 int complex_function_reference(unsigned char *enc, unsigned char *flags, unsigned char *mids, int fn, const partfmt *px, const unsigned char *x,
                                int x_big, size_t i0, size_t i1, const floatfmt *out, size_t size, int rnd, int ovf, int64_t cap, size_t *at);
+int complex_pow_zero_bounds(unsigned char *tols, unsigned char *lows, unsigned char *highs, unsigned char *flags, int method, const partfmt *pz,
+                            const unsigned char *z, int z_big, const unsigned char *rz, int rz_big, const unsigned char *mz, const partfmt *pw,
+                            const unsigned char *wv, int w_big, const unsigned char *rw, int rw_big, const unsigned char *mw, size_t i0, size_t i1,
+                            const floatfmt *compute, int flush, const int64_t *units, const floatfmt *mid, const floatfmt *out, const floatfmt *f64,
+                            size_t size, int rnd, int ovf, const unsigned char *refs, int64_t w);
 int complex_function_bounds(unsigned char *tols, unsigned char *lows, unsigned char *highs, unsigned char *flags, int fn, int method,
                             const partfmt *px, const unsigned char *x, int x_big, const unsigned char *rx, int rx_big, const unsigned char *mx,
                             size_t i0, size_t i1, const floatfmt *compute, int flush, const int64_t *units, const floatfmt *out, const floatfmt *f64,
@@ -851,24 +1002,30 @@ int fft_error_model(dyad *relative, dyad *absolute, int d, const size_t *n, int 
 
 /* sums.c: bounds on sums accumulated in a float format (Lemmas S, O and A) */
 typedef struct {
+    int bounded;              /* Lemma 2's form applies */
+    dyad half_r, c_s, g;      /* Lemma S: N half_r + c_s + moved g */
+    dyad gamma, constant;     /* Lemma A, Lemma 2's form (where bounded): gamma mass + constant + moved */
+    dyad cap_r, cap_g, cap_c; /* Lemma A, capped: mass cap_r + moved cap_g + cap_c */
+} sum_units;
+
+typedef struct {
     int64_t n, emin;             /* emin: with flush, a factor below 2**emin reads as zero (the moved terms) */
-    int exact_terms, bounded, has_infinity, flush;
-    dyad half_r, c_s, g;         /* Lemma S: N half_r + c_s + moved g */
+    int exact_terms, has_infinity, flush;
+    sum_units units[2];          /* Lemmas S and A with every rounding, and without the root's (foundations.md, The root's rounding) */
     dyad any_r, any_g, any_c;    /* B_any (Lemma O (c)): mass any_r + moved any_g + any_c */
     dyad side_g;                 /* a side's reach over any tree: its terms' magnitudes side_g + any_c (Lemma O (g)) */
     dyad unit_r, unit_a;         /* r and a */
-    dyad gamma, constant;        /* Lemma A, Lemma 2's form (where bounded): gamma mass + constant + moved */
-    dyad cap_r, cap_g, cap_c;    /* Lemma A, capped: mass cap_r + moved cap_g + cap_c */
     dyad theta;                  /* the overflow threshold */
 } sum_bounds;
 
 int sum_bounds_init(sum_bounds *b, const floatfmt *f, int flush, int64_t n, int64_t depth, int exact_terms, int64_t w);
 void sum_bounds_free(sum_bounds *b);
 int sum_bounds_normal(dyad *lo, dyad *hi, int *checked, int *flags, const sum_bounds *b, const bigint *s, const bigint *mass, const bigint *N,
-                      const bigint *moved, int64_t e);
-int sum_bounds_any_order(dyad *lo, dyad *hi, int *flags, const sum_bounds *b, const bigint *s, const bigint *mass, const bigint *moved, int64_t e);
+                      const bigint *moved, int64_t e, int root);
+int sum_bounds_any_order(dyad *lo, dyad *hi, int *flags, const sum_bounds *b, const bigint *s, const bigint *mass, const bigint *moved, int64_t e,
+                         int root);
 int sum_bounds_tree(dyad *lo, dyad *hi, int *flags, const sum_bounds *b, const bigint *s, const bigint *mass, const bigint *N, const bigint *moved,
-                    const bigint *deviation, const bigint *largest, int64_t e);
+                    const bigint *deviation, const bigint *largest, int64_t e, int root);
 
 /* product.c: the product kernel's quantities per output element */
 #define PRODUCT_SUM 0   /* the exact sum */
@@ -893,6 +1050,7 @@ void product_sums_free(product_sums *r);
 int product_order_sequential(product_order *o, size_t k);
 int product_order_blocked(product_order *o, size_t k, size_t b);
 int product_order_pairwise(product_order *o, size_t k);
+int product_order_given(product_order *o, const unsigned char *nodes, size_t count, size_t k);
 int64_t product_order_depth(int kind, size_t k, size_t b);
 void product_order_free(product_order *o);
 int64_t product_main_bits(size_t terms, int wide);
@@ -912,6 +1070,7 @@ void element_decode_slot(int *kind, int *neg, uint64_t *sig, int64_t *e, const o
 int product_deviation(product_sums *r, int *unbounded, product_sums *t, const operand *a, const operand *ra, size_t i, const operand *b,
                       const operand *rb, size_t j, int reached);
 void product_reach(int *unbounded, int *flags, const operand *a, const operand *ra, const unsigned char *marks, size_t i, const operand *b, size_t j);
+int product_inf_signs(int *allowed, int *boxed, const operand *a, const operand *ra, size_t i, const operand *b, const operand *rb, size_t j, int flip);
 int product_zero_meets(int *meets, const operand *a, const operand *ra, size_t i, const operand *b, const operand *rb, size_t j, int flush,
                        int64_t emin);
 typedef struct {             /* alpha's application on a term's path (gemm.md, Overflow): |sigma| > 0, and the format's r and a; where */
@@ -1048,11 +1207,23 @@ typedef struct {
     const unsigned char *low, *high, *flags;
 } var_means;
 int welford_normal_run(unsigned char *enc, const partfmt *px, const unsigned char *x, int x_big, size_t n, size_t o0, size_t o1, const floatfmt *compute,
-                       int flush, int lanes, int of_mean, const floatfmt *out, size_t size, int rnd, int ovf);
+                       int flush, int lanes, int of_mean, int half, const floatfmt *out, size_t size, int rnd, int ovf);
+int welford_variants_run(unsigned char *means, unsigned char *vars, const partfmt *px, const unsigned char *x, int x_big, size_t n, size_t o0, size_t o1,
+                         const floatfmt *compute, const int *variants, size_t count, int half, const floatfmt *out, size_t size, int rnd, int ovf);
+/* A known kernel's statistics tree, per level (proofs/var.md): kind 0 PyTorch's batch_norm kernel, 1 cuDNN's kernel_NCHW
+   (alpha .. q its largest thread's, T threads of at most L elements), 2 cuDNN's singleread (sums over trees of depth L);
+   s (kind 0) the merges' sum-of-squares term's coefficient where counts past the format's exact integers raise it from
+   5.1, else 0 */
+typedef struct {
+    int kind;
+    dyad alpha, beta, kappa, q[10], s;
+    int64_t H, T, L;
+} welford_levels;
 int var_welford_run(unsigned char *t, unsigned char *lo_out, unsigned char *hi_out, unsigned char *fl, const var_part *parts,
                     const operand *const *ras, int nparts, const unsigned char *marks, int64_t n, int64_t cn, int64_t cd, const floatfmt *compute,
                     int flush, const floatfmt *f, const floatfmt *f64, int rnd, int ovf, int64_t w, const unsigned char *refs, size_t o0, size_t count,
-                    const var_means *means, const partfmt *pm, int64_t tree_h, int64_t tree_s2, int of_mean);
+                    const var_means *means, const partfmt *pm, int64_t tree_h, int64_t tree_s2, int of_mean, const welford_levels *lv,
+                    int64_t count_r);
 int var_backward_reference_run(unsigned char *enc, unsigned char *fl, unsigned char *mid, const var_part *part, const partfmt *pg,
                                const unsigned char *g, int g_big, int64_t n, int64_t cn, int64_t cd, const floatfmt *f, int rnd, int ovf, size_t o0,
                                size_t count, int root, const var_part *other);
@@ -1063,15 +1234,20 @@ int product_algorithm_run(unsigned char *enc, const operand *a, const operand *b
 int product_bounds_run(unsigned char *t, unsigned char *lo_out, unsigned char *hi_out, unsigned char *fl, const operand *a, const operand *const bs[2],
                        const operand *ra, const operand *const rbs[2], const addressing *where, epilogue *epi, const mma_args *mma, const floatfmt *compute,
                        const floatfmt *f, const floatfmt *f64, int flush, int normal, int exact_terms, int rnd, int ovf, int few, int order_kind,
-                       int64_t block, int64_t w, const unsigned char *refs, const unsigned char *row_marks, const unsigned char *col_marks, int reach,
-                       const unsigned char *reach_marks, size_t o0, size_t count);
+                       int64_t block, const unsigned char *nodes, size_t node_count, int64_t w, const unsigned char *refs, const unsigned char *row_marks,
+                       const unsigned char *col_marks, int reach, const unsigned char *reach_marks, size_t o0, size_t count);
 
 /* emulate.c: a float format's arithmetic, emulated (Lemma E) */
 typedef struct {
     int64_t p, emin, max_e;  /* precision, smallest normal exponent, and the largest value max_sig * 2**max_e */
     uint64_t max_sig;
-    int rnd, flush, has_infinity;
+    int rnd, flush, has_infinity; /* flush: 0, or a FEMU_FLUSH_ rule */
 } femu;
+
+/* femu's flush rules (proofs/foundations.md, Flush to zero between formats): ARM's zero for a result whose exact value
+   is below 2**emin, and x86's, which first rounds that value to p bits with no limit on the exponent and keeps a result
+   that reaches 2**emin */
+enum { FEMU_FLUSH_ARM = 1, FEMU_FLUSH_X86 = 2 };
 
 typedef struct {
     int kind, neg;           /* a VALUE_ kind and the sign */
@@ -1088,9 +1264,19 @@ void femu_fma(fvalue *r, const femu *x, const fvalue *a, const fvalue *b, const 
 void femu_read(fvalue *r, const femu *x, int kind, int neg, uint64_t sig, int64_t e, int64_t emin);
 int flush_below(int64_t top, int64_t emin);
 int ratio_flush_below(int *below, const bigint *num, const bigint *den, int64_t emin);
+int ratio_tiny_x86(int *tiny, const bigint *num, const bigint *den, int64_t emin, int64_t p);
 int value_flush(value *v, int flush, int64_t emin);
 void femu_flush(fvalue *v, const femu *x, int64_t emin);
 void femu_slot_sum(fvalue *r, const femu *x, fvalue *v, size_t n);
+
+/* onednn.c: oneDNN's gelu kernels as PyTorch's CPUs run them, per element in float32 (proofs/gelu.md) */
+#define ONEDNN_SVE_ERF 0
+#define ONEDNN_SVE_ERF_BACKWARD 1
+#define ONEDNN_SVE_TANH 2
+#define ONEDNN_X64_ERF 3
+#define ONEDNN_X64_ERF_BACKWARD 4
+#define ONEDNN_REF_ERF_BACKWARD 5
+void onednn_gelu(uint32_t *lo, uint32_t *hi, unsigned char *maybe_nan, int mode, const uint32_t *x, const uint32_t *dy, const uint32_t *lib, size_t n, int flush, int out, int ftz);
 typedef struct {      /* a named algorithm's term */
     fvalue v;         /* the product's kind and sign by IEEE's rules; with rounded products, its rounding to the accumulator */
     uint64_t hi, lo;  /* a finite product exactly: (hi 2**64 + lo) 2**e */

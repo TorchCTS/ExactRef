@@ -45,7 +45,8 @@ class MatmulShape:
 
 def product(op: str, A: Operand, B: Operand, out, rounding: Rounding, overflow, compute_base, *, name: str = "C", workers: int | None = None,
             backward=None, exact_terms: bool = False, unrounded_terms=None, coefficients: bool = False, few_terms: bool = False,
-            elementwise: bool = False, shape: tuple | None = None, reference: tuple | None = None, divisor: int | None = None) -> Result:
+            elementwise: bool = False, shape: tuple | None = None, reference: tuple | None = None, divisor: int | None = None,
+            order: tuple | str | None = None) -> Result:
     """``matmul``'s result for operands of one kind but possibly different formats: ``out``
     is the output format, ``compute_base`` the format whose default compute format applies,
     and ``exact_terms`` says that every product is a value of A's format, so it is not
@@ -58,8 +59,9 @@ def product(op: str, A: Operand, B: Operand, out, rounding: Rounding, overflow, 
     PyTorch's elementwise and batched complex products do; with ``coefficients``, B holds exact coefficients, and
     a zero part of a nonzero coefficient adds no term (``proofs/matmul.md``). With
     ``few_terms`` (one-row, one-column products, as elementwise operations make), an element
-    with exact inputs and at most two nonzero terms per part, without flush, gets the exact
-    set of values the implementations compute (``proofs/foundations.md``, Lemma F). With
+    with exact inputs and at most two nonzero terms per part, where with flush no read or
+    rounding of its values can flush, gets the exact set of values the implementations
+    compute (``proofs/foundations.md``, Lemma F). With
     ``elementwise``, no element is a reduction (each is one expression, as ``multiply``'s
     and ``add``'s are), so an exact zero takes the sign IEEE arithmetic gives it instead of
     the sum rule (``proofs/matmul.md``). The result is called ``op`` and its output
@@ -70,8 +72,11 @@ def product(op: str, A: Operand, B: Operand, out, rounding: Rounding, overflow, 
     measured from it (a held-scalar algorithm's: the operation's reference on the scalars as
     given, ``proofs/multiply.md``, Held scalars). With ``divisor``, a count, every output is
     its exact sum divided by the count and rounded once, and the model divides the accumulated
-    sum in the compute format (``mean``, ``proofs/mean.md``); -1 is an empty mean's 0 / 0. The
-    operations built on matmul are proxies of this call."""
+    sum in the compute format (``mean``, ``proofs/mean.md``); -1 is an empty mean's 0 / 0. With
+    ``order`` (``kernel_bounds``'s), the bounds are Lemma S over that order's tree under either
+    standard: a kernel's own reduction tree; ``"any_order"`` is Lemma A under either standard, for
+    a kernel whose tree the inputs do not determine. The operations built on matmul are proxies
+    of this call."""
     a, b = A.array, B.array
     sizes = MatmulShape(a, b)
     options = encode_options(out, rounding, overflow)
@@ -93,20 +98,23 @@ def product(op: str, A: Operand, B: Operand, out, rounding: Rounding, overflow, 
         # the few-term rule where it applies, else the general bound, element by element; a
         # coefficient product's uncertain inputs (in A only) reach the parts the coefficient rule
         # lets them (product_reach)
-        few = few_terms and not flush and sizes.m == 1 and sizes.n == 1
+        few = few_terms and sizes.m == 1 and sizes.n == 1
         reach = None
         if coefficients and (radii != (None, None) or marks != (None, None)):
             reach, marks = (b"" if marks[0] is None else bytes(marks[0])), (None, None)
-        return {name: kernel_bounds(sizes, a, b, out, fmt, rounding, C, marks, flush=flush, standard=standard, exact_terms=exact,
+        tree = None if order == "any_order" else order
+        own = "any_order" if order == "any_order" else standard
+        return {name: kernel_bounds(sizes, a, b, out, fmt, rounding, C, marks, flush=flush, standard=own, exact_terms=exact,
                                     overflow=options["overflow"], few=few, radii=radii, coefficients=coefficients, workers=workers, reach=reach,
-                                    epilogue=divisor)}
+                                    epilogue=divisor, order=tree)}
 
     def normal(compute, flush, workers=None):
         if out.kind == "int":
             return {name: C}
         fmt = compute_format(compute, compute_base)
         x, y = A.normal(compute, flush, workers), B.normal(compute, flush, workers)
-        terms = _terms(fmt, a.dtype, exact_terms, unrounded_terms)
+        # the terms as the normal values hold them (integers promoted beside a float scalar are read converted)
+        terms = _terms(fmt, x.dtype, exact_terms, unrounded_terms)
         return {name: kernel_normal(sizes, x, y, out, fmt, options, flush, coefficients, workers, epilogue=divisor, exact_terms=terms)}
 
     guarantee = "exact" if out.kind == "int" else "correctly_rounded"
@@ -319,7 +327,10 @@ def kernel_bounds(sizes: MatmulShape, A: Array, B: Array, out, compute, rounding
     of their row of A or column of B.
     ``epilogue`` is gemm's (``kernel_epilogue``); ``order`` a named algorithm, ``(kind,
     block)``: 1 sequential, 2 pairwise, 3 blocked (``block`` its block size), 4 exact
-    accumulation, 5 the 16-slot algorithm (``block`` its accumulator's rounding); ``mma`` Lemma
+    accumulation, 5 the 16-slot algorithm (``block`` its accumulator's rounding), or ``(6,
+    depth, nodes)`` a given tree over the terms as the operands hold them (``nodes`` its internal
+    nodes' ``(lo, hi)`` term ranges as little-endian 8-byte pairs, ``depth`` the most additions
+    on a term's path); ``mma`` Lemma
     T's ``(G, H, reduction layout)``, followed by the epilogue stage's ``G, H`` with gemm's
     epilogue; ``w`` the bounds' working precision. With ``few``
     (one-row, one-column products), an element with exact inputs that the few-term rule covers

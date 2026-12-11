@@ -3,8 +3,9 @@
    the format, in integer arithmetic on words. A value is a kind, a sign, and for a finite value
    sig * 2**e with sig below 2**p. Operations round to nearest, ties to even or away; an overflow
    gives an infinity, or NaN in a format without one; with flush, a result below 2**emin becomes
-   a zero of its sign. For formats of at most 62 bits of precision (every accepted float format,
-   at most 64 bits wide). */
+   a zero of its sign (FEMU_FLUSH_X86: a result that stays below 2**emin when rounded to p bits
+   with no limit on the exponent). For formats of at most 62 bits of precision (every accepted
+   float format, at most 64 bits wide). */
 #include "exactref.h"
 #include "words.h"
 
@@ -60,6 +61,27 @@ int ratio_flush_below(int *below, const bigint *num, const bigint *den, int64_t 
     return rc;
 }
 
+/* *tiny: whether the nonzero ratio num / den, below 2**emin in magnitude, stays below it when rounded to p bits with no
+   limit on the exponent (x86's tininess after rounding): whether it is below 2**emin - 2**(emin - p - 1), the midpoint
+   from which it rounds to 2**emin (a tie goes there, as 2**emin's significand is even), that is whether num 2**(p + 1)
+   < den (2**(p + 1) - 1) 2**emin. */
+int ratio_tiny_x86(int *tiny, const bigint *num, const bigint *den, int64_t emin, int64_t p) {
+    bigint l, r, w;
+    big_init(&l);
+    big_init(&r);
+    big_init(&w);
+    int64_t s = p + 1 - emin;
+    int rc = big_set_word(&w, ((uint64_t)1 << (p + 1)) - 1, 0);
+    if (!rc) rc = big_mul(&r, den, &w);
+    if (!rc) rc = s >= 0 ? big_shl(&l, num, s) : big_shl(&r, &r, -s);
+    if (!rc && s < 0) rc = big_copy(&l, num);
+    *tiny = !rc && big_cmp_mag(&l, &r) < 0;
+    big_free(&l);
+    big_free(&r);
+    big_free(&w);
+    return rc;
+}
+
 /* v, with flush a zero of its sign where it is finite, nonzero and below 2**emin. */
 int value_flush(value *v, int flush, int64_t emin) {
     if (!flush || v->kind != VALUE_FINITE || !v->v.m.n || !flush_below(top_bit(&v->v), emin)) return 0;
@@ -81,13 +103,15 @@ void femu_round(fvalue *r, const femu *x, int neg, uint64_t hi, uint64_t lo, int
         return;
     }
     int64_t bits = hi ? 64 + word_bits(hi) : word_bits(lo), top = e + bits;
-    /* flush: a result whose exact value is below 2**emin becomes a zero of its sign */
-    if (x->flush && flush_below(top - 1, x->emin)) {
+    /* flush: a result whose exact value is below 2**emin becomes a zero of its sign; x86's rule rounds it first */
+    int tiny = x->flush && flush_below(top - 1, x->emin);
+    if (tiny && x->flush != FEMU_FLUSH_X86) {
         zero(r, neg);
         return;
     }
-    /* the unit of the result: p bits below its top, no finer than the subnormal spacing */
-    int64_t q = top - x->p > x->emin - x->p + 1 ? top - x->p : x->emin - x->p + 1, shift = q - e;
+    /* the unit of the result: p bits below its top, no finer than the subnormal spacing (x86's tiny value: p bits with
+       no limit on the exponent) */
+    int64_t q = tiny || top - x->p > x->emin - x->p + 1 ? top - x->p : x->emin - x->p + 1, shift = q - e;
     uint64_t sig;
     if (shift <= 0) {
         sig = lo << -shift; /* exact: the value has at most p bits, so hi is 0 */
@@ -120,6 +144,11 @@ void femu_round(fvalue *r, const femu *x, int neg, uint64_t hi, uint64_t lo, int
             sig >>= 1;
             q++;
         }
+    }
+    /* x86's flush: a tiny value that did not round up to 2**emin is a zero of its sign */
+    if (tiny && flush_below(q + word_bits(sig) - 1, x->emin)) {
+        zero(r, neg);
+        return;
     }
     /* overflow: past the largest finite value; a normal result has p bits, as that value has */
     if (q > x->max_e || (q == x->max_e && sig > x->max_sig)) {
@@ -422,10 +451,31 @@ static int round_exact(fvalue *r, const femu *x, const floatfmt *f, const dyad *
     big_init(&sig);
     int kind, neg, rc;
     if (x->flush && flush_below(top_bit(s), x->emin)) { /* R3: the exact sum is below 2**emin */
-        zero(r, s->m.neg);
+        int tiny = 1;
+        rc = 0;
+        /* x86's rule: the sum m 2**e as the ratio m / 2**-e (or m 2**e / 1), kept where it rounds up to 2**emin */
+        if (x->flush == FEMU_FLUSH_X86) {
+            bigint num, den;
+            big_init(&num);
+            big_init(&den);
+            rc = big_shl(&num, &mag, s->e > 0 ? s->e : 0);
+            if (!rc) rc = big_set_word(&den, 1, 0);
+            if (!rc && s->e < 0) rc = big_shl(&den, &den, -s->e);
+            if (!rc) rc = ratio_tiny_x86(&tiny, &num, &den, x->emin, x->p);
+            big_free(&num);
+            big_free(&den);
+        }
+        if (tiny) {
+            zero(r, s->m.neg);
+        } else {
+            r->kind = VALUE_FINITE;
+            r->neg = s->m.neg;
+            r->sig = (uint64_t)1 << (x->p - 1);
+            r->e = x->emin - x->p + 1;
+        }
         big_free(&bits);
         big_free(&sig);
-        return 0;
+        return rc;
     }
     if (!(rc = floatfmt_encode(&bits, f, VALUE_FINITE, s->m.neg, &mag, s->e, x->rnd, OVERFLOW_NAN)) &&
         !(rc = floatfmt_decode(&kind, &neg, &sig, &r->e, f, &bits))) {

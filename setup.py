@@ -26,7 +26,7 @@ setup(
         Extension(
             "exactref._c",
             sources=sorted(glob.glob("csrc/*.c")),
-            depends=sorted(glob.glob("csrc/*.h")),
+            depends=sorted(glob.glob("csrc/*.h") + glob.glob("csrc/*.inc")),
             define_macros=[("Py_LIMITED_API", "0x030A0000")],
             py_limited_api=True,
         )

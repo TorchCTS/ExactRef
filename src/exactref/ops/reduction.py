@@ -8,9 +8,9 @@ tolerance, normal answer and results-as-inputs rules are matmul's with exact ter
 
 from __future__ import annotations
 
-import builtins
 import math
 import operator
+from array import array
 
 from .. import _native
 from .._fenv import ieee
@@ -20,7 +20,7 @@ from ..formats import Format, Rounding, int64, uint8
 from ..result import Result, integer_bounds
 from ._operands import Operand, grad_operand, holds, operand, repeated_operand, scalar_operand
 from ._rounding import encode_options, output_format
-from ._shapes import iter_indices, wrap_axes
+from ._shapes import wrap_axes
 from ._product_core import combined, product, reshaped
 
 register(
@@ -59,18 +59,38 @@ def _axes(axis, ndim: int) -> tuple:
 def _reduction_groups(shape: tuple, axes: tuple, keepdims: bool) -> tuple:
     """For a reduction of ``shape`` over ``axes``: the positions of the elements grouped by
     output element (each group in row-major order; a range when the reduced dimensions are the
-    last ones, so the groups are the rows), the number of outputs, the group size and the
-    output shape."""
+    last ones, so the groups are the rows, else an ``array("q")``), the number of outputs, the
+    group size and the output shape."""
     kept = [d for d in range(len(shape)) if d not in axes]
     outer = [shape[d] for d in kept]
     reduced = [shape[d] for d in axes]
     out_shape = tuple(1 if d in axes else shape[d] for d in range(len(shape))) if keepdims else tuple(outer)
     if tuple(axes) == tuple(range(len(shape) - len(axes), len(shape))):
         return range(math.prod(shape)), math.prod(outer), math.prod(reduced), out_shape
+    # the input's elements in the order of its kept dimensions, then its reduced ones
     strides = row_major_strides(shape)
-    bases = [builtins.sum(i * strides[d] for i, d in zip(o, kept)) for o in iter_indices(tuple(outer))]
-    offsets = [builtins.sum(i * strides[d] for i, d in zip(r, axes)) for r in iter_indices(tuple(reduced))]
-    return [b + o for b in bases for o in offsets], math.prod(outer), math.prod(reduced), out_shape
+    order = kept + list(axes)
+    positions = _native.strided_positions([shape[d] for d in order], [strides[d] for d in order])
+    return positions, math.prod(outer), math.prod(reduced), out_shape
+
+
+def _group_places(shape: tuple, axes: tuple, groups: bool = False) -> array:
+    """Each element's place among ``_reduction_groups``'s positions, in the input's row-major order, as an
+    ``array("q")``: its index among them, or with ``groups`` the index of its group (output)."""
+    kept = [d for d in range(len(shape)) if d not in axes]
+    order = kept if groups else kept + list(axes)
+    # a dimension's stride in that order (0 for a reduced one when counting groups)
+    stride = dict(zip(order, row_major_strides([shape[d] for d in order])))
+    return _native.strided_positions(shape, [stride.get(d, 0) for d in range(len(shape))])
+
+
+def _pair_positions(shape: tuple, axes: tuple) -> array:
+    """``_reduction_groups``'s groups in a complex input's parts (element p's real part at 2 p, its imaginary part at
+    2 p + 1), as an ``array("q")``: each group's real parts, then its imaginary parts."""
+    kept = [d for d in range(len(shape)) if d not in axes]
+    strides = row_major_strides(shape)
+    return _native.strided_positions([shape[d] for d in kept] + [2] + [shape[d] for d in axes],
+                                     [2 * strides[d] for d in kept] + [1] + [2 * strides[d] for d in axes])
 
 
 @ieee
@@ -111,7 +131,7 @@ def sum(x, axis=None, *, keepdims: bool = False, dtype: Format | str | None = No
         return reshaped(inner, out_shape, backward)
     # A complex sum: its parts are two real sums, side by side.
     parts = X.as_real()
-    pair_positions = [] if k == 0 else [2 * p + part for start in range(0, len(positions), k) for part in (0, 1) for p in positions[start : start + k]]
+    pair_positions = _pair_positions(X.array.shape, axes)
     component = fmt.component
     inner = product("sum", parts.take(pair_positions, (2 * outer, k)), repeated_operand(_ONE, "float", k, component), out.component,
                     rounding, overflow, component, name="s", exact_terms=True, workers=workers)
@@ -169,9 +189,7 @@ def _sum_backward(x, grad, axis=None, *, keepdims: bool = False, dtype: Format |
     positions, outer, k, out_shape = _reduction_groups(X.array.shape, axes, keepdims)
     G = grad_operand("sum", grad, out_shape, X.array.dtype)
     # Element p of x was summed into output source[p].
-    source = [0] * X.array.size
-    for at, p in enumerate(positions):
-        source[p] = at // k if k else 0
+    source = _group_places(X.array.shape, axes, groups=True)
     shape = X.array.shape
     fmt = G.array.dtype
     one = scalar_operand([_ONE], fmt.kind, (1, 1), fmt)

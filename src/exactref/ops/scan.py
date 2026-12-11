@@ -15,7 +15,7 @@ import itertools
 import math
 
 from .. import _native
-from .._array import Array, as_parts_layout, row_major_strides, take_elements
+from .._array import Array, as_parts_layout, take_elements
 from .._fenv import ieee
 from ..boundaries import NO_INTEGER_GRADIENT, Boundary, OpSpec, register
 from ..exact import ExactArray
@@ -24,7 +24,7 @@ from ..result import Bounds, Result, exact_bounds, integer_bounds
 from ._operands import Operand, grad_operand, holds, operand
 from ._product_core import combined
 from ._rounding import bound_precision, compute_format, encode_options, output_format
-from ._shapes import iter_indices, unravel
+from ._shapes import unravel
 from .reduction import _as_int64
 
 register(
@@ -49,26 +49,20 @@ _TILE = 1 << 16  # elements per call into the C, each on a worker
 
 def _lines(shape: tuple, axis: int, reverse: bool = False) -> tuple:
     """The row-major positions of ``shape``'s elements line by line along ``axis`` (from the far end
-    with ``reverse``), the number of lines and their length; None for the positions where the lines
-    are the rows already."""
+    with ``reverse``) and each element's place among them, as ``_native.Tiled``s, the number of
+    lines and their length; None for both where the lines are the rows already."""
     n = shape[axis]
     count = math.prod(shape) // n if n else 0
     if axis == len(shape) - 1 and not reverse:
-        return None, count, n
-    strides = row_major_strides(shape)
-    others = [d for d in range(len(shape)) if d != axis]
-    bases = [sum(i * strides[d] for i, d in zip(o, others)) for o in iter_indices(tuple(shape[d] for d in others))]
-    steps = range(n - 1, -1, -1) if reverse else range(n)
-    return [b + j * strides[axis] for b in bases for j in steps], count, n
-
-
-def _inverse(positions: list | None) -> list | None:
-    if positions is None:
-        return None
-    back = [0] * len(positions)
-    for at, p in enumerate(positions):
-        back[p] = at
-    return back
+        return None, None, count, n
+    # A blocks of n B elements: the dimensions before the axis, the axis, and those after it
+    A, B = math.prod(shape[:axis]), math.prod(shape[axis + 1 :])
+    first, step = (n - 1, -1) if reverse else (0, 1)
+    # in each block, line b's entry j is the element at b + (first + step j) B, and the element at j B + b is entry
+    # b n + first + step j of the block's lines
+    positions = _native.Tiled(_native.strided_positions((B, n), (1, step * B), first * B).tobytes(), n * B, A)
+    back = _native.Tiled(_native.strided_positions((n, B), (step, n), first).tobytes(), n * B, A)
+    return positions, back, count, n
 
 
 def _running(op: str, name: str, X: Operand, axis: int, out: Format, rounding, overflow, workers, backward, reverse: bool = False) -> Result:
@@ -76,8 +70,7 @@ def _running(op: str, name: str, X: Operand, axis: int, out: Format, rounding, o
     shape = X.array.shape
     fmt = X.array.dtype
     options = encode_options(out, rounding, overflow)
-    positions, rows, n = _lines(shape, axis, reverse)
-    back = _inverse(positions)
+    positions, back, rows, n = _lines(shape, axis, reverse)
     lined = X if positions is None else X.take(positions, (rows, n))
     data = bytes(lined.array.buffer), lined.array.dtype._layout, lined.array.byteorder == "big"
     tiles = _native.tiles(rows, max(1, _TILE // max(n, 1)))
@@ -88,7 +81,11 @@ def _running(op: str, name: str, X: Operand, axis: int, out: Format, rounding, o
     found = _native.run([functools.partial(_native.running_reference, *data, n, out._layout, *codes, r0, r1) for r0, r1 in tiles], workers)
     for tile in found:
         if tile[0] is None:
-            index = unravel(tile[1] if positions is None else positions[tile[1]], shape)
+            at = tile[1]
+            if positions is not None:
+                r, j = divmod(at, len(positions.base) // 8)
+                at = memoryview(positions.base).cast("q")[j] + positions.stride * r
+            index = unravel(at, shape)
             raise OverflowError(f"output element {index} is {tile[2]}, outside the {out.name} range [{out.min_value}, {out.max_value}]")
     encodings, flags, midpoints = _native.joined(found, 3)
     total = (rows * n,)
@@ -148,11 +145,11 @@ def _scan(op: str, name: str, x, axis: int, dtype, rounding, overflow, workers, 
     encode_options(out, rounding, overflow)  # the arguments, checked before any element is read
     if fmt is int64:
         X = X.converted(int64) if X.array.dtype.kind == "int" and holds(int64, X.array.dtype) else _as_int64(X)
-    shape = X.array.shape
     if ndim == 0:
-        # a scalar is its own running sum, along axis 0 or -1 as in PyTorch
-        inner = _running(op, name, X.take(range(1), (1,)), 0, out, rounding, overflow, workers, None)
-        return inner._view(None, (), backward)
+        # a scalar is its own running sum, along axis 0 or -1 as in PyTorch: a line of one element, viewed back
+        line = _scan(op, name, X.take(range(1), (1,)), 0, dtype, rounding, overflow, workers, None, reverse)
+        return line._view(None, (), backward)
+    shape = X.array.shape
     axis %= ndim
     if fmt.kind != "complex":
         return _running(op, name, X, axis, out, rounding, overflow, workers, backward, reverse)

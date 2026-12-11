@@ -17,7 +17,12 @@ exact output (The exact output), the reference output rounded once (The
 reference output), the special values, the normal answer (Lemma E) and
 results as inputs (an earlier result's radius r_(o,q) gives the deviation
 sum_q r_(o,q) * 1). The one change is the tolerance, which uses Lemma U
-(`foundations.md`) because every term x * 1 is an input value.
+(`foundations.md`) because every term x * 1 is an input value. Where the
+compute format is the output's and `rounding` is to nearest (a float32 or
+float64 sum by default), the last addition's rounding is the output's own,
+and the bound is taken before it (`matmul.md`, The tolerance;
+`foundations.md`, Lemma 3, The root's rounding): two terms without a tie
+have the reference as their one output, a tolerance of 0.
 
 Integer and bool inputs are summed in int64, as PyTorch sums them: the exact
 sum wraps once to the output, so the order of additions does not matter and the

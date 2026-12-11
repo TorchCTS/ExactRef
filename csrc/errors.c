@@ -124,6 +124,18 @@ int units_of(dyad *rel, dyad *abs, dyad *largest, const round_to *r, int flush) 
     return rc;
 }
 
+/* t - 2**emin + 2**(emin - mantissa), exactly */
+static int less_largest_subnormal(dyad *t, int64_t emin, int64_t mantissa) {
+    dyad u;
+    dyad_init(&u);
+    int rc = dyad_set_si(&u, -1, emin);
+    if (!rc) rc = dyad_add_exact(t, t, &u);
+    if (!rc) rc = dyad_set_si(&u, 1, emin - mantissa);
+    if (!rc) rc = dyad_add_exact(t, t, &u);
+    dyad_free(&u);
+    return rc;
+}
+
 /* Lemma 1's units at one of the closed form's boundaries and its flushing case */
 int rnd_of(round_units *t, const round_to *r, int flush) {
     int64_t num, den;
@@ -137,17 +149,28 @@ int rnd_of(round_units *t, const round_to *r, int flush) {
 
 /* Lemma 1's bound at a boundary of the closed form, for a value of magnitude at most high: c ulps
    of high's top bit, plus 2**emin where the boundary flushes (exp_ulps) unless every value is above
-   it (at least low > 2**emin; low NULL: not known). */
+   it (low > 2**emin; low NULL: not known) and, past half a unit, low less that bound stays above the
+   largest subnormal number 2**emin - 2**(emin - mantissa) (Lemma 1's flushing case). */
 int boundary_error(dyad *err, const round_units *b, const dyad *high, const dyad *low) {
     if (dyad_sign(high) <= 0) return dyad_set_si(err, 0, 0);
     int64_t top = top_bit(high), at = top > b->emin ? top : b->emin;
     int rc = dyad_copy(err, &b->ulps);
     if (!rc) rc = dyad_shift(err, at - b->mantissa);
     if (!rc && b->flush) {
-        dyad tiny;
+        dyad tiny, t;
         dyad_init(&tiny);
-        if (!(rc = dyad_set_si(&tiny, 1, b->emin)) && !(low && dyad_cmp(low, &tiny) > 0)) rc = dyad_add(err, err, &tiny, 1 << 20, 1);
+        dyad_init(&t);
+        int above = 0;
+        if (!(rc = dyad_set_si(&tiny, 1, b->emin)) && low && dyad_cmp(low, &tiny) > 0) {
+            above = 1;
+            /* past half a unit: low - err > 2**emin - 2**(emin - mantissa), that is low - err - 2**emin + step > 0 */
+            if (!(rc = dyad_set_si(&t, 1, -1)) && dyad_cmp(&b->ulps, &t) > 0 && !(rc = dyad_neg(&t, err)) && !(rc = dyad_add_exact(&t, &t, low)) &&
+                !(rc = less_largest_subnormal(&t, b->emin, b->mantissa)))
+                above = dyad_sign(&t) > 0;
+        }
+        if (!rc && !above) rc = dyad_add(err, err, &tiny, 1 << 20, 1);
         dyad_free(&tiny);
+        dyad_free(&t);
     }
     return rc;
 }
@@ -190,21 +213,32 @@ int grid_end(dyad *x, int64_t emin, int64_t mantissa, int up) {
     return rc;
 }
 
-/* With flush, a point of [lo, hi] below 2**emin in magnitude may become zero: err gains 2**emin,
-   rounded up to 64 bits. */
-static int flush_error(dyad *err, const dyad *lo, const dyad *hi, int64_t emin) {
-    int below;
+/* With flush, a value below 2**emin in magnitude may become zero: err gains 2**emin, rounded up to 64 bits, where
+   [lo, hi] reaches below 2**emin, or where more than half a unit (b's ulps) from its end nearest zero reaches the
+   largest subnormal number, 2**emin less one step 2**(emin - mantissa) (a library value of a point at or above
+   2**emin may be that subnormal number, which a flush makes 0; a rounding of half a unit never goes below 2**emin). */
+static int flush_error(dyad *err, const dyad *lo, const dyad *hi, const round_bound *b) {
+    int64_t emin = b->emin;
+    const dyad *ulps = &b->ulps;
+    int below, rc = 0;
+    dyad x;
+    dyad_init(&x);
     if (dyad_sign(lo) <= 0 && dyad_sign(hi) >= 0) {
         below = 1;
     } else {
         const dyad *small = dyad_sign(lo) > 0 ? lo : hi; /* the end nearest zero */
         below = top_bit(small) < emin;
+        if (!below && !(rc = dyad_set_si(&x, 1, -1)) && dyad_cmp(ulps, &x) > 0) {
+            /* below where |small| - err <= 2**emin - 2**(emin - mantissa), that is err - |small| + 2**emin - step >= 0 */
+            dyad t;
+            dyad_init(&t);
+            if (!(rc = dyad_abs(&x, small)) && !(rc = dyad_neg(&x, &x)) && !(rc = dyad_add_exact(&x, &x, err)) && !(rc = dyad_set_si(&t, 1, emin)) &&
+                !(rc = dyad_add_exact(&x, &x, &t)) && !(rc = dyad_set_si(&t, -1, emin - b->mantissa)) && !(rc = dyad_add_exact(&x, &x, &t)))
+                below = dyad_sign(&x) >= 0;
+            dyad_free(&t);
+        }
     }
-    if (!below) return 0;
-    dyad x;
-    dyad_init(&x);
-    int rc = dyad_set_si(&x, 1, emin);
-    if (!rc) rc = dyad_add(err, err, &x, 64, 1);
+    if (!rc && below && !(rc = dyad_set_si(&x, 1, emin))) rc = dyad_add(err, err, &x, 64, 1);
     dyad_free(&x);
     return rc;
 }
@@ -231,7 +265,7 @@ int lean_ends(dyad *lo, dyad *hi, int *unbounded, const round_bound *b, int64_t 
         } else {
             int64_t top = top_bit(&mag), at = top > b->emin ? top : b->emin;
             if (!(rc = dyad_copy(&err, &b->ulps))) rc = dyad_shift(&err, at - b->mantissa);
-            if (!rc && b->flush) rc = flush_error(&err, lo, hi, b->emin);
+            if (!rc && b->flush) rc = flush_error(&err, lo, hi, b);
             if (!rc) rc = sub_dir(&a, lo, &err, w, 0);
             if (!rc) rc = dyad_add(&c, hi, &err, w, 1);
             /* clipped to [-largest, largest] */
@@ -286,9 +320,99 @@ int lean_error(dyad *err, const dyad *lo, const dyad *hi, const round_bound *b, 
     } else if (!rc) {
         int64_t top = top_bit(&mag), at = top > b->emin ? top : b->emin;
         if (!(rc = dyad_copy(err, &b->ulps))) rc = dyad_shift(err, at - b->mantissa);
-        if (!rc && b->flush) rc = flush_error(err, lo, hi, b->emin);
+        if (!rc && b->flush) rc = flush_error(err, lo, hi, b);
     }
     dyad_free(&mag);
+    return rc;
+}
+
+/* The position of an encoding among the format's values in increasing order: the encoding itself from +0 up, and
+   minus its magnitude's encoding below 0 (-0 at +0's position) */
+static int value_index(bigint *i, const bigint *bits, const floatfmt *f) {
+    int64_t s = f->exp_bits + f->man_bits;
+    int neg = big_bit(bits, s), rc = big_low(i, bits, s);
+    if (!rc) i->neg = neg && i->n;
+    return rc;
+}
+
+/* value_index's inverse: the encoding at position i */
+static int index_bits(bigint *bits, const bigint *i, const floatfmt *f) {
+    bigint m = big_magnitude(i);
+    int rc = big_copy(bits, &m);
+    if (!rc && i->neg) rc = big_set_bit(bits, f->exp_bits + f->man_bits);
+    return rc;
+}
+
+/* *in whether the finite value g is a library value of |v| within delta on library_values' side (side 0 the highest,
+   side 1 the lowest, where delta is negated): |v| >= g - delta, or |v| <= g - delta */
+static int in_reach(int *in, library_cmp cmp, const void *v, const value *g, const rat *delta, int side) {
+    rat t, d;
+    rat_init(&t);
+    rat_init(&d);
+    int sign = 1, rc = rat_set_dyad(&t, &g->v.m, g->v.e);
+    if (!rc) rc = rat_neg(&d, delta);
+    if (!rc) rc = rat_add(&t, &t, &d);
+    if (!rc && !t.num.neg) rc = cmp(&sign, v, &t.num, &t.den); /* below 0 |v| is above it */
+    *in = side ? sign <= 0 : sign >= 0;
+    rat_free(&t);
+    rat_free(&d);
+    return rc;
+}
+
+/* found = library_values' value on one side where the bounds a and b of |v| +- delta round to different values,
+   outer and inner, outer the one further out (proofs/exp.md, Finding c_lo and c_hi): going from outer toward inner
+   the values are out of reach up to a point and in reach from there on, and found is the first in reach, on the
+   format's grid at its own binade. Where delta reaches a binade or more below |v| many values may lie between outer
+   and inner, so the search halves the run of positions; an inner past the largest value (the lowest side only) is
+   kept where no finite value is in reach. */
+static int outermost_in_reach(value *found, library_cmp cmp, const void *v, const rat *delta, const floatfmt *f, const bigint *outer,
+                              const bigint *inner, int side) {
+    value g;
+    dyad_init(&g.v);
+    bigint lo, hi, mid, t, bits;
+    bigint *bigs[] = {&lo, &hi, &mid, &t, &bits};
+    for (size_t i = 0; i < sizeof bigs / sizeof *bigs; i++) big_init(bigs[i]);
+    /* positions from outer to inner made increasing: negated on the highest side, whose outer is the larger */
+    int flip = !side, beyond = 0, in = 1;
+    int rc = quotient_decode_value(found, f, outer);
+    if (!rc && found->kind != VALUE_FINITE) {
+        rc = quotient_decode_value(found, f, inner);
+        goto done;
+    }
+    if (!rc) rc = quotient_decode_value(&g, f, inner);
+    if (!rc && g.kind != VALUE_FINITE) {
+        beyond = 1;
+        rc = floatfmt_special(&bits, f, ENCODING_MAX_FINITE, 0);
+    }
+    if (!rc) rc = value_index(&lo, outer, f);
+    if (!rc) rc = value_index(&hi, beyond ? &bits : inner, f);
+    if (!rc && flip) {
+        lo.neg = !lo.neg && lo.n;
+        hi.neg = !hi.neg && hi.n;
+    }
+    while (!rc) {
+        /* t = hi - lo; done where it is 0 */
+        if ((rc = big_copy(&t, &lo))) break;
+        t.neg = !t.neg && t.n;
+        if ((rc = big_add(&t, &hi, &t)) || !t.n) break;
+        /* mid = lo + floor(t / 2) */
+        if ((rc = big_shr(&t, &t, 1, 0)) || (rc = big_add(&mid, &lo, &t)) || (rc = big_copy(&t, &mid))) break;
+        if (flip) t.neg = !t.neg && t.n;
+        if ((rc = index_bits(&bits, &t, f)) || (rc = quotient_decode_value(&g, f, &bits)) || (rc = in_reach(&in, cmp, v, &g, delta, side))) break;
+        if (in) {
+            rc = big_copy(&hi, &mid);
+        } else {
+            /* lo = mid + 1 */
+            if (!(rc = big_set_word(&t, 1, 0))) rc = big_add(&lo, &mid, &t);
+        }
+    }
+    if (!rc && flip) lo.neg = !lo.neg && lo.n;
+    if (!rc) rc = index_bits(&bits, &lo, f);
+    if (!rc) rc = quotient_decode_value(found, f, &bits);
+    if (!rc && beyond && !(rc = in_reach(&in, cmp, v, found, delta, side)) && !in) rc = quotient_decode_value(found, f, inner);
+done:
+    dyad_free(&g.v);
+    for (size_t i = 0; i < sizeof bigs / sizeof *bigs; i++) big_free(bigs[i]);
     return rc;
 }
 
@@ -342,7 +466,7 @@ int library_values(value *lowest, value *highest, int *over, library_cmp cmp, co
     for (int side = 0; !rc && side < 2; side++) {
         /* side 0: the highest value at most |v| + delta; side 1: the lowest at least |v| - delta */
         value *found = side ? lowest : highest;
-        int rnd = side ? ROUND_TOWARD_POSITIVE : ROUND_TOWARD_NEGATIVE, sign;
+        int rnd = side ? ROUND_TOWARD_POSITIVE : ROUND_TOWARD_NEGATIVE;
         if (side && !(rc = rat_neg(&delta, &delta))) rc = rat_neg(&half, &half);
         if (rc || (rc = rat_add(&a, &R, &delta)) || (rc = rat_add(&b, &RU, &delta))) break;
         bigint am = big_magnitude(&a.num), bm = big_magnitude(&b.num);
@@ -351,26 +475,8 @@ int library_values(value *lowest, value *highest, int *over, library_cmp cmp, co
             break;
         /* side 0 prefers b's value and side 1 a's: the one further out, in reach only if |v| is far enough that way */
         const bigint *outer = side ? &bits : &bits2, *inner = side ? &bits2 : &bits;
-        if ((rc = quotient_decode_value(found, compute, outer))) break;
-        if (big_cmp_mag(&bits, &bits2) || bits.neg != bits2.neg) {
-            /* one grid value g lies between a and b: it is in reach when |v| >= g - delta (side 0) or |v| <= g - delta (side 1) */
-            rat g, t;
-            rat_init(&g);
-            rat_init(&t);
-            if (found->kind == VALUE_FINITE && !(rc = rat_set_dyad(&g, &found->v.m, found->v.e)) && !(rc = rat_neg(&t, &delta)) &&
-                !(rc = rat_add(&t, &g, &t))) {
-                if (t.num.neg) {
-                    sign = 1; /* |v| is above a negative bound */
-                } else {
-                    rc = cmp(&sign, v, &t.num, &t.den);
-                }
-                if (!rc && (side ? sign > 0 : sign < 0)) rc = quotient_decode_value(found, compute, inner);
-            } else if (!rc) {
-                rc = quotient_decode_value(found, compute, inner);
-            }
-            rat_free(&g);
-            rat_free(&t);
-        }
+        if (big_cmp_mag(&bits, &bits2) || bits.neg != bits2.neg) rc = outermost_in_reach(found, cmp, v, &delta, compute, outer, inner, side);
+        else rc = quotient_decode_value(found, compute, outer);
         if (!rc && !side) {
             /* past the largest value: |v| + delta - ulp / 2 rounds there to nearest */
             if (!(rc = rat_neg(&a, &half)) && !(rc = rat_add(&a, &b, &a))) {
@@ -442,8 +548,8 @@ int nonfinite_reference(bigint *tol, int *found, const value *ref, const floatfm
     return floatfmt_special(tol, f64, ENCODING_NAN, 0);
 }
 
-/* A square root's output is never below zero, and neither is an exponential's: where the final rounding's widening put the lowest
-   output there, it is 0, and the tolerance is measured again from the reference to the two ends. */
+/* A square root's output is never below zero, and neither is an exponential's or sigmoid's: where the final rounding's widening put the lowest
+   output there, it is 0, and a finite reference's tolerance is measured again from it to the two ends. */
 int clip_at_zero(bigint *tol, bigint *low, const bigint *high, const bigint *ref, const floatfmt *out, const floatfmt *f64) {
     value lo, hi, r;
     dyad gap;
@@ -453,7 +559,7 @@ int clip_at_zero(bigint *tol, bigint *low, const bigint *high, const bigint *ref
     dyad_init(&gap);
     int rc = quotient_decode_value(&lo, out, low);
     if (!rc && lo.kind == VALUE_FINITE && lo.v.m.neg && !(rc = quotient_decode_value(&hi, out, high)) && !(rc = quotient_decode_value(&r, out, ref)) &&
-        hi.kind == VALUE_FINITE && r.kind == VALUE_FINITE && !(rc = floatfmt_special(low, out, ENCODING_ZERO, 0)) &&
+        hi.kind == VALUE_FINITE && !(rc = floatfmt_special(low, out, ENCODING_ZERO, 0)) && r.kind == VALUE_FINITE &&
         !(rc = sub_dir(&gap, &hi.v, &r.v, INT64_C(1) << 40, 1))) {
         /* exact: far more bits than either has; the reference is at least 0, so its distance to 0 is itself */
         const dyad *worst = dyad_cmp(&gap, &r.v) > 0 ? &gap : &r.v;

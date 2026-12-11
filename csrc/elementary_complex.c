@@ -6,6 +6,7 @@
    (foundations.md, Transcendental values), so refining its enclosure decides its rounding; past the cap the
    kernel gives EXACTREF_UNDECIDED. */
 #include <stdlib.h>
+#include <string.h>
 
 #include "exactref.h"
 
@@ -196,12 +197,67 @@ static int log_parts(cpart *part, const value *a, const value *b, int64_t p, cwo
 }
 
 /* The parts of fn at the finite point (a, b) at p bits. *again where a sign this precision leaves open is needed. */
+static int p_sinh(dyad *r, const dyad *a, int64_t w, int up);
+static int p_cosh(dyad *r, const dyad *a, int64_t w, int up);
+
+/* sin z = (sin x cosh y, cos x sinh y) and cos z = (cos x cosh y, -sin x sinh y) of finite parts (sin.md, cos.md, Complex
+   inputs): Lemma Z's cos and sin of x, cosh and sinh of y from exp and expm1 (Lemma X, Lemma J), each product of strict
+   enclosures; a zero factor gives a zero of the product's sign, and cosh and sinh past 2**LIMIT a point beyond. */
+static int trig_parts(cpart *part, int *again, int fn, const value *a, const value *b, int64_t p, cwork *k) {
+    int64_t w = p + 32;
+    const dyad *x = &a->v, *y = &b->v;
+    int x0 = !x->m.n, y0 = !y->m.n, rc = 0, cosine = fn == FN_COS, y_neg = y0 ? b->neg : dyad_sign(y) < 0;
+    *again = 0;
+    if ((rc = e_cos_sin(&k->c, &k->s, x, p))) return rc;
+    int sc = iv_sign(&k->c), ss = x0 ? 0 : iv_sign(&k->s);
+    if (!sc || (!x0 && !ss)) {
+        *again = 1;
+        return 0;
+    }
+    int s_neg = x0 ? a->neg : ss < 0; /* sin x's sign, a zero's at x = 0 */
+    /* cosh |y| and sinh |y|, or past 2**LIMIT */
+    int far = !y0 && top_bit(y) >= SATURATED;
+    if (!far && !y0) {
+        if ((rc = dyad_abs(&k->a, y)) || (rc = p_cosh(&k->h.lo, &k->a, w, 0)) || (rc = p_cosh(&k->h.hi, &k->a, w, 1)) ||
+            (rc = p_sinh(&k->t.lo, &k->a, w, 0)) || (rc = p_sinh(&k->t.hi, &k->a, w, 1)))
+            return rc;
+    }
+    /* the real part: sin x cosh y (sin) or cos x cosh y (cos) */
+    const ivl *rf = cosine ? &k->c : &k->s;
+    int rs = cosine ? sc : (x0 ? 0 : ss);
+    if (!cosine && x0) {
+        set_special(&part[0], VALUE_FINITE, a->neg);
+    } else if (cosine && x0 && y0) {
+        rc = set_exact(&part[0], 1, 0);
+    } else if (far) {
+        rc = set_beyond(&part[0], 1, rs);
+    } else {
+        part[0].form = P_INTERVAL;
+        rc = y0 ? ivl_copy(&part[0].x, rf) : ivl_mul(&part[0].x, rf, &k->h, w);
+    }
+    if (rc) return rc;
+    /* the imaginary part: cos x sinh y (sin) or -sin x sinh y (cos) */
+    if (cosine && (x0 || y0)) {
+        set_special(&part[1], VALUE_FINITE, !(s_neg != y_neg));
+    } else if (!cosine && y0) {
+        set_special(&part[1], VALUE_FINITE, y_neg != (sc < 0));
+    } else if (far) {
+        int sign = (cosine ? -ss : sc) * (y_neg ? -1 : 1);
+        rc = set_beyond(&part[1], 1, sign);
+    } else {
+        part[1].form = P_INTERVAL;
+        if (!(rc = ivl_mul(&part[1].x, cosine ? &k->s : &k->c, &k->t, w)) && (cosine != y_neg)) rc = iv_neg(&part[1].x, &part[1].x);
+    }
+    return rc;
+}
+
 static int finite_parts(cpart *part, int *again, int fn, const value *a, const value *b, int64_t p, cwork *k) {
     int64_t w = p + 32;
     const dyad *x = &a->v, *y = &b->v;
     int x0 = !x->m.n, y0 = !y->m.n, far, rc = 0, sc, ss;
     *again = 0;
     if (fn == FN_LOG) return log_parts(part, a, b, p, k);
+    if (fn == FN_SIN || fn == FN_COS) return trig_parts(part, again, fn, a, b, p, k);
     if (fn == FN_LOG1P) {
         if (x0 && y0) {
             set_special(&part[0], VALUE_FINITE, a->neg); /* PyTorch returns z at a zero */
@@ -401,6 +457,57 @@ static int special_parts(cpart *part, int *again, int fn, const value *a, const 
         part[1].form = P_INTERVAL;
         return e_pi_quarters(&part[1].x, b->neg ? -quarters : quarters, p);
     }
+    if (fn == FN_SIN || fn == FN_COS) {
+        /* glibc's csin and ccos (= ccosh(i z), at (-y, x)), Annex G's values with the signs it leaves open fixed: the
+           signs of sin x and cos x where a finite x != 0 meets an infinite y */
+        int a_zero_ = a->kind == VALUE_FINITE && !a->v.m.n, a_plain = a->kind == VALUE_FINITE && !a_zero_;
+        if (b_inf && a_plain) {
+            if ((rc = e_cos_sin(&k->c, &k->s, &a->v, p))) return rc;
+            sc = iv_sign(&k->c);
+            ss = iv_sign(&k->s);
+            if (!sc || !ss) {
+                *again = 1;
+                return 0;
+            }
+        }
+        if (fn == FN_SIN) {
+            if (b->kind == VALUE_FINITE) {
+                /* x infinite or NaN: (NaN, y) at y = 0, else NaN */
+                if (b_zero) set_special(&part[1], VALUE_FINITE, b->neg);
+            } else if (b_inf) {
+                if (a_zero_) {
+                    set_special(&part[0], VALUE_FINITE, a->neg);
+                    set_special(&part[1], VALUE_INFINITE, b->neg);
+                } else if (a_plain) {
+                    set_special(&part[0], VALUE_INFINITE, ss < 0);
+                    set_special(&part[1], VALUE_INFINITE, (sc < 0) != b->neg);
+                } else {
+                    set_special(&part[1], VALUE_INFINITE, 0);
+                }
+            } else if (a_zero_) {
+                set_special(&part[0], VALUE_FINITE, a->neg);
+            }
+            return 0;
+        }
+        /* ccosh(a' + i b') with a' = -y, b' = x */
+        if (b->kind == VALUE_FINITE) {
+            if (b_zero) set_special(&part[1], VALUE_FINITE, 0); /* x infinite or NaN, y = 0: (NaN, +0) */
+        } else if (b_inf) {
+            int ap_neg = !b->neg;
+            if (a_plain) {
+                set_special(&part[0], VALUE_INFINITE, sc < 0);
+                set_special(&part[1], VALUE_INFINITE, (ss < 0) != ap_neg);
+            } else if (a_zero_) {
+                set_special(&part[0], VALUE_INFINITE, 0);
+                set_special(&part[1], VALUE_FINITE, a->neg != ap_neg);
+            } else {
+                set_special(&part[0], VALUE_INFINITE, 0);
+            }
+        } else if (a_zero_) {
+            set_special(&part[1], VALUE_FINITE, a->neg); /* y NaN, x = 0: (NaN, x) */
+        }
+        return 0;
+    }
     if (b_plain && a_inf && fn != FN_SIGMOID) {
         /* the signs of cos and sin: of 2 y for tanh */
         if ((rc = dyad_copy(&k->y2, &b->v)) || (fn == FN_TANH && (rc = dyad_shift(&k->y2, 1))) || (rc = e_cos_sin(&k->c, &k->s, &k->y2, p))) return rc;
@@ -592,6 +699,7 @@ typedef struct {
     int64_t w;
     round_bound half, lib[L_COUNT];
     int none; /* a step may overflow, divide by zero or leave a function's domain: no bound */
+    int log_floor; /* a log argument that may be 0 or below: the caller takes log 0 = -inf itself (log_argument) */
     int inf[2]; /* exp's parts: FLAG_PLUS_INF or FLAG_MINUS_INF where the part is certainly that infinity, else 0 */
     int64_t t; /* glibc's t, past which cexp scales */
     ivl one, t0, t1, t2, t3, t4, t5, t6, t7;
@@ -601,6 +709,7 @@ typedef struct {
 static int cmodel_init(cmodel *m, const floatfmt *compute, int flush, const int64_t *units, int64_t w) {
     m->compute = compute;
     m->w = w;
+    m->log_floor = 0;
     lean_init(&m->half);
     for (int i = 0; i < L_COUNT; i++) lean_init(&m->lib[i]);
     ivl *ivs[] = {&m->one, &m->t0, &m->t1, &m->t2, &m->t3, &m->t4, &m->t5, &m->t6, &m->t7};
@@ -1188,6 +1297,25 @@ done:
     return rc;
 }
 
+/* A log argument t, a value of C, that may be 0 or below: no bound (*skip), or with m->log_floor each end at least C's
+   least positive value, the argument's least other than 0 (0, whose log is -inf, the caller takes) */
+static int log_argument(cmodel *m, ivl *t, int *skip) {
+    *skip = 0;
+    if (dyad_sign(&t->lo) > 0) return 0;
+    if (!m->log_floor) {
+        m->none = 1;
+        *skip = 1;
+        return 0;
+    }
+    dyad least;
+    dyad_init(&least);
+    int rc = dyad_set_si(&least, 1, m->compute->emin - m->compute->man_bits);
+    if (!rc && dyad_cmp(&t->hi, &least) < 0) rc = dyad_copy(&t->hi, &least);
+    if (!rc) rc = dyad_copy(&t->lo, &least);
+    dyad_free(&least);
+    return rc;
+}
+
 /* The real part of glibc's complex log over the box, for the larger part's magnitude in A and the smaller's in B:
    the hull of every branch a point of the box selects (s_clog_template.c:40-100; log.md, Complex inputs). */
 static int clog_branches(cmodel *m, ivl *r, int *have, const ivl *A, const ivl *B) {
@@ -1241,9 +1369,11 @@ static int clog_branches(cmodel *m, ivl *r, int *have, const ivl *A, const ivl *
         TRY(m_mul(m, &p, &p, &t));
         TRY(ivl_copy(&t, &p));
         if (a_above && dyad_cmp(&B->hi, &eps) >= 0) {
+            /* the sum alone where the whole box has b >= eps; both where it reaches below */
             TRY(m_product(m, &q, B, B));
             TRY(m_add(m, &v, &p, &q));
-            TRY(iv_hull(&t, &v));
+            if (dyad_cmp(&B->lo, &eps) >= 0) TRY(ivl_copy(&t, &v));
+            else TRY(iv_hull(&t, &v));
         }
         TRY(as_argument(m, &t));
         TRY(f_log(m, &v, &t, L_LOG1P));
@@ -1301,9 +1431,9 @@ static int clog_branches(cmodel *m, ivl *r, int *have, const ivl *A, const ivl *
                 else if (dyad_cmp(&B->lo, &m->d3) < 0) TRY(dyad_set_si(&q.lo, 0, 0));
             }
             TRY(f_hypot(m, &t, &p, &q));
-            if (dyad_sign(&t.lo) <= 0) {
-                m->none = 1;
-            } else {
+            int skip;
+            TRY(log_argument(m, &t, &skip));
+            if (!skip) {
                 TRY(as_argument(m, &t));
                 TRY(f_log(m, &v, &t, L_LOG));
                 if (!m->none && scale) {
@@ -1322,7 +1452,7 @@ static int clog_branches(cmodel *m, ivl *r, int *have, const ivl *A, const ivl *
                     TRY(m_sub(m, &v, &v, &q));
                 }
             }
-            if (!m->none) TRY(join_if(r, have, 1, &v));
+            if (!m->none && !skip) TRY(join_if(r, have, 1, &v));
             saved |= m->none;
         }
     }
@@ -1341,13 +1471,14 @@ static int clog_real(cmodel *m, ivl *r, const ivl *X, const ivl *Y, int method) 
     ivl_init(&A);
     ivl_init(&B);
     ivl_init(&t);
-    int rc, have = 0;
+    int rc, have = 0, skip;
     TRY(iv_abs(&A, X));
     TRY(iv_abs(&B, Y));
     if (method == 1) {
         TRY(f_hypot(m, &t, &A, &B));
         TRY(as_argument(m, &t));
-        if (dyad_sign(&t.lo) <= 0) m->none = 1;
+        TRY(log_argument(m, &t, &skip));
+        if (skip) m->none = 1;
         else TRY(f_log(m, r, &t, L_LOG));
     } else if (method == 2) {
         TRY(m_product(m, &t, &A, &A));
@@ -1356,7 +1487,8 @@ static int clog_real(cmodel *m, ivl *r, const ivl *X, const ivl *Y, int method) 
         TRY(as_argument(m, &t));
         TRY(f_sqrt(m, &t, &t, L_SQRT));
         TRY(as_argument(m, &t));
-        if (dyad_sign(&t.lo) <= 0) m->none = 1;
+        TRY(log_argument(m, &t, &skip));
+        if (skip) m->none = 1;
         else TRY(f_log(m, r, &t, L_LOG));
     } else {
         /* either part may be the larger */
@@ -2109,6 +2241,131 @@ done:
 
 /* The model of fn by the method over the box X + i Y: re and im before the final rounding. b_neg is the sign bit
    of an exact zero Y; point where X and Y are exact (the branches that read the input then read it exactly). */
+/* csin and ccos (sin.md, cos.md, Complex inputs, The model): with H = y for sin and -y for cos (glibc's ccos is
+   ccosh(i z)), and (P, Q) = (sin x, cos x) for sin and (cos x, sin x) for cos, each a library value of x (glibc's sincos,
+   or (x, 1) where |x| is not above the smallest normal value): glibc (scaled = 1) takes (fl(cosh(H) P), fl(sinh(H) Q))
+   for |H| <= t, and past t Q negated where H < 0, P and Q times fl(exp(t) / 2), |H| less t, again times exp(t) and less
+   t past t, then exp of the rest (or the largest finite value past t a third time) times each; the products (scaled =
+   0) take (fl(cosh(H) P), fl(sinh(H) Q)) everywhere, where cosh and sinh may be infinities. */
+static int m_trig(cmodel *m, ivl *re, ivl *im, const ivl *X, const ivl *Y, int fn, int scaled, int *st) {
+    ivl P, Q, c, s, H, ch, sh, a, b, e, half, ax, x2, P1, Q1, P2, Q2, big, hp;
+    ivl *all[] = {&P, &Q, &c, &s, &H, &ch, &sh, &a, &b, &e, &half, &ax, &x2, &P1, &Q1, &P2, &Q2, &big, &hp};
+    for (size_t i = 0; i < sizeof all / sizeof *all; i++) ivl_init(all[i]);
+    int rc, have[2] = {0, 0}, sa, sb, sch, ssh, sP1, sQ1, sP2, sQ2;
+    st[0] = st[1] = 0;
+    /* sincos of x, or (x, 1) on |x| <= the smallest normal value */
+    TRY(f_cos_sin(m, &c, &s, X));
+    TRY(dyad_set_si(&m->d0, 1, m->compute->emin));
+    TRY(dyad_neg(&m->d1, &m->d0));
+    if (dyad_cmp(&X->lo, &m->d0) <= 0 && dyad_cmp(&X->hi, &m->d1) >= 0) {
+        TRY(ivl_copy(&a, X));
+        if (dyad_cmp(&a.lo, &m->d1) < 0) TRY(dyad_copy(&a.lo, &m->d1));
+        if (dyad_cmp(&a.hi, &m->d0) > 0) TRY(dyad_copy(&a.hi, &m->d0));
+        TRY(iv_hull(&s, &a));
+        TRY(iv_hull(&c, &m->one));
+    }
+    TRY(ivl_copy(&P, fn == FN_SIN ? &s : &c));
+    TRY(ivl_copy(&Q, fn == FN_SIN ? &c : &s));
+    if (fn == FN_SIN) {
+        TRY(ivl_copy(&H, Y));
+    } else {
+        TRY(iv_neg(&H, Y));
+    }
+    TRY(iv_set(&ax, m->t, 0));
+    /* the part of H within [-t, t]: cosh and sinh, each a library value (infinities by the products past the format) */
+    TRY(iv_neg(&hp, &ax));
+    int within = !scaled || (dyad_cmp(&H.hi, &hp.lo) >= 0 && dyad_cmp(&H.lo, &ax.hi) <= 0);
+    if (within) {
+        TRY(ivl_copy(&a, &H));
+        if (scaled) {
+            if (dyad_cmp(&a.lo, &hp.lo) < 0) TRY(dyad_copy(&a.lo, &hp.lo));
+            if (dyad_cmp(&a.hi, &ax.hi) > 0) TRY(dyad_copy(&a.hi, &ax.hi));
+        }
+        /* cosh over a: even, growing with |a| */
+        TRY(iv_abs(&b, &a));
+        if (iv_zero(&b)) {
+            TRY(iv_set(&ch, 1, 0));
+            sch = 0;
+        } else {
+            TRY(p_cosh(&ch.lo, &b.lo, m->w, 0));
+            TRY(p_cosh(&ch.hi, &b.hi, m->w, 1));
+            TRY(rounded_or_infinite(m, &ch, &m->lib[L_COSH], &sch));
+        }
+        if (iv_zero(&a)) {
+            TRY(ivl_copy(&sh, &a));
+            ssh = 0;
+        } else {
+            TRY(odd_range(&sh, &a, m->w, p_sinh));
+            TRY(rounded_or_infinite(m, &sh, &m->lib[L_SINH], &ssh));
+        }
+        if (m->none) goto done;
+        TRY(m_mul_inf(m, &e, &sa, &ch, sch, &P, 0));
+        TRY(m_mul_inf(m, &half, &sb, &sh, ssh, &Q, 0));
+        TRY(part_join(m, re, &have[0], &st[0], &e, sa));
+        TRY(part_join(m, im, &have[1], &st[1], &half, sb));
+    }
+    for (int side = 0; scaled && side < 2; side++) {
+        /* past t on H's positive side (0) and negative side (1): |H| and Q's sign */
+        if (side == 0 ? dyad_cmp(&H.hi, &ax.hi) <= 0 : dyad_cmp(&H.lo, &hp.lo) >= 0) continue;
+        if (side == 0) {
+            TRY(ivl_copy(&a, &H));
+            if (dyad_cmp(&a.lo, &ax.lo) < 0) TRY(dyad_copy(&a.lo, &ax.lo));
+            TRY(ivl_copy(&b, &Q));
+        } else {
+            TRY(iv_neg(&a, &H));
+            if (dyad_cmp(&a.lo, &ax.lo) < 0) TRY(dyad_copy(&a.lo, &ax.lo));
+            TRY(iv_neg(&b, &Q));
+        }
+        /* E = exp(t), P and Q times fl(E / 2), |H| less t */
+        TRY(f_exp(m, &e, &ax));
+        TRY(ivl_copy(&half, &e));
+        TRY(iv_shift(&half, -1));
+        TRY(rounded(m, &half));
+        TRY(m_mul_inf(m, &P1, &sP1, &P, 0, &half, 0));
+        TRY(m_mul_inf(m, &Q1, &sQ1, &b, 0, &half, 0));
+        TRY(m_sub(m, &a, &a, &ax));
+        if (dyad_cmp(&a.lo, &ax.lo) <= 0) {
+            TRY(ivl_copy(&x2, &a));
+            if (dyad_cmp(&x2.hi, &ax.lo) > 0) TRY(dyad_copy(&x2.hi, &ax.lo));
+            TRY(as_argument(m, &x2));
+            TRY(f_exp(m, &big, &x2));
+            TRY(m_mul_inf(m, &c, &sa, &big, 0, &P1, sP1));
+            TRY(m_mul_inf(m, &s, &sb, &big, 0, &Q1, sQ1));
+            TRY(part_join(m, re, &have[0], &st[0], &c, sa));
+            TRY(part_join(m, im, &have[1], &st[1], &s, sb));
+        }
+        if (dyad_cmp(&a.hi, &ax.lo) > 0) {
+            /* past t again: P and Q times E, less t */
+            if (dyad_cmp(&a.lo, &ax.lo) < 0) TRY(dyad_copy(&a.lo, &ax.lo));
+            TRY(m_sub(m, &a, &a, &ax));
+            TRY(m_mul_inf(m, &P2, &sP2, &P1, sP1, &e, 0));
+            TRY(m_mul_inf(m, &Q2, &sQ2, &Q1, sQ1, &e, 0));
+            if (dyad_cmp(&a.lo, &ax.lo) <= 0) {
+                TRY(ivl_copy(&x2, &a));
+                if (dyad_cmp(&x2.hi, &ax.lo) > 0) TRY(dyad_copy(&x2.hi, &ax.lo));
+                TRY(as_argument(m, &x2));
+                TRY(f_exp(m, &big, &x2));
+            } else {
+                /* past t a third time: the largest finite value */
+                TRY(floatfmt_threshold(&m->d0, &m->d1, m->compute));
+                TRY(dyad_copy(&big.lo, &m->d1));
+                TRY(dyad_copy(&big.hi, &m->d1));
+            }
+            if (dyad_cmp(&a.lo, &ax.lo) <= 0 && dyad_cmp(&a.hi, &ax.lo) > 0) {
+                TRY(floatfmt_threshold(&m->d0, &m->d1, m->compute));
+                if (dyad_cmp(&big.hi, &m->d1) < 0) TRY(dyad_copy(&big.hi, &m->d1));
+            }
+            TRY(m_mul_inf(m, &c, &sa, &big, 0, &P2, sP2));
+            TRY(m_mul_inf(m, &s, &sb, &big, 0, &Q2, sQ2));
+            TRY(part_join(m, re, &have[0], &st[0], &c, sa));
+            TRY(part_join(m, im, &have[1], &st[1], &s, sb));
+        }
+    }
+done:
+    for (size_t i = 0; i < sizeof all / sizeof *all; i++) ivl_free(all[i]);
+    return rc;
+}
+
 static int program(cmodel *m, ivl *re, ivl *im, int fn, int method, const ivl *X, const ivl *Y, int b_neg, int point) {
     ivl e, c, s, h, t, u, v, w, d, q, nx, ny;
     ivl *all[] = {&e, &c, &s, &h, &t, &u, &v, &w, &d, &q, &nx, &ny};
@@ -2119,6 +2376,10 @@ static int program(cmodel *m, ivl *re, ivl *im, int fn, int method, const ivl *X
     if (fn == FN_EXP) {
         int st[2];
         TRY(method == 1 ? m_msvc_exp(m, re, im, X, Y, st) : method == 2 ? m_metal_exp(m, re, im, X, Y, st) : m_cexp(m, re, im, X, Y, st));
+        for (int k = 0; k < 2; k++) m->inf[k] = st[k] > 0 ? FLAG_PLUS_INF : st[k] < 0 ? FLAG_MINUS_INF : 0;
+    } else if (fn == FN_SIN || fn == FN_COS) {
+        int st[2];
+        TRY(m_trig(m, re, im, X, Y, fn, method == 0, st));
         for (int k = 0; k < 2; k++) m->inf[k] = st[k] > 0 ? FLAG_PLUS_INF : st[k] < 0 ? FLAG_MINUS_INF : 0;
     } else if (fn == FN_EXPM1 && method == 0) {
         /* (<expm1(x) cos y - fl(fl(2 h) h)>, fl(exp(x) sin y)) with h = sin(y / 2) */
@@ -2733,10 +2994,42 @@ done:
    formula gives them on exact values (the Complex inputs sections' The backward). Where M is past every format
    (*far = 1) or below every step (*far = -1), its parts are held as a positive far scale times the parts given:
    exactly for exp, and to within a relative 3 exp(-|x|) for sigmoid and tanh (factor_parts). */
+/* a part negated: a special value's sign flipped, an exact value or an interval negated */
+static int part_negate(cpart *q) {
+    if (q->form == P_SPECIAL) {
+        q->neg = !q->neg;
+        return 0;
+    }
+    if (q->form == P_EXACT) return dyad_neg(&q->at, &q->at);
+    if (q->form == P_INTERVAL) return iv_neg(&q->x, &q->x);
+    return EXACTREF_INTERNAL; /* no offset form here */
+}
+
 static int multiplier_parts(cpart *part, int *again, int *far, int fn, const value *a, const value *b, int64_t p, cwork *k) {
     int x0 = !a->v.m.n, y0 = !b->v.m.n, rc;
     *again = 0;
     *far = 0;
+    if (fn == FN_SIN || fn == FN_COS) {
+        /* sin: conj(cos z); cos: conj(-sin z) = (-re sin z, im sin z) (sin.md, cos.md, Complex inputs, The backward) */
+        if ((rc = trig_parts(part, again, fn == FN_SIN ? FN_COS : FN_SIN, a, b, p, k)) || *again) return rc;
+        if (!y0 && top_bit(&b->v) >= SATURATED) {
+            /* cosh y and sinh |y| past 2**LIMIT, within a relative 2 exp(-2 |y|) of exp(|y|) / 2: that far scale times
+               (cos x, sin x sign(y)) for sin and (-sin x, cos x sign(y)) for cos, from trig_parts' enclosures; a zero part
+               (x = 0) stays as trig_parts gives it */
+            *far = 1;
+            int y_neg = dyad_sign(&b->v) < 0;
+            for (int s = 0; !rc && s < 2; s++) {
+                if (part[s].form == P_SPECIAL) continue;
+                const ivl *f = fn == FN_SIN ? (s ? &k->s : &k->c) : (s ? &k->c : &k->s);
+                part[s].form = P_INTERVAL;
+                if (!(rc = ivl_copy(&part[s].x, f)) && ((s && y_neg) || (!s && fn == FN_COS))) rc = iv_neg(&part[s].x, &part[s].x);
+            }
+            if (!rc && part[1].form == P_SPECIAL && fn == FN_SIN) part[1].neg = !part[1].neg;
+            if (!rc && part[0].form == P_SPECIAL && fn == FN_COS) part[0].neg = !part[0].neg;
+            return rc;
+        }
+        return part_negate(&part[fn == FN_SIN ? 1 : 0]);
+    }
     if (fn == FN_EXP || fn == FN_EXPM1) {
         if ((rc = finite_parts(part, again, FN_EXP, a, b, p, k)) || *again) return rc;
         if (!x0 && top_bit(&a->v) >= SATURATED) {
@@ -2793,7 +3086,8 @@ static int multiplier_parts(cpart *part, int *again, int *far, int fn, const val
 static int special_multiplier(term *M, int *again, int fn, const value *a, const value *b, int64_t p, int rnd, cwork *k, cpart *part, term *t /* six */) {
     int64_t w = p + 32;
     int rc;
-    if ((rc = special_parts(part, again, fn == FN_EXPM1 ? FN_EXPM1 : fn, a, b, p, k)) || *again) return rc;
+    int other = fn == FN_SIN ? FN_COS : fn == FN_COS ? FN_SIN : fn;
+    if ((rc = special_parts(part, again, other, a, b, p, k)) || *again) return rc;
     term *r = &t[0], *one = &t[2], *u = &t[3]; /* r two, one, u two; t[5] scratch pair starts at t + 5 is not used */
     if ((rc = term_of_part(&r[0], &part[0], w)) || (rc = term_of_part(&r[1], &part[1], w))) return rc;
     term_set(one, T_FIN, 0);
@@ -2804,9 +3098,12 @@ static int special_multiplier(term *M, int *again, int fn, const value *a, const
     term scratch[2];
     term_init(&scratch[0]);
     term_init(&scratch[1]);
-    if (fn == FN_EXP) {
-        /* conj(r) */
+    if (fn == FN_EXP || fn == FN_SIN) {
+        /* conj(r): exp's own result, or cos's for sin */
         if (!(rc = term_copy(&M[0], &r[0])) && !(rc = term_copy(&M[1], &r[1]))) rc = term_negate(&M[1]);
+    } else if (fn == FN_COS) {
+        /* conj(-r) with r = sin z: the real part negated */
+        if (!(rc = term_copy(&M[0], &r[0])) && !(rc = term_copy(&M[1], &r[1]))) rc = term_negate(&M[0]);
     } else if (fn == FN_EXPM1) {
         /* conj(r) + 1 */
         if (!(rc = term_negate(&r[1])) && !(rc = term_add(&M[0], &r[0], one, w, rnd))) rc = term_add(&M[1], &r[1], &zero, w, rnd);
@@ -4233,6 +4530,44 @@ done:
     return rc;
 }
 
+/* glibc's csin and ccos of finite parts (s_csin_template.c; ccos as ccosh at (-y, x), s_ccosh_template.c), each step
+   correctly rounded */
+static int n_ctrig(nctx *k, value *w, int fn, const value *x, const value *y) {
+    value s, c, h, ah, tv, e, half, ch, sh, mx, P, Q;
+    value *vs[] = {&s, &c, &h, &ah, &tv, &e, &half, &ch, &sh, &mx, &P, &Q};
+    for (size_t i = 0; i < sizeof vs / sizeof *vs; i++) nv_init(vs[i]);
+    int64_t t = 0;
+    int rc = glibc_t(k->c, 0, &t);
+    if (!rc) rc = n_glibc_sincos(k, &s, &c, x);
+    if (!rc) rc = fn == FN_SIN ? nv_copy(&h, y) : nv_neg(&h, y);
+    if (!rc) rc = nv_copy(&P, fn == FN_SIN ? &s : &c);
+    if (!rc) rc = nv_copy(&Q, fn == FN_SIN ? &c : &s);
+    if (!rc) rc = nv_abs(&ah, &h);
+    if (!rc) rc = nv_set(&tv, t, 0);
+    if (rc) goto done;
+    if (nv_gt(&ah, &tv)) {
+        value two;
+        nv_init(&two);
+        if (h.kind == VALUE_FINITE ? dyad_sign(&h.v) < 0 : h.neg) rc = nv_neg(&Q, &Q);
+        if (!rc && !(rc = nv_set(&two, 2, 0)) && !(rc = n_fn(k, &e, FN_EXP, &tv)) && !(rc = n_div(k, &half, &e, &two)) && !(rc = n_sub(k, &ah, &ah, &tv)) &&
+            !(rc = n_mul(k, &P, &P, &half)))
+            rc = n_mul(k, &Q, &Q, &half);
+        dyad_free(&two.v);
+        if (!rc && nv_gt(&ah, &tv) && !(rc = n_sub(k, &ah, &ah, &tv)) && !(rc = n_mul(k, &P, &P, &e))) rc = n_mul(k, &Q, &Q, &e);
+        if (rc) goto done;
+        if (nv_gt(&ah, &tv)) {
+            if (!(rc = n_max(k, &mx)) && !(rc = n_mul(k, &w[0], &mx, &P))) rc = n_mul(k, &w[1], &mx, &Q);
+        } else if (!(rc = n_fn(k, &e, FN_EXP, &ah)) && !(rc = n_mul(k, &w[0], &e, &P))) {
+            rc = n_mul(k, &w[1], &e, &Q);
+        }
+    } else if (!(rc = n_hyperbolic(k, &ch, NL_COSH, &h)) && !(rc = n_hyperbolic(k, &sh, NL_SINH, &h)) && !(rc = n_mul(k, &w[0], &ch, &P))) {
+        rc = n_mul(k, &w[1], &sh, &Q);
+    }
+done:
+    for (size_t i = 0; i < sizeof vs / sizeof *vs; i++) dyad_free(&vs[i]->v);
+    return rc;
+}
+
 /* c10's complex product (a + b i)(c + d i): (fl(fl(a c) - fl(b d)), fl(fl(a d) + fl(b c))) */
 static int n_cmul(nctx *k, value *w, const value *a, const value *b, const value *c, const value *d) {
     value p, q, re;
@@ -4364,6 +4699,8 @@ static int n_function(nctx *k, value *w, int fn, const value *a, const value *b,
         case FN_LOG: return n_clog(k, w, a, b);
         case FN_LOG1P: return n_clog1p(k, w, a, b);
         case FN_SIGMOID: return n_csigmoid(k, w, a, b);
+        case FN_SIN:
+        case FN_COS: return n_ctrig(k, w, fn, a, b);
         default: return n_ctanh(k, w, a, b);
         }
     }
@@ -4475,5 +4812,806 @@ int complex_logsumexp_normal(unsigned char *enc, const partfmt *px, const unsign
     cpart_free(&part[1]);
     cwork_free(&cw);
     nctx_free(&k);
+    return rc;
+}
+
+/* Complex pow: z**w = exp(w Log z), principal branch (proofs/pow.md, Complex inputs). Exact where the value is a Gaussian
+   rational: an integer w within CPOW_EXACT_BITS bits, and a real dyadic w = k / 2**j where j successive principal square
+   roots of z are exact; a part exactly 0 where the angle of w Log z is an exact multiple of pi / 2 (the shapes below),
+   the other part then a real power; every other part is enclosed. Past CPOW_EXACT_BITS a part is enclosed too: for
+   n < 0 it is never a dyadic, and for n > 0 a part the first precision leaves undecided is formed exactly within
+   CPOW_RETRY_BITS (Lemma P2, Gaussian powers). */
+
+#define CPOW_EXACT_BITS ((int64_t)12288)
+#define CPOW_RETRY_BITS ((int64_t)1 << 16)
+
+/* x is an integer */
+static int is_whole(const dyad *x) { return !x->m.n || x->e >= 0 || big_trailing(&x->m) >= -x->e; }
+
+/* A Gaussian dyadic (A + B i) 2**e, A and B integers */
+typedef struct {
+    bigint A, B;
+    int64_t e;
+} gauss;
+
+static void gauss_init(gauss *g) {
+    big_init(&g->A);
+    big_init(&g->B);
+    g->e = 0;
+}
+
+static void gauss_free(gauss *g) {
+    big_free(&g->A);
+    big_free(&g->B);
+}
+
+/* g = a + b i */
+static int gauss_of(gauss *g, const dyad *a, const dyad *b) {
+    int64_t e = !a->m.n ? b->e : !b->m.n ? a->e : a->e < b->e ? a->e : b->e;
+    g->e = e;
+    int rc = a->m.n ? big_shl(&g->A, &a->m, a->e - e) : big_set_word(&g->A, 0, 0);
+    if (!rc) rc = b->m.n ? big_shl(&g->B, &b->m, b->e - e) : big_set_word(&g->B, 0, 0);
+    if (!rc) {
+        g->A.neg = a->m.neg && g->A.n;
+        g->B.neg = b->m.neg && g->B.n;
+    }
+    return rc;
+}
+
+/* r = g**n for n >= 0, by squaring (r may not be g) */
+static int gauss_power(gauss *r, const gauss *g, int64_t n) {
+    gauss b;
+    gauss_init(&b);
+    bigint t, u, v;
+    big_init(&t);
+    big_init(&u);
+    big_init(&v);
+    int rc = big_set_word(&r->A, 1, 0);
+    if (!rc) rc = big_set_word(&r->B, 0, 0);
+    r->e = g->e * n;
+    if (!rc) rc = big_copy(&b.A, &g->A);
+    if (!rc) rc = big_copy(&b.B, &g->B);
+    while (!rc && n) {
+        const gauss *x = &b;
+        if (n & 1) {
+            /* r = r x: (A C - B D) + (A D + B C) i */
+            if (!(rc = big_mul(&t, &r->A, &x->A)) && !(rc = big_mul(&u, &r->B, &x->B)) && !(rc = big_mul(&v, &r->A, &x->B))) {
+                u.neg = !u.neg && u.n;
+                if (!(rc = big_add(&t, &t, &u)) && !(rc = big_mul(&u, &r->B, &x->A)) && !(rc = big_add(&r->B, &v, &u))) rc = big_copy(&r->A, &t);
+            }
+        }
+        n >>= 1;
+        if (!rc && n) {
+            /* b = b b */
+            if (!(rc = big_mul(&t, &b.A, &b.A)) && !(rc = big_mul(&u, &b.B, &b.B)) && !(rc = big_mul(&v, &b.A, &b.B))) {
+                u.neg = !u.neg && u.n;
+                if (!(rc = big_add(&b.A, &t, &u))) rc = big_add(&b.B, &v, &v);
+            }
+        }
+    }
+    gauss_free(&b);
+    big_free(&t);
+    big_free(&u);
+    big_free(&v);
+    return rc;
+}
+
+/* r = sqrt(x) where it is a dyadic (*exact), x >= 0 */
+static int dyad_exact_sqrt(dyad *r, int *exact, const dyad *x) {
+    *exact = 1;
+    if (!x->m.n) return dyad_set_si(r, 0, 0);
+    bigint m, s;
+    big_init(&m);
+    big_init(&s);
+    int64_t t = big_trailing(&x->m), e = x->e + t;
+    int rc = big_shr(&m, &x->m, t, 0);
+    m.neg = 0;
+    if (!rc && (e % 2)) {
+        rc = big_shl(&m, &m, 1);
+        e -= 1;
+    }
+    if (!rc) rc = big_isqrt(&s, exact, &m);
+    if (!rc && *exact) rc = dyad_from_big(r, &s, e / 2);
+    big_free(&m);
+    big_free(&s);
+    return rc;
+}
+
+/* The principal square root (ra, rb) of a + b i != 0 where it is a Gaussian dyadic (*exact); b_neg the sign of a zero b:
+   ra = sqrt((|z| + a) / 2) >= 0 and rb = sqrt((|z| - a) / 2) with b's sign */
+static int gauss_sqrt(dyad *ra, dyad *rb, int *exact, const dyad *a, const dyad *b, int b_neg) {
+    dyad S, t, m;
+    dyad_init(&S);
+    dyad_init(&t);
+    dyad_init(&m);
+    int rc = dyad_mul_exact(&S, a, a);
+    if (!rc && !(rc = dyad_mul_exact(&t, b, b))) rc = dyad_add_exact(&S, &S, &t);
+    if (!rc) rc = dyad_exact_sqrt(&m, exact, &S); /* |z| */
+    if (!rc && *exact && !(rc = dyad_add_exact(&t, &m, a)) && !(rc = dyad_shift(&t, -1))) rc = dyad_exact_sqrt(ra, exact, &t);
+    if (!rc && *exact && !(rc = dyad_neg(&t, a)) && !(rc = dyad_add_exact(&t, &m, &t)) && !(rc = dyad_shift(&t, -1))) rc = dyad_exact_sqrt(rb, exact, &t);
+    if (!rc && *exact && (b->m.n ? b->m.neg : b_neg)) rc = dyad_neg(rb, rb);
+    dyad_free(&S);
+    dyad_free(&t);
+    dyad_free(&m);
+    return rc;
+}
+
+/* part = sign |s| base**e for a dyadic base > 0 and exponent e, s a dyadic factor (NULL for 1), by the real power's
+   class (Lemma P2): exact; a rational, enclosed at p bits (never a dyadic); past every format; or enclosed */
+static int real_power_part(cpart *part, int sign, const dyad *base, const dyad *e, const dyad *s, int64_t p, int64_t cap) {
+    pow_kind c;
+    pow_kind_init(&c);
+    dyad one, t;
+    dyad_init(&one);
+    dyad_init(&t);
+    int64_t w = p + 32;
+    int rc = dyad_set_si(&one, 1, 0);
+    if (!rc && (!e->m.n || !dyad_cmp(base, &one))) {
+        c.kind = POW_DYADIC;
+        rc = dyad_copy(&c.d, &one);
+    } else if (!rc) {
+        rc = pow_classify(&c, base, e, cap);
+    }
+    if (rc) goto done;
+    if (c.kind == POW_FAR) {
+        rc = set_beyond(part, c.far == 1 ? 1 : -1, sign);
+        goto done;
+    }
+    if (c.kind == POW_DYADIC) {
+        part->form = P_EXACT;
+        if (!(rc = s ? dyad_mul_exact(&part->at, &c.d, s) : dyad_copy(&part->at, &c.d))) {
+            part->at.m.neg = 0;
+            if (sign < 0) rc = dyad_neg(&part->at, &part->at);
+        }
+        goto done;
+    }
+    part->form = P_INTERVAL;
+    if (c.kind == POW_RATIO) {
+        if (!(rc = s ? dyad_mul_exact(&t, &c.d, s) : dyad_copy(&t, &c.d))) {
+            t.m.neg = 0;
+            if (!(rc = dyad_div(&part->x.lo, &t, &c.den, w, 0))) rc = dyad_div(&part->x.hi, &t, &c.den, w, 1);
+        }
+    } else {
+        rc = power_bounds(&part->x.lo, &part->x.hi, &c, base, e, s, 0, w);
+    }
+    if (!rc && sign < 0) rc = iv_neg(&part->x, &part->x);
+done:
+    pow_kind_free(&c);
+    dyad_free(&one);
+    dyad_free(&t);
+    return rc;
+}
+
+/* part = P 2**s / D for integers P and D > 0: +0 for P = 0, exact for D = 1, else enclosed at p bits. A D > 1 here is
+   (A**2 + B**2)**|n| for an integer n < 0 and z = (A + B i) 2**e off the axes and diagonals, where P / D is never a
+   dyadic (Lemma P2, Gaussian powers), so no reduction is needed to tell. */
+static int gauss_part(cpart *part, const bigint *P, const bigint *D, int64_t s, int64_t p) {
+    if (!P->n) {
+        set_special(part, VALUE_FINITE, 0);
+        return 0;
+    }
+    if (big_bits(D) == 1) {
+        part->form = P_EXACT;
+        return dyad_from_big(&part->at, P, s);
+    }
+    dyad a, b;
+    dyad_init(&a);
+    dyad_init(&b);
+    int rc = dyad_from_big(&a, P, s);
+    if (!rc) rc = dyad_from_big(&b, D, 0);
+    if (!rc) {
+        part->form = P_INTERVAL;
+        if (!(rc = dyad_div(&part->x.lo, &a, &b, p + 32, 0))) rc = dyad_div(&part->x.hi, &a, &b, p + 32, 1);
+    }
+    dyad_free(&a);
+    dyad_free(&b);
+    return rc;
+}
+
+/* n mod 4 (0 to 3), for an integer dyad n */
+static int quarter_of(const dyad *n) {
+    int low = 0;
+    if (n->m.n && n->e <= 1) low = n->e == 1 ? big_bit(&n->m, 0) << 1 : big_bit(&n->m, -n->e) | big_bit(&n->m, 1 - n->e) << 1;
+    return n->m.neg ? (4 - low) % 4 : low;
+}
+
+/* z**n for a finite z = a + i b != 0 and an integer n != 0 (a dyad), where it is decided without an enclosure: *done.
+   The shapes (z real, imaginary, or |a| = |b|, where a part of z**n may be exactly 0) as real powers at any n; any
+   other z exactly, while the Gaussian power has at most CPOW_EXACT_BITS bits, or for n > 0 at most CPOW_RETRY_BITS where
+   retry is set (a later precision than the first). A zero part is +0, but for a real z > 0, whose imaginary part is the
+   zero of the composition exp(w Log z) by IEEE's rules (zero_neg). */
+static int cpow_integer(cpart *part, int *done, const value *a, const value *b, const dyad *n, int zero_neg, int retry, int64_t p, int64_t cap,
+                        cwork *k) {
+    const dyad *x = &a->v, *y = &b->v;
+    int x0 = !x->m.n, y0 = !y->m.n, q = quarter_of(n), rc = 0;
+    *done = 1;
+    int odd = q & 1;
+    if (y0 || x0) {
+        /* (x + 0 i)**n = x**n; (i y)**n = y**n i**n */
+        const dyad *v = y0 ? x : y;
+        int neg = v->m.neg && odd, at = 0;
+        if (x0) {
+            /* i**n: 1, i, -1, -i */
+            at = q & 1;
+            if (q >= 2) neg = !neg;
+        }
+        if ((rc = dyad_abs(&k->tmp, v)) || (rc = real_power_part(&part[at], neg ? -1 : 1, &k->tmp, n, NULL, p, cap))) return rc;
+        set_special(&part[1 - at], VALUE_FINITE, y0 && !x->m.neg ? zero_neg : 0);
+        return 0;
+    }
+    dyad ax, ay;
+    dyad_init(&ax);
+    dyad_init(&ay);
+    rc = dyad_abs(&ax, x);
+    if (!rc) rc = dyad_abs(&ay, y);
+    if (!rc && !dyad_cmp(&ax, &ay)) {
+        /* z = x (1 + s i): (1 + s i)**2 = 2 s i, so z**(2m) = (2 x x)**m (s i)**m and z**(2m+1) = x (2 x x)**m (1 + s i) (s i)**m */
+        int s = (x->m.neg != y->m.neg) ? -1 : 1, xs = x->m.neg ? -1 : 1;
+        dyad B, m, one;
+        dyad_init(&B);
+        dyad_init(&m);
+        dyad_init(&one);
+        if (!(rc = dyad_mul_exact(&B, x, x)) && !(rc = dyad_shift(&B, 1)) && !(rc = dyad_set_si(&one, odd ? -1 : 0, 0)) && !(rc = dyad_add_exact(&m, n, &one)) &&
+            !(rc = dyad_shift(&m, -1))) {
+            /* (s i)**m: m mod 4 gives 1, s i, -1, -s i */
+            int qm = quarter_of(&m);
+            int re_unit = qm == 0 ? 1 : qm == 2 ? -1 : 0, im_unit = qm == 1 ? s : qm == 3 ? -s : 0;
+            /* the x**n sign: x**(2m) is positive, x**(2m+1) has x's sign */
+            int sg = odd ? xs : 1;
+            if (!odd) {
+                if ((rc = real_power_part(&part[re_unit ? 0 : 1], sg * (re_unit ? re_unit : im_unit), &B, &m, NULL, p, cap))) goto shape_done;
+                set_special(&part[re_unit ? 1 : 0], VALUE_FINITE, 0);
+            } else {
+                /* (1 + s i)(u + v i) with (u, v) the unit: (u - s v) + (v + s u) i, one of them 0 and the other +-1... both +-1 */
+                int re = re_unit - s * im_unit, im = im_unit + s * re_unit;
+                if (!(rc = real_power_part(&part[0], sg * re, &B, &m, &ax, p, cap))) rc = real_power_part(&part[1], sg * im, &B, &m, &ax, p, cap);
+            }
+        }
+    shape_done:
+        dyad_free(&B);
+        dyad_free(&m);
+        dyad_free(&one);
+        dyad_free(&ax);
+        dyad_free(&ay);
+        return rc;
+    }
+    dyad_free(&ax);
+    dyad_free(&ay);
+    if (rc) return rc;
+    /* the exact Gaussian power, within its size */
+    gauss g, r;
+    gauss_init(&g);
+    gauss_init(&r);
+    bigint D, N, t;
+    big_init(&D);
+    big_init(&N);
+    big_init(&t);
+    *done = 0;
+    if ((rc = gauss_of(&g, x, y))) goto exact_done;
+    int64_t size = big_bits(&g.A) > big_bits(&g.B) ? big_bits(&g.A) : big_bits(&g.B), mag;
+    if (top_bit(n) > 20) goto exact_done;
+    {
+        bigint nb;
+        big_init(&nb);
+        rc = dyad_to_fixed(&nb, n, 0, 0);
+        mag = rc || !nb.n ? 0 : (int64_t)nb.w[0];
+        big_free(&nb);
+        if (rc) goto exact_done;
+    }
+    if (mag * (size + 1) * (n->m.neg ? 2 : 1) > (retry && !n->m.neg ? CPOW_RETRY_BITS : CPOW_EXACT_BITS)) goto exact_done;
+    if (n->m.neg) {
+        /* z**n = conj(z)**|n| / |z|**(2|n|) */
+        g.B.neg = !g.B.neg && g.B.n;
+        if ((rc = big_mul(&N, &g.A, &g.A)) || (rc = big_mul(&t, &g.B, &g.B)) || (rc = big_add(&N, &N, &t))) goto exact_done;
+        bigint base;
+        big_init(&base);
+        rc = big_copy(&base, &N);
+        if (!rc) rc = big_set_word(&D, 1, 0);
+        for (int64_t i = mag; !rc && i; i >>= 1) {
+            if ((i & 1) && (rc = big_mul(&D, &D, &base))) break;
+            if (i > 1) rc = big_mul(&base, &base, &base);
+        }
+        big_free(&base);
+        if (rc) goto exact_done;
+    } else if ((rc = big_set_word(&D, 1, 0))) {
+        goto exact_done;
+    }
+    if ((rc = gauss_power(&r, &g, mag))) goto exact_done;
+    /* conj(z)**|n| 2**(e |n|) / (|g|**2)**|n| 2**(-2 e |n|) = r 2**(-e |n|) / D for n < 0 */
+    {
+        int64_t s = n->m.neg ? -g.e * mag : r.e;
+        if (!(rc = gauss_part(&part[0], &r.A, &D, s, p))) rc = gauss_part(&part[1], &r.B, &D, s, p);
+    }
+    *done = !rc;
+exact_done:
+    gauss_free(&g);
+    gauss_free(&r);
+    big_free(&D);
+    big_free(&N);
+    big_free(&t);
+    return rc;
+}
+
+/* exp(L) with a sign, as a part: past every format where L is beyond +-2**21 */
+static int exp_part(cpart *part, int sign, const ivl *L, int64_t p) {
+    dyad lim;
+    dyad_init(&lim);
+    int rc = dyad_set_si(&lim, 1, SATURATED);
+    if (!rc && dyad_cmp(&L->lo, &lim) > 0) {
+        rc = set_beyond(part, 1, sign);
+    } else if (!rc && !(rc = dyad_neg(&lim, &lim)) && dyad_cmp(&L->hi, &lim) < 0) {
+        rc = set_beyond(part, -1, sign);
+    } else if (!rc) {
+        part->form = P_INTERVAL;
+        if (!(rc = exp_end(&part->x.lo, &L->lo, p + 8, 0)) && !(rc = exp_end(&part->x.hi, &L->hi, p + 8, 1)) && sign < 0) rc = iv_neg(&part->x, &part->x);
+    }
+    dyad_free(&lim);
+    return rc;
+}
+
+/* cos and sin over a narrow interval t (width below 1/2): the hull of the ends' enclosures, widened by the width squared
+   over 2, which bounds the move of an extremum between the ends */
+static int iv_cos_sin(ivl *c, ivl *s, const ivl *t, int64_t p, cwork *k) {
+    if (!dyad_cmp(&t->lo, &t->hi)) return e_cos_sin(c, s, &t->lo, p);
+    ivl c2, s2;
+    ivl_init(&c2);
+    ivl_init(&s2);
+    dyad wd;
+    dyad_init(&wd);
+    int rc = e_cos_sin(c, s, &t->lo, p);
+    if (!rc) rc = e_cos_sin(&c2, &s2, &t->hi, p);
+    if (!rc && !(rc = dyad_neg(&wd, &t->lo)) && !(rc = dyad_add(&wd, &t->hi, &wd, p + 8, 1)) && !(rc = dyad_mul(&wd, &wd, &wd, p + 8, 1)))
+        rc = dyad_shift(&wd, -1);
+    if (!rc) {
+        ivl *pairs[2][2] = {{c, &c2}, {s, &s2}};
+        for (int i = 0; !rc && i < 2; i++) {
+            ivl *r = pairs[i][0], *o = pairs[i][1];
+            if (dyad_cmp(&o->lo, &r->lo) < 0) rc = dyad_copy(&r->lo, &o->lo);
+            if (!rc && dyad_cmp(&o->hi, &r->hi) > 0) rc = dyad_copy(&r->hi, &o->hi);
+            if (!rc && !(rc = dyad_neg(&k->tmp, &wd)) && !(rc = dyad_add(&r->lo, &r->lo, &k->tmp, p + 8, 0))) rc = dyad_add(&r->hi, &r->hi, &wd, p + 8, 1);
+        }
+    }
+    ivl_free(&c2);
+    ivl_free(&s2);
+    dyad_free(&wd);
+    return rc;
+}
+
+/* The general enclosure of z**w = exp(re) (cos im, sin im) with re = c log|z| - d arg z and im = d log|z| + c arg z: each
+   part through exp(re + log |T|) where its trigonometric factor T excludes 0, so a huge |z**w| is decided without a huge
+   exp; *again where T holds 0 and re is large, or the angle is too wide, at this precision */
+static int cpow_enclose(cpart *part, int *again, const value *a, const value *b, const dyad *c, const dyad *d, int64_t p, cwork *k) {
+    int64_t extra = 0, tc = c->m.n ? top_bit(c) + 1 : 0, td = d->m.n ? top_bit(d) + 1 : 0;
+    extra = tc > td ? tc : td;
+    if (extra < 0) extra = 0;
+    int64_t w = p + 48 + extra;
+    cpart L[2];
+    cpart_init(&L[0]);
+    cpart_init(&L[1]);
+    ivl lr, th, re, im, t, cc, dd, T, lim;
+    ivl *ivs[] = {&lr, &th, &re, &im, &t, &cc, &dd, &T, &lim};
+    for (size_t i = 0; i < sizeof ivs / sizeof *ivs; i++) ivl_init(ivs[i]);
+    int rc = log_parts(L, a, b, w, k);
+    if (rc) goto done;
+    /* log |z| and arg z as intervals (an exact zero as a point) */
+    if (L[0].form == P_SPECIAL) rc = iv_set(&lr, 0, 0);
+    else rc = ivl_copy(&lr, &L[0].x);
+    if (!rc) rc = L[1].form == P_SPECIAL ? iv_set(&th, 0, 0) : ivl_copy(&th, &L[1].x);
+    if (!rc) rc = ivl_point(&cc, c);
+    if (!rc) rc = ivl_point(&dd, d);
+    if (!rc) rc = ivl_mul(&re, &cc, &lr, w);
+    if (!rc) rc = ivl_mul(&t, &dd, &th, w);
+    if (!rc) rc = ivl_sub(&re, &re, &t, w);
+    if (!rc) rc = ivl_mul(&im, &dd, &lr, w);
+    if (!rc) rc = ivl_mul(&t, &cc, &th, w);
+    if (!rc) rc = ivl_add(&im, &im, &t, w);
+    if (rc) goto done;
+    /* the angle's width */
+    if ((rc = dyad_neg(&k->tmp, &im.lo)) || (rc = dyad_add(&k->tmp, &im.hi, &k->tmp, 64, 1))) goto done;
+    if (k->tmp.m.n && top_bit(&k->tmp) >= -1) {
+        *again = 1;
+        goto done;
+    }
+    if ((rc = iv_cos_sin(&cc, &dd, &im, p + 16, k))) goto done;
+    for (int s = 0; !rc && s < 2; s++) {
+        ivl *f = s ? &dd : &cc;
+        int sg = iv_sign(f);
+        if (sg) {
+            /* exp(re + log |T|) */
+            if ((rc = iv_abs(&T, f)) || (rc = log_end(&lim.lo, &T.lo, w, 0)) || (rc = log_end(&lim.hi, &T.hi, w, 1)) || (rc = ivl_add(&T, &lim, &re, w))) break;
+            rc = exp_part(&part[s], sg, &T, p);
+        } else if (top_bit(&re.hi) >= 10 || top_bit(&re.lo) >= 10) {
+            *again = 1; /* a large exp(re) times a factor that holds 0: more bits */
+            break;
+        } else {
+            part[s].form = P_INTERVAL;
+            if ((rc = exp_end(&T.lo, &re.lo, p + 16, 0)) || (rc = exp_end(&T.hi, &re.hi, p + 16, 1))) break;
+            rc = ivl_mul(&part[s].x, &T, f, p + 16);
+        }
+    }
+done:
+    cpart_free(&L[0]);
+    cpart_free(&L[1]);
+    for (size_t i = 0; i < sizeof ivs / sizeof *ivs; i++) ivl_free(ivs[i]);
+    return rc;
+}
+
+/* The class of a real quantity for IEEE 754's rules: NaN, an infinity, a zero, or a finite nonzero value, with a sign */
+typedef struct {
+    int t, neg;
+} sclass;
+
+#define SC_NAN 0
+#define SC_INF 1
+#define SC_ZERO 2
+#define SC_VALUE 3
+
+static sclass sc_mul(sclass a, sclass b) {
+    sclass r = {SC_VALUE, a.neg != b.neg};
+    if (a.t == SC_NAN || b.t == SC_NAN || (a.t == SC_INF && b.t == SC_ZERO) || (a.t == SC_ZERO && b.t == SC_INF)) r.t = SC_NAN;
+    else if (a.t == SC_INF || b.t == SC_INF) r.t = SC_INF;
+    else if (a.t == SC_ZERO || b.t == SC_ZERO) r.t = SC_ZERO;
+    if (r.t == SC_NAN) r.neg = 0;
+    return r;
+}
+
+/* a + b where one of them is not finite (all complex pow's composition needs): NaN, or an infinity */
+static sclass sc_add(sclass a, sclass b) {
+    sclass r = {SC_NAN, 0};
+    if (a.t == SC_NAN || b.t == SC_NAN) return r;
+    if (a.t == SC_INF && b.t == SC_INF) {
+        if (a.neg == b.neg) r.t = SC_INF, r.neg = a.neg;
+        return r;
+    }
+    if (a.t == SC_INF) return a;
+    if (b.t == SC_INF) return b;
+    return r; /* two finite terms: not reached */
+}
+
+static sclass sc_neg(sclass a) {
+    if (a.t != SC_NAN) a.neg = !a.neg;
+    return a;
+}
+
+static sclass sc_of(const value *v) {
+    sclass r = {v->kind == VALUE_NAN ? SC_NAN : v->kind == VALUE_INFINITE ? SC_INF : v->v.m.n ? SC_VALUE : SC_ZERO, v->kind == VALUE_NAN ? 0 : v->neg};
+    return r;
+}
+
+/* z**w for a non-finite z or w (no NaN, z != 0 and z != 1, w != 0): the composition exp(w log z), with Annex G's
+   values for log and exp and IEEE 754's rules for the product's terms. Each part of the product has a term that is
+   not finite, so only signs and zeros of log z's parts matter. */
+static int cpow_composed(cpart *part, const value *a, const value *b, const value *c, const value *d, int64_t p, cwork *k) {
+    sclass lr, li, C = sc_of(c), D = sc_of(d);
+    int a_inf = a->kind == VALUE_INFINITE, b_inf = b->kind == VALUE_INFINITE, rc = 0;
+    if (a_inf || b_inf) {
+        lr.t = SC_INF, lr.neg = 0;
+        /* the angle: 0 (b's sign) on the positive real axis, else of b's sign */
+        int zero_angle = a_inf && !a->neg && !b_inf;
+        li.t = zero_angle ? SC_ZERO : SC_VALUE;
+        li.neg = b->neg;
+    } else {
+        /* log |z| against 0 by |z|**2 against 1; the angle */
+        if ((rc = dyad_mul_exact(&k->S, &a->v, &a->v)) || (rc = dyad_mul_exact(&k->tmp, &b->v, &b->v)) || (rc = dyad_add_exact(&k->S, &k->S, &k->tmp)) ||
+            (rc = dyad_set_si(&k->tmp, 1, 0)))
+            return rc;
+        int side = dyad_cmp(&k->S, &k->tmp);
+        lr.t = side ? SC_VALUE : SC_ZERO;
+        lr.neg = side < 0;
+        int zero_angle = !b->v.m.n && !a->neg;
+        li.t = zero_angle ? SC_ZERO : SC_VALUE;
+        li.neg = b->neg;
+    }
+    /* w log z = (c lr - d li) + (c li + d lr) i */
+    sclass re = sc_add(sc_mul(C, lr), sc_neg(sc_mul(D, li))), im = sc_add(sc_mul(C, li), sc_mul(D, lr));
+    value u, v;
+    dyad_init(&u.v);
+    dyad_init(&v.v);
+    u.kind = re.t == SC_NAN ? VALUE_NAN : VALUE_INFINITE;
+    u.neg = re.neg;
+    v.kind = im.t == SC_NAN ? VALUE_NAN : VALUE_INFINITE;
+    v.neg = im.neg;
+    int again;
+    rc = special_parts(part, &again, FN_EXP, &u, &v, p, k);
+    dyad_free(&u.v);
+    dyad_free(&v.v);
+    return rc;
+}
+
+/* z**w at the finite z = a + i b != 0 and finite w = c + i d != 0, z != 1, at p bits, retry set past the first
+   precision (cpow_integer); *again where this precision leaves a sign open */
+static int cpow_finite(cpart *part, int *again, const value *a, const value *b, const value *c, const value *d, int retry, int64_t p, int64_t cap,
+                       cwork *k) {
+    int rc = 0, done = 0;
+    *again = 0;
+    if (!d->v.m.n) {
+        /* a real w: on the positive real axis z**w = (a**w, 0), the zero's sign the composition's by IEEE's rules: the
+           sum of c arg z (b's sign) and d log |z| (log |z| < 0 below 1), -0 only where both are */
+        int log_neg = 0;
+        if (!b->v.m.n && !a->neg) {
+            dyad one;
+            dyad_init(&one);
+            if (!(rc = dyad_set_si(&one, 1, 0))) log_neg = dyad_cmp(&a->v, &one) < 0;
+            dyad_free(&one);
+            if (rc) return rc;
+        }
+        int zero_neg = ((c->neg != 0) != (b->neg != 0)) && ((d->neg != 0) != log_neg);
+        if (!b->v.m.n && !a->neg) {
+            if ((rc = real_power_part(&part[0], 1, &a->v, &c->v, NULL, p, cap))) return rc;
+            set_special(&part[1], VALUE_FINITE, zero_neg);
+            return 0;
+        }
+        if (is_whole(&c->v)) {
+            if ((rc = cpow_integer(part, &done, a, b, &c->v, zero_neg, retry, p, cap, k)) || done) return rc;
+        } else {
+            /* w = k / 2**j: z**w = r**k for r the j-th successive principal square root, where each is exact */
+            value ra, rb;
+            dyad_init(&ra.v);
+            dyad_init(&rb.v);
+            dyad kk;
+            dyad_init(&kk);
+            int exact = 1, b_neg = b->neg;
+            int64_t j = -(c->v.e + big_trailing(&c->v.m));
+            if (!(rc = dyad_copy(&ra.v, &a->v)) && !(rc = dyad_copy(&rb.v, &b->v))) {
+                for (int64_t s = 0; !rc && exact && s < j && s < 64; s++) {
+                    dyad na, nb;
+                    dyad_init(&na);
+                    dyad_init(&nb);
+                    if (!(rc = gauss_sqrt(&na, &nb, &exact, &ra.v, &rb.v, b_neg)) && exact && !(rc = dyad_copy(&ra.v, &na))) rc = dyad_copy(&rb.v, &nb);
+                    dyad_free(&na);
+                    dyad_free(&nb);
+                }
+                if (j > 64) exact = 0;
+            }
+            if (!rc && exact) {
+                ra.kind = rb.kind = VALUE_FINITE;
+                ra.neg = ra.v.m.neg;
+                rb.neg = rb.v.m.n ? rb.v.m.neg : b_neg;
+                /* k = c 2**j */
+                /* r is not on the positive real axis, as z is not (a root of a non-positive z is not), so no zero takes a sign */
+                if (!(rc = dyad_copy(&kk, &c->v)) && !(rc = dyad_shift(&kk, j))) rc = cpow_integer(part, &done, &ra, &rb, &kk, 0, retry, p, cap, k);
+            } else if (!rc && !b->v.m.n && j == 1 && !(rc = dyad_copy(&kk, &c->v)) && !(rc = dyad_shift(&kk, 1))) {
+                /* a negative real z and a half-integer w = k / 2: |z|**w (0, (+-i)**k), +i for b = +0 and -i for b = -0 */
+                int q = quarter_of(&kk);
+                int sign = (q == 1 ? 1 : -1) * (b->neg ? -1 : 1);
+                if (!(rc = dyad_abs(&k->tmp, &a->v)) && !(rc = real_power_part(&part[1], sign, &k->tmp, &c->v, NULL, p, cap))) {
+                    set_special(&part[0], VALUE_FINITE, 0);
+                    done = 1;
+                }
+            }
+            dyad_free(&ra.v);
+            dyad_free(&rb.v);
+            dyad_free(&kk);
+            if (rc || done) return rc;
+        }
+    } else {
+        /* a w off the real axis: on the unit circle (z = -1, +-i, where log |z| = 0) the angle c arg z may be an exact
+           multiple of pi / 2, and then a part is 0 and the other +-exp(-d arg z) */
+        int zero_part = -1, sign = 1, quarters = 0;
+        int on_circle = (!b->v.m.n && a->v.m.neg && top_bit(&a->v) == 0 && big_bits(&a->v.m) - big_trailing(&a->v.m) == 1) ||
+                        (!a->v.m.n && top_bit(&b->v) == 0 && big_bits(&b->v.m) - big_trailing(&b->v.m) == 1);
+        if (on_circle) {
+            /* arg z = 2 quarters pi / 4: z = -1 (+-pi, b's sign), z = +-i (+-pi / 2); c arg z / (pi / 2) = c 2 or c, signed */
+            quarters = !b->v.m.n ? (b->neg ? -4 : 4) : (b->v.m.neg ? -2 : 2);
+            dyad h;
+            dyad_init(&h);
+            /* t = c arg z / (pi / 2) = c quarters / 2 */
+            if (!(rc = dyad_set_si(&h, quarters, -1)) && !(rc = dyad_mul_exact(&h, &h, &c->v)) && is_whole(&h)) {
+                int q = quarter_of(&h);
+                /* cos and sin of q pi / 2: (1, 0), (0, 1), (-1, 0), (0, -1) */
+                zero_part = q & 1 ? 0 : 1;
+                sign = q == 0 || q == 1 ? 1 : -1;
+            }
+            dyad_free(&h);
+        }
+        if (rc) return rc;
+        if (zero_part >= 0) {
+            /* the other part: sign exp(-d arg z) */
+            ivl L, th, dd;
+            ivl_init(&L);
+            ivl_init(&th);
+            ivl_init(&dd);
+            int64_t w = p + 48 + (top_bit(&d->v) > 0 ? top_bit(&d->v) : 0);
+            if (!(rc = e_pi_quarters(&th, quarters, w)) && !(rc = ivl_point(&dd, &d->v)) && !(rc = ivl_mul(&L, &dd, &th, w)) && !(rc = iv_neg(&L, &L)))
+                rc = exp_part(&part[1 - zero_part], sign, &L, p);
+            ivl_free(&L);
+            ivl_free(&th);
+            ivl_free(&dd);
+            if (!rc) set_special(&part[zero_part], VALUE_FINITE, 0);
+            return rc;
+        }
+    }
+    return cpow_enclose(part, again, a, b, &c->v, &d->v, p, k);
+}
+
+/* The reference of elements i0 .. i1 - 1 of z**w (proofs/pow.md, Complex inputs, Special values): z**0 = 1 for every z
+   and 1**w = 1 for every w, NaN included; a NaN part elsewhere gives NaN; at z = 0, 0 for Re w > 0, +inf for a real
+   w < 0, NaN for the rest; a finite power by cpow_finite; the other non-finite operands by the composition
+   exp(w log z). Two parts per element. */
+int complex_pow_reference(unsigned char *enc, unsigned char *flags, unsigned char *mids, const partfmt *pz, const unsigned char *z, int z_big,
+                          const partfmt *pw, const unsigned char *wv, int w_big, size_t i0, size_t i1, const floatfmt *out, size_t size, int rnd,
+                          int ovf, int64_t cap, size_t *at) {
+    value a, b, c, d;
+    value *vs[] = {&a, &b, &c, &d};
+    for (int s = 0; s < 4; s++) dyad_init(&vs[s]->v);
+    cpart part[2];
+    cwork k;
+    bigint bits;
+    cpart_init(&part[0]);
+    cpart_init(&part[1]);
+    big_init(&bits);
+    dyad one;
+    dyad_init(&one);
+    int rc = cwork_init(&k);
+    if (!rc) rc = dyad_set_si(&one, 1, 0);
+    int64_t first = out->man_bits + 17 > 144 ? out->man_bits + 17 : 144;
+    for (size_t i = i0; !rc && i < i1; i++) {
+        *at = i;
+        if ((rc = part_read(&a, pz, z, 2 * i, z_big)) || (rc = part_read(&b, pz, z, 2 * i + 1, z_big)) || (rc = part_read(&c, pw, wv, 2 * i, w_big)) ||
+            (rc = part_read(&d, pw, wv, 2 * i + 1, w_big)))
+            break;
+        int w_zero = c.kind == VALUE_FINITE && !c.v.m.n && d.kind == VALUE_FINITE && !d.v.m.n;
+        int z_one = a.kind == VALUE_FINITE && !dyad_cmp(&a.v, &one) && b.kind == VALUE_FINITE && !b.v.m.n;
+        int z_zero = a.kind == VALUE_FINITE && !a.v.m.n && b.kind == VALUE_FINITE && !b.v.m.n;
+        int any_nan = a.kind == VALUE_NAN || b.kind == VALUE_NAN || c.kind == VALUE_NAN || d.kind == VALUE_NAN;
+        int finite = a.kind == VALUE_FINITE && b.kind == VALUE_FINITE && c.kind == VALUE_FINITE && d.kind == VALUE_FINITE;
+        int special = 1;
+        if (w_zero || z_one) {
+            if (!(rc = set_exact(&part[0], 1, 0))) set_special(&part[1], VALUE_FINITE, 0);
+        } else if (any_nan) {
+            set_special(&part[0], VALUE_NAN, 0);
+            set_special(&part[1], VALUE_NAN, 0);
+        } else if (z_zero) {
+            int c_pos = c.kind == VALUE_INFINITE ? !c.neg : c.v.m.n && !c.neg, d_zero = d.kind == VALUE_FINITE && !d.v.m.n;
+            int c_neg = c.kind == VALUE_INFINITE ? c.neg : c.v.m.n && c.neg;
+            if (c_pos) {
+                set_special(&part[0], VALUE_FINITE, 0);
+                set_special(&part[1], VALUE_FINITE, 0);
+            } else if (c_neg && d_zero) {
+                set_special(&part[0], VALUE_INFINITE, 0);
+                set_special(&part[1], VALUE_FINITE, 0);
+            } else {
+                set_special(&part[0], VALUE_NAN, 0);
+                set_special(&part[1], VALUE_NAN, 0);
+            }
+        } else if (!finite) {
+            rc = cpow_composed(part, &a, &b, &c, &d, first, &k);
+        } else {
+            special = 0;
+        }
+        if (rc) break;
+        int done = 0;
+        for (int64_t p = first; !rc && !done; p *= 2) {
+            int again = 0, none[2] = {0, 0};
+            if (p > cap) {
+                rc = EXACTREF_UNDECIDED;
+                break;
+            }
+            if (!special && ((rc = cpow_finite(part, &again, &a, &b, &c, &d, p > first, p, cap, &k)) || again)) continue;
+            for (int s = 0; !rc && s < 2; s++) rc = store_part(enc, flags, mids, 2 * (i - i0) + (size_t)s, out, size, rnd, ovf, &part[s], p, &none[s], &bits);
+            done = !none[0] && !none[1];
+            if (special && !done && !rc) rc = EXACTREF_INTERNAL;
+        }
+    }
+    for (int s = 0; s < 4; s++) dyad_free(&vs[s]->v);
+    cpart_free(&part[0]);
+    cpart_free(&part[1]);
+    big_free(&bits);
+    cwork_free(&k);
+    dyad_free(&one);
+    return rc;
+}
+
+/* x widened to 0 where a point of it is below 2**e in magnitude: with flush a step's reading of it may be 0 */
+static int flush_reach(ivl *x, int flush, int64_t e) {
+    if (!flush) return 0;
+    dyad t;
+    dyad_init(&t);
+    int rc = dyad_set_si(&t, 1, e);
+    if (!rc && dyad_cmp(&x->lo, &t) < 0 && !(rc = dyad_neg(&t, &t)) && dyad_cmp(&x->hi, &t) > 0) {
+        if (dyad_sign(&x->lo) > 0) rc = dyad_set_si(&x->lo, 0, 0);
+        else if (dyad_sign(&x->hi) < 0) rc = dyad_set_si(&x->hi, 0, 0);
+    }
+    dyad_free(&t);
+    return rc;
+}
+
+/* glibc's cpow, exp(w log z) (proofs/pow.md, Complex operands: A base box reaching 0), at a base box [a] x [b] that holds
+   0 and a w that is a real point c > 0: log's model (method) over the box, its argument's ends raised to at least C's
+   least positive value where it may be 0 (log_floor: a library value is a value of C, and at 0 the chain gives 0 in
+   each part, exp(-inf + i NaN), as the reference does at z = 0), each part rounded to `mid` (the chain's format),
+   times c by multiply's model (one rounding of each part's one nonzero term, c log|z| and c arg z, in the compute
+   format, then to mid), then glibc's cexp, each part joined with 0. With flush, a step's reading of a part below its
+   threshold may be 0, which each step's interval takes in. Elements that are not such a box take the flags FLAG_ANY
+   alone, which marks no bound here. */
+int complex_pow_zero_bounds(unsigned char *tols, unsigned char *lows, unsigned char *highs, unsigned char *flags, int method, const partfmt *pz,
+                            const unsigned char *z, int z_big, const unsigned char *rz, int rz_big, const unsigned char *mz, const partfmt *pw,
+                            const unsigned char *wv, int w_big, const unsigned char *rw, int rw_big, const unsigned char *mw, size_t i0, size_t i1,
+                            const floatfmt *compute, int flush, const int64_t *units, const floatfmt *mid, const floatfmt *out, const floatfmt *f64,
+                            size_t size, int rnd, int ovf, const unsigned char *refs, int64_t w) {
+    cmodel m;
+    const int64_t emin_z = part_flush_emin(pz, compute->emin), emin_w = part_flush_emin(pw, compute->emin), emin_mid = flush_emin(mid, compute->emin);
+    int rc = cmodel_init(&m, compute, flush, units, w);
+    m.log_floor = 1;
+    value zv[2], rv[2], wp[2], rwv;
+    ivl box[2], lr, th, t, cv, re, im;
+    ivl *ivs[] = {&box[0], &box[1], &lr, &th, &t, &cv, &re, &im};
+    for (size_t s = 0; s < sizeof ivs / sizeof *ivs; s++) ivl_init(ivs[s]);
+    value *vals[] = {&zv[0], &zv[1], &rv[0], &rv[1], &wp[0], &wp[1], &rwv};
+    for (size_t s = 0; s < sizeof vals / sizeof *vals; s++) dyad_init(&vals[s]->v);
+    dyad minus;
+    dyad_init(&minus);
+    round_bound unused, half_mid;
+    lean_init(&unused);
+    lean_init(&half_mid);
+    partfmt f64p;
+    f64p.is_int = 0;
+    f64p.f = *f64;
+    if (!rc) rc = library_boundaries(&unused, &half_mid, mid, flush, 1, 2);
+    for (size_t i = i0; !rc && i < i1; i++) {
+        size_t at = 2 * (i - i0);
+        int marked = 0, unbounded = 0, uncertain = 0, w_point = 1;
+        for (int s = 0; !rc && s < 2; s++) {
+            size_t at_part = 2 * i + (size_t)s;
+            rv[s].kind = VALUE_FINITE;
+            rv[s].neg = 0;
+            if ((rc = part_read(&zv[s], pz, z, at_part, z_big)) || (rc = dyad_set_si(&rv[s].v, 0, 0)) || (rc = part_read(&wp[s], pw, wv, at_part, w_big))) break;
+            if (rz && ((rc = part_read(&rv[s], &f64p, rz, at_part, rz_big)) || (rc = part_radius(&rv[s], &zv[s], flush ? &emin_z : NULL)))) break;
+            /* with flush an exact part below its read threshold may be read as zero */
+            if (flush && rv[s].kind == VALUE_FINITE && !rv[s].v.m.n && zv[s].kind == VALUE_FINITE && zv[s].v.m.n && top_bit(&zv[s].v) < emin_z &&
+                (rc = dyad_abs(&rv[s].v, &zv[s].v)))
+                break;
+            marked |= mz && mz[at_part];
+            unbounded |= rv[s].kind != VALUE_FINITE;
+            uncertain |= rv[s].kind == VALUE_FINITE && rv[s].v.m.n != 0;
+            if (rw && (rc = part_read(&rwv, &f64p, rw, at_part, rw_big))) break;
+            w_point &= !(mw && mw[at_part]) && !(rw && (rwv.kind != VALUE_FINITE || rwv.v.m.n)) && wp[s].kind == VALUE_FINITE;
+        }
+        if (rc) break;
+        int applies = !marked && !unbounded && uncertain && zv[0].kind == VALUE_FINITE && zv[1].kind == VALUE_FINITE && w_point &&
+                      dyad_sign(&wp[0].v) > 0 && !wp[1].v.m.n && (!flush || top_bit(&wp[0].v) >= emin_w);
+        for (int s = 0; !rc && applies && s < 2; s++) {
+            if (!(rc = dyad_neg(&minus, &rv[s].v)) && !(rc = dyad_add_exact(&box[s].lo, &zv[s].v, &minus))) rc = dyad_add_exact(&box[s].hi, &zv[s].v, &rv[s].v);
+            applies = dyad_sign(&box[s].lo) <= 0 && dyad_sign(&box[s].hi) >= 0;
+        }
+        if (rc) break;
+        m.none = 0;
+        if (applies) {
+            /* log's parts (the angle by either sign of a zero b), each rounded to mid and times c, then exp */
+            int st[2] = {0, 0}, unb = 0;
+            ivl *parts[2] = {&lr, &th};
+            if ((rc = clog_real(&m, &lr, &box[0], &box[1], method)) || (rc = f_atan2(&m, &th, &box[1], &box[0], 0)) ||
+                (rc = f_atan2(&m, &t, &box[1], &box[0], 1)) || (rc = iv_hull(&th, &t)) || (rc = ivl_point(&cv, &wp[0].v)))
+                break;
+            for (int s = 0; !rc && !m.none && s < 2; s++)
+                if (!(rc = lean_or_left(parts[s], &half_mid, w, &unb)) && !(rc = flush_reach(parts[s], flush, emin_mid)) && !(rc = ivl_mul(&t, &cv, parts[s], w)) &&
+                    !(rc = rounded(&m, &t)) && !(rc = lean_or_left(&t, &half_mid, w, &unb)) && !(rc = flush_reach(&t, flush, emin_mid)))
+                    rc = ivl_copy(parts[s], &t);
+            if (!rc && !m.none && !unb) rc = m_cexp(&m, &re, &im, &lr, &th, st);
+            if (rc) break;
+            if (unb || st[0] || st[1]) m.none = 1;
+        }
+        for (int s = 0; !rc && s < 2; s++) {
+            ivl *x = s ? &im : &re;
+            size_t k = at + (size_t)s;
+            if (!applies || m.none) {
+                /* the mark alone: the caller keeps the chain's bounds here */
+                memset(tols + k * 8, 0, 8);
+                memset(lows + k * size, 0, size);
+                memset(highs + k * size, 0, size);
+                flags[k] = FLAG_ANY;
+                continue;
+            }
+            if (dyad_sign(&x->lo) > 0) rc = dyad_set_si(&x->lo, 0, 0);
+            else if (dyad_sign(&x->hi) < 0) rc = dyad_set_si(&x->hi, 0, 0);
+            if (!rc) rc = part_bounds(tols, lows, highs, flags, k, x, 0, compute, flush, out, f64, size, rnd, ovf, refs + (2 * i + (size_t)s) * size, w);
+        }
+    }
+    for (size_t s = 0; s < sizeof ivs / sizeof *ivs; s++) ivl_free(ivs[s]);
+    for (size_t s = 0; s < sizeof vals / sizeof *vals; s++) dyad_free(&vals[s]->v);
+    dyad_free(&minus);
+    lean_free(&unused);
+    lean_free(&half_mid);
+    cmodel_free(&m);
     return rc;
 }

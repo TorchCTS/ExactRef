@@ -13,6 +13,8 @@ from ..formats import (
     ComplexFormat,
     FloatFormat,
     Format,
+    Rounding,
+    UnsupportedFormatError,
     _part_format,
     bfloat16,
     complex64,
@@ -136,6 +138,17 @@ class Operand:
         held = self.array.dtype
         return self._mapped(convert, lambda found: Bounds(found.tolerance, convert(found.low), convert(found.high), found.flags)).read_from(held)
 
+    def complexified(self, fmt) -> Operand:
+        """A real operand in the complex format ``fmt``, whose component must hold every value exactly (as
+        ``converted``): each value the real part, with the imaginary part +0, as PyTorch converts it; the radii and
+        flags are the real parts', the imaginary parts exact."""
+        real = self.converted(fmt.component)
+
+        def convert(array):
+            return asarray(array, fmt)
+
+        return real._mapped(convert, lambda found: Bounds(asarray(found.tolerance, complex128), convert(found.low), convert(found.high), found.flags))
+
     def read_from(self, held) -> Operand:
         """This operand, whose values an implementation held in the format ``held`` and read
         through a conversion to this array's format: with flush to zero the conversion may
@@ -205,12 +218,17 @@ class Operand:
 
         return Operand(values(self.array), None if source is None else mapped_bounds, None if normal is None else mapped_normal, self._earlier, self.held)
 
-def grad_operand(op: str, grad, shape: tuple, fmt, kind: str | None = None) -> Operand:
+def grad_operand(op: str, grad, shape: tuple, fmt, kind: str | None = None, operands: Sequence[Operand] = ()) -> Operand:
     """A backward's output gradient ``grad`` as an operand, for inputs of format ``fmt``: the
-    inputs must be floating-point or complex, and ``grad`` of the output's kind (``kind``, by
-    default the inputs') with ``shape``."""
-    if fmt.kind not in ("float", "complex"):
-        raise TypeError(f"{op} backward needs floating-point or complex inputs, got {fmt.name}")
+    inputs must be floating-point or complex, ``operands`` included (an integer array promoted
+    beside a floating-point scalar has no gradient, nor a real earlier result beside complex
+    operands), and ``grad`` of the output's kind (``kind``, by default the inputs') with ``shape``."""
+    integer = next((O.array.dtype for O in operands if O.array.dtype.kind in ("int", "bool")), None)
+    if fmt.kind not in ("float", "complex") or integer is not None:
+        raise TypeError(f"{op} backward needs floating-point or complex inputs, got {(integer or fmt).name}")
+    real = next((O.array.dtype for O in operands if O.array.dtype.kind == "float"), None)
+    if fmt.kind == "complex" and real is not None:
+        raise TypeError(f"{op} backward gives no gradient for a {real.name} operand beside complex ones; convert it to a complex format first")
     G = operand(grad)
     if G.array.shape != shape:
         raise ValueError(f"grad must have the output's shape {shape}, got {G.array.shape}")
@@ -302,10 +320,91 @@ def promoted_format(formats: list[Format]) -> Format:
     return found
 
 
+def integer_promotion(op: str, floats: list[FloatFormat]) -> FloatFormat:
+    """The floating-point format integer arrays promote to beside floating-point operands, as PyTorch promotes them:
+    that of the floating-point arrays of shape () ``floats`` (``promoted_format``), else float32 beside a
+    floating-point scalar. A float8 format raises TypeError: PyTorch promotes no integer to one."""
+    fmt = promoted_format(floats) if floats else float32
+    if fmt.itemsize == 1:
+        raise TypeError(f"{op} promotes no integer array to {fmt.name}, as PyTorch does not; convert the integers first")
+    return fmt
+
+
+def integers_read_as(X: Operand, fmt: FloatFormat) -> Operand:
+    """An integer array that an implementation converts to the floating-point format ``fmt`` before computing, as
+    PyTorch converts an integer tensor promoted beside a floating-point operand: the exact integers, so that the
+    reference is theirs, with a radius per element covering the conversion rounded to nearest, both directly and
+    through float32 (as PyTorch converts to its 16-bit formats), 0 where ``fmt`` holds the integer, and an infinity's
+    flag where the conversion overflows; the converted values (through float32 for a format float32 holds) are the
+    normal ones. An earlier result's integers are exact (integer arithmetic is), and keep no bounds of their own."""
+    array = X.array
+    through = fmt != float32 and holds(float32, fmt)
+    limit = 2**fmt.precision
+    errors = None
+    # every integer of magnitude at most 2**precision converts exactly: only a wider dtype needs the per-element gaps
+    if -array.dtype.min_value > limit or array.dtype.max_value > limit:
+        found = _native.conversion_gaps(bytes(array.buffer), array.byteorder == "big", array.dtype._layout, fmt._layout,
+                                        float32._layout if through else None, float64._layout)
+        if found is not None:
+            errors = (Array(float64, array.shape, found[0]), Array(uint8, array.shape, found[1]))
+    converted = []
+
+    def bounds(compute, ulps, flush, standard, workers=None):
+        if errors is None:
+            return None
+        return Bounds(errors[0], array, array, errors[1])
+
+    def normal(compute, flush, workers=None):
+        # converted once, on the first call
+        if not converted:
+            converted.append(asarray(asarray(array, float32) if through else array, fmt))
+        return converted[0]
+
+    return Operand(array, bounds, normal, earlier=errors is not None)
+
+
+def integers_in(X: Operand, fmt: FloatFormat) -> Operand:
+    """An ``integers_read_as`` operand with its exact integers held in the floating-point format ``fmt``, which must
+    hold them all: the same values, radii, flags and normal values."""
+
+    def held(array):
+        return array if array.dtype.kind == "float" else asarray(array, fmt)
+
+    return X._mapped(held, lambda found: Bounds(found.tolerance, held(found.low), held(found.high), found.flags))
+
+
+def storable(values: list) -> bool:
+    """Whether ``scalar_operand`` can hold the exact real scalars ``values`` in one format (at most 64 bits wide)."""
+    try:
+        _holding([_as_float(v) for v in values], None)
+    except UnsupportedFormatError:
+        return False
+    return True
+
+
 def holding_format(formats: list[Format]) -> Format | None:
     """One of ``formats`` (one kind) that holds the others, else the narrowest standard format
     that holds them all; None where none does."""
     return next((f for f in list(formats) + _STANDARD.get(formats[0].kind, []) if all(holds(f, g) for g in formats)), None)
+
+
+def joint_format(formats: list[Format]) -> Format:
+    """A format holding every value of ``formats`` (one kind): ``promoted_format``'s, else for float formats a binary
+    format with their widest exponent and significand, its exponent widened to whole bytes and until it holds them all
+    (``_holding``'s formats for scalars no standard format holds)."""
+    found = holding_format(formats)
+    if found is not None or formats[0].kind != "float":
+        return promoted_format(formats)
+    e, m = max(f.exponent_bits for f in formats), max(f.mantissa_bits for f in formats)
+    while True:
+        e += -(1 + e + m) % 8  # whole bytes: the spare bits widen the exponent
+        if 1 + e + m > 64:
+            raise TypeError(f"no binary format of at most 64 bits holds {', '.join(f.name for f in formats)}")
+        found = FloatFormat(f"binary_e{e}m{m}", e, m)
+        if all(holds(found, f) for f in formats):
+            return found
+        # a format without infinities keeps finite values in the top exponent field: a wider exponent holds them
+        e += 1
 
 
 def exact_scalar(value) -> int | FloatValue | ComplexValue:
@@ -360,7 +459,9 @@ def scalar_operand(values: list, kind: str, shape: tuple, like) -> Operand:
         values = [_as_int(v) for v in values]
         fmt = next((f for f in [like] + _STANDARD["int"] + [uint64] if f.kind == "int" and all(f.min_value <= v <= f.max_value for v in values)), None)
         if fmt is None:
-            outside = next(v for v in values if not -(2**63) <= v <= 2**64 - 1)
+            outside = next((v for v in values if not -(2**63) <= v <= 2**64 - 1), None)
+            if outside is None:
+                raise OverflowError(f"no integer format of at most 64 bits holds both {min(values)} and {max(values)}")
             raise OverflowError(f"an integer scalar must lie in [-2**63, 2**64 - 1], got {outside}")
         return Operand(Array.from_values(fmt, shape, values))
     if kind == "complex":
@@ -371,6 +472,45 @@ def scalar_operand(values: list, kind: str, shape: tuple, like) -> Operand:
         return Operand(Array.from_values(fmt, shape, values))
     values = [_as_float(v) for v in values]
     return Operand(Array.from_values(_holding(values, like if like.kind == "float" else None), shape, values))
+
+
+def folded_operand(values: list, reads: list, held, shape: tuple, like, compute_base) -> Operand:
+    """``scalar_operand(values, "float", shape, like)`` for exact products ``values[i] = c * reads[i]`` that fold an
+    input part ``reads[i]`` (a ``FloatValue``; None where value i has no input part) into a constant ``c``. With flush,
+    a part with ``0 < |reads[i]| < max(t(held), 2**emin of C)`` may be read as a zero of its sign
+    (``proofs/foundations.md``, R1; ``held`` None: a Python scalar, which has no format of its own and only C's
+    threshold), so value i, which then moves by its magnitude, has the radius ``|values[i]|``, and the normal answer
+    reads it as a zero of its sign. C is the compute format for ``compute_base``."""
+    values = [_as_float(v) for v in values]
+    B = scalar_operand(values, "float", shape, like)
+    at = [i for i, r in enumerate(reads) if r is not None and r.is_finite and not r.is_zero]
+    if not at:
+        return B
+    array = B.array
+    part = None if held is None else _part_format(held)
+
+    def flushed(compute, flush) -> list:
+        # the folded parts below their read threshold: each at most 2**(its top bit's exponent)
+        if not flush:
+            return []
+        emin = compute_format(compute, compute_base).emin
+        limit = emin if part is None else _native.flush_emin(part._layout, emin)
+        return [i for i in at if reads[i].exponent + reads[i].significand.bit_length() - 1 < limit]
+
+    def bounds(compute, ulps, flush, standard, workers=None):
+        found = flushed(compute, flush)
+        if not found:
+            return None
+        radii = [float64.encode(abs(values[i].to_fraction()), rounding=Rounding.TOWARD_POSITIVE) if i in found else 0 for i in range(len(values))]
+        return Bounds(Array.from_encodings(float64, shape, radii), array, array, Array.zeros(uint8, shape))
+
+    def normal(compute, flush, workers=None):
+        found = flushed(compute, flush)
+        if not found:
+            return array
+        return Array.from_values(array.dtype, shape, [FloatValue.zero(v.negative) if i in found else v for i, v in enumerate(values)])
+
+    return Operand(array, bounds, normal, earlier=False)
 
 
 def repeated_operand(value, kind: str, count: int, like) -> Operand:
@@ -404,6 +544,16 @@ def _holding(values: list, like) -> FloatFormat:
     low = min((v.exponent for v in finite), default=0)
     high = max((v.exponent + v.significand.bit_length() for v in finite), default=0)
     e, m = _native.binary_holding(bits, low, high)
+    if 1 + e + m > 64:
+        # past 64 bits with its margins: the tightest format that holds the values (an exact coefficient a s folds two
+        # scalars' significands into one, as add's for an integer array beside a floating-point scalar)
+        m = max(bits - 1, 1)
+        need = max(high - 1, 1 - m - low)
+        e = max(2, (need + 1).bit_length() + 1)
+        e += -(1 + e + m) % 8  # whole bytes: the spare bits widen the exponent
+        if 1 + e + m > 64:
+            raise UnsupportedFormatError(f"no binary format of at most 64 bits holds a scalar of {bits} significant bits from 2**{low} "
+                                         f"to 2**{high} exactly")
     return FloatFormat(f"binary_e{e}m{m}", e, m)
 
 

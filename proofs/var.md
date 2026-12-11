@@ -331,6 +331,272 @@ the largest |s^ - M| is 0.042 of F.
 It has no `run()`, no normal answer, and no error model: the rounding
 sequence depends on the merging, and the error on the data.
 
+## PyTorch's CPU kernel, replayed
+
+layer_norm's and group_norm's default statistics are not bounded by the lemma
+above where PyTorch's CPU kernel `RowwiseMoments` (`moments_utils.h`,
+PyTorch 2.15) is the implementation: they are that kernel's own values, for
+every build of it.
+
+**The kernel.** For a row of n elements and W lanes of the accumulation
+format C (float32 for float32 and 16-bit inputs, float64 for float64), with
+V = W elements a vector (2 W for a 16-bit input) and L = floor(n / V)
+vectors, lane l runs over blocks of at most 16 vectors:
+
+- each element x of its (elements l of each vector, and for a 16-bit input
+  also l + W, in a second block state) updates the block state (k, m1, m2):
+  delta = fl(x - m1), m1 = fmadd(fl(1 / k), delta, m1), and
+  m2 = fmadd(delta, fl(x - m1), m2), for k = 1 to 16;
+- a block (both, for a 16-bit input, in turn) is merged into the lowest level
+  of a stack by c = fl(k' / (k + k')), delta = fl(m1' - m1),
+  m1 = fl(m1 + fl(c delta)), m2 = fmadd(fl(delta k), fl(c delta),
+  fl(m2 + m2')); the stack is combined as a binary counter of the blocks,
+  then from its lowest level up;
+- the n - V L remaining elements update a scalar state by
+  m1 = fl(m1 + fl(delta / k)) and m2 = m2 + delta fl(x - m1);
+- the lanes are merged into that state in order by m1 = m1 + c delta and
+  m2 = m2 + (fl(fl(delta delta) c) k + m2');
+- the mean is m1 and the variance fl(m2 / n).
+
+Every step is an IEEE operation of C rounded to nearest even; fmadd is one
+rounding where the build's vector fmadd is fused and two otherwise, and each
+`a + b c` of the scalar steps is one rounding where the compiler contracts
+it and two otherwise. Nothing else varies: the blocks, the stack, and the
+order of the merges depend only on n and W, not on the threads, which split
+rows, not a row.
+
+**The builds.** PyTorch's CPU wheels (2.15.0, PyPI and
+download.pytorch.org) are these five, with W for float32 (half that for
+float64), the vector fmadd, and the scalar contraction:
+
+| | W | fmadd | contracted | builds |
+|---|---|---|---|---|
+| A | 4 | fused | yes | macOS arm64 (clang), Linux aarch64 (GCC; NEON, SVE128) |
+| B | 4 | fused | no | Windows arm64 (MSVC) |
+| C | 8 | fused | no | Windows x86_64 (MSVC; AVX-512 CPUs run the AVX2 kernel, as the kernels are registered without AVX-512) |
+| D | 8 | fused | yes | Linux x86_64 (GCC, AVX2 built with FMA), Linux s390x (GCC), Arm SVE256 |
+| E | 8 | unfused | no | x86_64 CPUs without AVX2 (no FMA instruction) |
+
+**The bound.** `product.c`'s `welford_variants_run` runs each variant in
+the emulated arithmetic of `foundations.md` (Lemma E: each step the IEEE
+operation's result, with its flush rules), so each variant's value is the
+value its build computes. The statistic's bounds are their hull, around the
+reference rounded to C as an operand's are (Lemma 3's form, with the
+reference held): every build's value lies inside. With flush to zero each
+variant runs flushed and not, and the hull takes both, since PyTorch's
+flush reaches the kernel's reads and steps (R1, R3); flushed, it runs by
+its CPUs' rule (`foundations.md`, Flush to zero between formats): ARM's
+for A and B, x86's for C and E, and both for D (x86_64 and Arm SVE256).
+ARM's rule makes a zero of a result whose exact value is below 2**emin;
+x86's rounds that value to p bits with no limit on the exponent first and
+keeps the result where it reaches 2**emin, which is then the result
+(`emulate.c`'s FEMU_FLUSH_X86, in every rounded step and in the
+divisions). A row whose reference
+or any variant's value is not finite takes this section's lemma instead.
+
+**Where it applies.** The default statistics of layer_norm and group_norm
+(their `folded` and `rsqrt_ulps` methods included): Welford's method over
+PyTorch's CPU tree, the correction 0, a real input of exact values (not an
+earlier result's), C the default compute format, and the normal standard.
+Elsewhere (another compute format, the any-order standard, an earlier
+result, `welford`'s any tree, the CUDA and cuDNN trees) the lemma's bounds
+stand.
+
+**Checks.** On PyTorch's own mean and rstd, recorded at layer_norm rows of
+768 to 8192 elements and group_norm shapes from (2, 320, 64, 64) to
+(2, 96, 7, 7), normal and mean-100 data, in float32, float64, and both
+16-bit formats (their statistics kept in float32 by float32 weight and bias):
+variant A equals the macOS arm64 and Linux aarch64 CPUs' on every row, and
+variant C the Windows x86_64 CPU's; each other variant misses some rows.
+A later PyTorch that changes `RowwiseMoments` changes these variants, as a
+release that changes its CUDA kernels changes `cuda_tree`'s trees.
+
+## The tree lemma per level
+
+The lemma above takes one kind of step. CUDA's batch_norm kernels take three,
+and their trees are known, so the bound is taken step by step over the tree
+(`moments.py`'s `_bn_native_levels` and `_cudnn_thread_levels`, evaluated
+per channel by `product.c`'s `levels_bound`). Let 2**-8 >= u, and let every
+count be exact in C (at most 2**p) until Counts past the format's exact
+integers below, which adds each count's rounding.
+
+- **An added element** (Welford's update, its division IEEE's or by a
+  reciprocal within 1.65 u, rcp.approx's on the GB10, which the lemma's 2 u
+  + u**2 for the ratio and the product holds): the mean's bound grows as in
+  the lemma's proof, E' <= E + 1.01 u (3 D + R) + 3 eta + 7.07 u E', so
+  E' <= (E + 1.01 u (3 D + R) + 3 eta) / (1 - 7.07 u).
+- **A weighted merge** (PyTorch's `batch_norm_collect_statistics_kernel`):
+  m' = fl(fl(fl(n_a m_a) + fl(n_b m_b)) f) with f = fl(1 / N) (float32: the
+  double 1 / N rounded to float, within u (1 + 2**-29)). With the blocks'
+  values x = mu + e, |e| <= E, the computed value is (n_a x_a (1 + t1) + n_b
+  x_b (1 + t2))(1 + t3)(1 + tf)(1 + t4) / N, |t| <= u. Its distance from
+  (n_a x_a + n_b x_b) / N, a weighted mean of the blocks' values (within E of
+  mu'), is at most (R + E)(u (1 + u)**3 + (1 + u)**3 - 1) <= 4.03 u (R + E)
+  for u <= 2**-8, and each of the five products may underflow (5 eta). So
+  E' <= (E + 4.03 u R + 5 eta) / (1 - 4.1 u), with E the larger of the two
+  blocks' bounds.
+- **A merge with an empty block**: m' = fl(fl(n m) f), two roundings and f's:
+  E' <= (E + 3.03 u R + 2 eta) / (1 - 3.1 u). The sum of squares is unchanged
+  (the term has the factor 0).
+
+For the sum of squares, a weighted merge computes var_a + var_b +
+fl(fl(fl(fl(d d) n_a) n_b) f) with d the computed difference of the means,
+within Delta = 2.02 E + u D of the exact one (part 1 of the lemma); its
+term's own error is at most q (2 |delta| Delta + Delta**2 + 5.1 u (|delta| +
+Delta)**2) with five roundings in place of four. An added element is the
+lemma's: its term delta^ fl(x - m') has a factor whose error is the new
+mean's, so its Delta is 2.02 E' + u D with E' the block's bound after the
+add (at a thread's first add E = 0 but E' is not). With
+
+    W = the sum over the merges and adds of min(na, nb) Delta**2,
+
+Delta a merge's from its blocks' E and an add's from E', the lemma's proof
+goes through with W in place of G**2 S2 and 5.1 u in place of 4.1 u:
+
+    F = 1.2 [ 2 sqrt(2 M W) + (1 + 10.2 u) W + 20.4 u M
+              + (n + 2) (n - 1) eta + 2.01 u H M ].
+
+E at every block is linear in u (3 D + R), u R, and eta, with coefficients
+fixed by the tree and u, so W is a quadratic form in u (3 D + R), u R, u D,
+and eta. Its ten coefficients, and E's three, are computed once per tree
+(each step rounded up), and evaluated on a channel's R and D (and, for
+uncertain inputs, R', D', and M' as above). The mean's bound is E plus rmax;
+the variance's division and its rounding are the lemma's.
+
+**PyTorch's tree** (`Normalization.cuh`, PyTorch 2.15): blocks of (tf, 512 /
+tf) threads, tf the first of 32, 64, 128, 256 at least H W (else 512);
+thread (x, y) a Welford pass over the images y, y + 512 / tf, ... and in each
+the positions x, x + tf, ...; an XOR butterfly over each warp's lanes (as
+lane 0 sees it, offset 2**i merges adjacent blocks of 2**i lanes) and another
+over the 16 warps' results in warp 0, lanes past them empty.
+
+**CUDA layer_norm's vectorized kernel** (`cuWelfordOnlineSum` and
+`cuWelfordCombine`, `layer_norm_kernel.cu`, PyTorch 2.15; its tree is
+`layer_norm.md`'s) takes the same three kinds of step, in float32, with
+counts that are float32 values exact below 2**24 (the kernel runs only for
+n <= 2**24). Its reciprocals 1.0f / k are IEEE's, correctly rounded (no fast
+math), and nvcc may fuse any product into the sum that follows; fusing only
+removes roundings.
+
+- Its add, m' = m + delta fl(1 / k) and s' = s + delta fl(x - m'), is the
+  lemma's: the ratio by a rounded reciprocal and its product are the two
+  roundings the lemma's 2 u + u**2 holds, then the sum.
+- Its merge forms c = fl(1 / N), n_a' = fl(n_a c), n_b' = fl(n_b c), and m' =
+  fl(fl(n_a' m_a) + fl(n_b' m_b)): each term n_x x_x / N carries four
+  factors (1 + t), c's, its scaled count's, its product's, and the sum's, as
+  each of the weighted merge's terms does, so the computed mean is within (R + E)((1 +
+  u)**4 - 1) <= 4.03 u (R + E) of the weighted mean, and only the two
+  products can underflow (at most the merge's 5 eta). Its sum of squares
+  fl(s_a + s_b) + fl(fl(fl(d d) n_a) n_b') has five roundings in the term
+  (the square, the product by n_a, the two in n_b', and the product by n_b')
+  and two additions, as the weighted merge's.
+- A merge with an empty block (count 0) is not skipped: n_b' = 0 and its
+  product is 0, so m' = fl(fl(n_a fl(1 / n_a)) m_a), three roundings as the
+  empty merge's, and s' = s_a exactly. Two empty blocks give a count of 0,
+  and the kernel's m = s = 0: an empty block again.
+
+So the per-level bounds hold over its tree, walked by `_ln_vectorized_levels`
+with u = 2**-24 and no count roundings.
+
+## The combination lemma (cuDNN's kernel_NCHW)
+
+cuDNN's `kernel_NCHW` (cudnn-batchnorm-model.md): T = 512 threads, each a
+Welford pass over its positions (with rcp.approx), then m = fl(S fl(1 / n)),
+S the depth-9 tree sum of fl(n_t m_t), and M2 the depth-9 tree sum of
+fma(n_t, fl(d_t d_t), M2_t) with d_t = fl(m_t - m). With E_t, W_t, and H_t the
+largest thread's (k elements) per-level bounds,
+
+- |m^ - mu| <= e_m = E_t + (gamma_9 (1 + u) + 3.03 u)(R + E_t) + 2 eta:
+  S's n_t m_t are within n_t (E_t + u (R + E_t)) of n_t mu_t (exact
+  weights), the depth-9 tree adds gamma_9 of their magnitudes, at most n (R
+  + E_t), and fl(1 / n) and the product add 2.03 u of the result;
+- with Delta = (E_t + e_m)(1 + u) the bound on |d_t - (mu_t - mu)|, the
+  exact M = the sum of M_t + n_t (mu_t - mu)**2, and the threads' own
+  errors summed by Cauchy-Schwarz over the T threads (the sum of M_t is at
+  most M, so the sum of sqrt(2 M_t W_t) is at most sqrt(2 M T W_t)),
+
+      sum F_t <= 1.2 [ 2 sqrt(2 M T W_t) + (1 + 8.2 u) T W_t + 16.4 u M
+                       + 2.01 u H_t M + T (k + 2)(k - 1) eta ],
+      tau = sum F_t + 2 Delta sqrt(n M) + n Delta**2 + 6.2 u (M + n Delta**2) + 2 n eta,
+      |M2^ - M| <= (1 + gamma_10) tau + gamma_10 M,
+
+  the second term of tau from the sum of n_t |mu_t - mu| <= sqrt(n M) by
+  Cauchy-Schwarz, the third from n_t Delta**2 summed, 6.2 u for the fma and
+  the square's roundings, and gamma_10 for the depth-9 tree with the fma.
+
+The variance cuDNN uses, fma(M2, fl(1 / n), eps), is M2 / n within the
+lemma's division terms, and eps added with one rounding. **singleread**
+(and `singleread_spec`) take two passes, each sum a thread's sequential sum
+and then the depth-9 tree, depth L = k - 1 + 9 for k elements a thread: |m^ -
+mu| <= gamma_L R + 2.03 u (R + gamma_L R) + eta, and M2 within n e_m**2 (1 +
+gamma_(L+3)) + gamma_(L+3) M of M: a thread's first term fma(d, d, 0) carries
+d = fl(x - m^) twice (two factors), its own fma, the k - 1 further fmas, and
+the 9 levels, k + 11 = L + 3 roundings.
+
+These constants are checked against `inorm_bounds.py` (Step 0's prototype)
+on a 65,536-element float32 channel: the mean's bound 4.687e-4 and the
+variance's 0.01386 for PyTorch's kernel, 4.542e-4 and 0.007255 for cuDNN's,
+equal to the prototype's to the precision of the float32 widths.
+
+## Counts past the format's exact integers
+
+A format of precision p holds every integer up to 2**p exactly. The CUDA
+kernels hold their counts as integers converted to C at each use, or as
+values of C summed (group_norm's `WelfordOps`), so past 2**p a count is not
+exact, and each use of it adds roundings that the lemmas above leave out.
+They are counted as follows; within 2**p nothing changes.
+
+- **An added element.** The new count k is converted from an integer, one
+  rounding, before the division: with that division's own rounding the add
+  has the two roundings the lemma budgets for a merge's ratio and product
+  ((2 u + u**2)(1 + u), of which the add's single division used one), so its
+  step stands. cuDNN's add divides by rcp.approx(fl(k)), within (1 + u)(1 +
+  1.65 u) of 1 / k: 0.66 u beyond that budget for u <= 2**-8, times (1 +
+  u)(D + 2 E), so with u D <= u (3 D + R) / 3 the step becomes
+  E' <= (E + 1.235 u (3 D + R) + 3 eta) / (1 - 8.42 u).
+- **PyTorch's batch_norm merge.** n_a and n_b, converted to C, are each
+  within c_n of themselves (c_n = u past 2**p, else 0), and N = n_a + n_b,
+  converted to float32 by `fmaxf`, within c_N = 2**-24 past 2**24 (else 0),
+  so f is within (1 + tf)(1 + c_N / (1 - c_N)) of 1 / N. The computed mean
+  is then within (R + E)((1 + 4.03 u)(1 + c_n)(1 + c_N') - 1) of the
+  weighted mean, c_N' = c_N / (1 - c_N), which replaces 4.03 u R in the
+  step, and the divisor's 4.1 u grows by the same excess; the empty merge's
+  3.03 u alike with c_n and c_N of its one count. The sum of squares' term
+  carries n_a, n_b, and f: its 5.1 u becomes (1 + 5.1 u)(1 + c_n)**2 (1 +
+  c_N') - 1, the largest over the merges, in F's 10.2 u and 20.4 u (twice
+  and four times it). In float64 c_N is float32's 2**-24, as `fmaxf` gives
+  it, so a channel past 2**24 elements carries a float32 rounding there.
+- **cuDNN's kernel_NCHW.** fl(n_t m_t) and fma(n_t, fl(d_t d_t), M2_t) take
+  the thread's count n_t, and fl(1 / n) the channel's n. Each count past
+  2**p adds 1.05 u to e_m's 3.03 u (its own rounding, with the depth-9
+  tree's gamma_9 on the term's larger magnitude), n_t adds 2.1 u to tau's
+  6.2 u (twice its rounding, for (|a| + |b|)**2 <= 2 a**2 + 2 b**2), and n
+  adds 1.05 u to the division's 2.1 u, as fl(1 / n) carries n's rounding.
+  singleread's mean takes n alike: 1.05 u more beside its 2.03 u, and its
+  division the same 1.05 u.
+- **group_norm's `WelfordOps`.** A thread's count is converted from an
+  integer (one rounding past 2**p) and each merge's count is fl(n_a^ +
+  n_b^), one more rounding past 2**p; a count formed through j of these is
+  within kappa = gamma_j of the exact count, and `_cuda_tree` gives the
+  largest j over the trees the kernels take. A merge's ratio fl(n_b^ /
+  fl(n_a^ + n_b^)) is then within c = (1 + kappa) / ((1 - kappa)(1 - u)) - 1
+  of n_b / N before its own rounding, its sum-of-squares term's n_a^ times
+  that ratio within c_s = (1 + kappa)(1 + c) - 1 of q, and the variance
+  divides by the total's n^, within kappa. Every one of these is a factor
+  (1 + t) with |t| <= u* - u beside a rounding of u, so (1 + u)(1 + t) <=
+  1 + u* with
+
+      u* = u + 1.01 c_s,
+
+  and the lemma's proof goes through with u* for u in every step: the ratio
+  and product (2 u* + u*^2), the term's four roundings (4.1 u*), and the
+  division's 2.1 u*. The conditions become u* <= 2**-8 and 16 H u* <= 1;
+  where they fail there is no bound.
+- **A count past the largest value.** Where n rounds to infinity in C
+  (65,520 in float16), fl(1 / n) is 0 and the kernel's statistics are no
+  longer near the exact ones: there is no bound, for each of these
+  kernels.
+
 ## The backward
 
 With g the gradient of the `var` output,

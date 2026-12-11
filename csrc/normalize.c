@@ -218,7 +218,7 @@ int norm_reference(unsigned char *enc, unsigned char *fl, unsigned char *mid, in
                    size_t r0, size_t r1, size_t n, const partfmt *pw, const unsigned char *w, int w_big, const unsigned char *b, int b_big,
                    int per_row, const unsigned char *mean, const unsigned char *var, int stats_big, const dyad *eps, const floatfmt *out,
                    size_t size, int rnd, int ovf) {
-    writer o = {enc, fl, mid, out, size, rnd, ovf};
+    writer o = {.enc = enc, .fl = fl, .mid = mid, .out = out, .size = size, .rnd = rnd, .ovf = ovf};
     big_init(&o.bits);
     big_init(&o.zero);
     moments m;
@@ -262,7 +262,7 @@ int norm_gradient_reference(unsigned char *enc, unsigned char *fl, unsigned char
                             int x_big, const unsigned char *g, int g_big, size_t r0, size_t r1, size_t n, const partfmt *pw,
                             const unsigned char *w, int w_big, int per_row, const unsigned char *var, int stats_big, const dyad *eps,
                             const floatfmt *out, size_t size, int rnd, int ovf) {
-    writer o = {enc, fl, mid, out, size, rnd, ovf};
+    writer o = {.enc = enc, .fl = fl, .mid = mid, .out = out, .size = size, .rnd = rnd, .ovf = ovf};
     big_init(&o.bits);
     big_init(&o.zero);
     moments m;
@@ -416,33 +416,44 @@ typedef struct {
     int mode, x_big, g_big, nan; /* nan: a row has a value that is not finite, or V <= 0 */
     const partfmt *px;
     const unsigned char *x, *g;
-    size_t rows, n;
+    size_t rows, n, span; /* span: the row's elements an output column sums (group_norm's channel: H W) */
     const dyad *den, *S1;
     dyad nd;
 } columns;
 
 static int columns_init(columns *k, int mode, const partfmt *px, const unsigned char *x, int x_big, const unsigned char *g, int g_big,
-                        const norm_rows *s, size_t n) {
+                        const norm_rows *s, size_t n, size_t span) {
     k->mode = mode, k->px = px, k->x = x, k->x_big = x_big, k->g = g, k->g_big = g_big, k->rows = s->rows, k->n = n, k->nan = 0;
+    k->span = span ? span : 1;
     k->den = s->den, k->S1 = s->S1;
     for (size_t r = 0; r < s->rows; r++) k->nan |= s->bad[r];
     dyad_init(&k->nd);
     return dyad_set_si(&k->nd, (int64_t)n, 0);
 }
 
-/* c = row r's coefficient in column j: g times the element (rms), or times n x - S1. *finite is 0 where g is not
-   finite. */
+/* c = row r's coefficient in output column j: over the row's elements j span .. (j + 1) span - 1, the sum of g times
+   the element (rms), or times n x - S1. *finite is 0 where a g is not finite. */
 static int column_term(dyad *c, int *finite, const columns *k, size_t r, size_t j, value *gv, value *xv, dyad *u) {
-    int rc;
-    if ((rc = part_read(gv, k->px, k->g, r * k->n + j, k->g_big)) || (rc = part_read(xv, k->px, k->x, r * k->n + j, k->x_big))) return rc;
-    *finite = gv->kind == VALUE_FINITE;
-    if (!*finite) return 0;
-    if (k->mode == NORM_CENTERED) {
-        if ((rc = dyad_mul_exact(c, &xv->v, &k->nd)) || (rc = dyad_neg(u, &k->S1[r])) || (rc = dyad_add_exact(c, c, u))) return rc;
-    } else if ((rc = dyad_copy(c, &xv->v))) {
-        return rc;
+    int rc = dyad_set_si(c, 0, 0);
+    dyad t;
+    dyad_init(&t);
+    *finite = 1;
+    for (size_t s = 0; !rc && s < k->span; s++) {
+        size_t at = r * k->n + j * k->span + s;
+        if ((rc = part_read(gv, k->px, k->g, at, k->g_big)) || (rc = part_read(xv, k->px, k->x, at, k->x_big))) break;
+        if (gv->kind != VALUE_FINITE) {
+            *finite = 0;
+            break;
+        }
+        if (k->mode == NORM_CENTERED) {
+            if ((rc = dyad_mul_exact(&t, &xv->v, &k->nd)) || (rc = dyad_neg(u, &k->S1[r])) || (rc = dyad_add_exact(&t, &t, u))) break;
+        } else if ((rc = dyad_copy(&t, &xv->v))) {
+            break;
+        }
+        if (!(rc = dyad_mul_exact(&t, &t, &gv->v))) rc = dyad_add_exact(c, c, &t);
     }
-    return dyad_mul_exact(c, c, &gv->v);
+    dyad_free(&t);
+    return rc;
 }
 
 /* [sl, sh] encloses column j's sum over the rows of c sqrt(K / V), K = n for rms and 1 else, at p bits. *nan where a
@@ -489,8 +500,8 @@ done:
 int norm_weight_gradient_reference(unsigned char *enc, unsigned char *fl, unsigned char *mid, int mode, const partfmt *px, const unsigned char *x,
                                    int x_big, const unsigned char *g, int g_big, const norm_rows *s, size_t n, int per_row, size_t i0, size_t i1,
                                    const partfmt *pw, const unsigned char *mean, const unsigned char *var, int stats_big, const dyad *eps,
-                                   const floatfmt *out, size_t size, int rnd, int ovf, unsigned char *undecided) {
-    writer o = {enc, fl, mid, out, size, rnd, ovf};
+                                   const floatfmt *out, size_t size, int rnd, int ovf, unsigned char *undecided, size_t span) {
+    writer o = {.enc = enc, .fl = fl, .mid = mid, .out = out, .size = size, .rnd = rnd, .ovf = ovf};
     big_init(&o.bits);
     big_init(&o.zero);
     moments m;
@@ -565,7 +576,7 @@ int norm_weight_gradient_reference(unsigned char *enc, unsigned char *fl, unsign
         dyad_init(&sh);
         entry e;
         int64_t first = (out->man_bits + 3 > 130 ? out->man_bits + 3 : 130) + 32;
-        rc = columns_init(&k, mode, px, x, x_big, g, g_big, s, n);
+        rc = columns_init(&k, mode, px, x, x_big, g, g_big, s, n, span);
         for (size_t j = i0; !rc && j < i1; j++) {
             int nan = k.nan, none = 1, any = 0;
             undecided[j - i0] = 0;
@@ -636,8 +647,8 @@ static int square_key(const dyad *x) {
    on the rows alone and are formed once. */
 int norm_weight_gradient_exact(unsigned char *enc, unsigned char *fl, unsigned char *mid, int mode, const partfmt *px, const unsigned char *x,
                                int x_big, const unsigned char *g, int g_big, const norm_rows *s, size_t n, const unsigned char *only,
-                               const floatfmt *out, size_t size, int rnd, int ovf) {
-    writer o = {enc, fl, mid, out, size, rnd, ovf};
+                               const floatfmt *out, size_t size, int rnd, int ovf, size_t span) {
+    writer o = {.enc = enc, .fl = fl, .mid = mid, .out = out, .size = size, .rnd = rnd, .ovf = ovf};
     big_init(&o.bits);
     big_init(&o.zero);
     columns k;
@@ -667,7 +678,7 @@ int norm_weight_gradient_exact(unsigned char *enc, unsigned char *fl, unsigned c
         dyad_init(&D[i]);
     }
     made = 1;
-    rc = columns_init(&k, mode, px, x, x_big, g, g_big, s, n);
+    rc = columns_init(&k, mode, px, x, x_big, g, g_big, s, n, span);
     /* equal denominators joined by comparison, then the classes of the distinct ones */
     for (size_t r = 0; !rc && !k.nan && r < rows; r++) {
         size_t d = 0;
@@ -692,7 +703,7 @@ int norm_weight_gradient_exact(unsigned char *enc, unsigned char *fl, unsigned c
     }
     int64_t first = (out->man_bits + 3 > 130 ? out->man_bits + 3 : 130) + 32;
     size_t at = 0;
-    for (size_t j = 0; !rc && j < n; j++) {
+    for (size_t j = 0; !rc && j < n / k.span; j++) {
         if (!only[j]) continue;
         int nan = k.nan, finite = 1;
         for (size_t d = 0; !rc && d < distinct; d++) rc = dyad_set_si(&A[d], 0, 0);
@@ -773,20 +784,22 @@ done:
     return rc;
 }
 
-/* batch_norm's new running statistics for rows (channels) r0 .. r1 - 1, an output per row: with the momentum mom,
-     the mean      (1 - mom) m + mom S1 / n          = ((1 - mom) m n + mom S1) / n;
-     the variance  (1 - mom) v + mom T / (n (n - 1)) = ((1 - mom) v n (n - 1) + mom T) / (n (n - 1)),
-   m and v the given running statistics: fractions of exact dyadics, rounded once (ties included). A channel with a
-   value that is not finite among its elements or its statistic, or a variance over one element, is NaN. */
+/* batch_norm's new running statistics for outputs r0 .. r1 - 1, each over `group` consecutive rows (instance_norm's
+   samples of one channel; 1 for batch_norm's channel): with the momentum mom, the mean over the group of
+     the mean      (1 - mom) m + mom S1 / n          = ((1 - mom) m n g + mom sum S1) / (n g);
+     the variance  (1 - mom) v + mom T / (n (n - 1)) = ((1 - mom) v n (n - 1) g + mom sum T) / (n (n - 1) g),
+   m and v the given running statistics (one per output): fractions of exact dyadics, rounded once (ties included). An
+   output with a value that is not finite among its rows' elements or its statistic, or a variance over one element, is
+   NaN. */
 int norm_running_reference(unsigned char *enc, unsigned char *fl, unsigned char *mid, int variance, const partfmt *px, const unsigned char *x,
                            int x_big, size_t r0, size_t r1, size_t n, const unsigned char *running, int running_big, const dyad *mom,
-                           const floatfmt *out, size_t size, int rnd, int ovf) {
-    writer o = {enc, fl, mid, out, size, rnd, ovf};
+                           const floatfmt *out, size_t size, int rnd, int ovf, size_t group) {
+    writer o = {.enc = enc, .fl = fl, .mid = mid, .out = out, .size = size, .rnd = rnd, .ovf = ovf};
     big_init(&o.bits);
     big_init(&o.zero);
     moments m;
-    dyad t, keep, num, den, zero;
-    dyad *all[] = {&m.S1, &m.S2, &m.T, &m.den, &m.nd, &t, &keep, &num, &den, &zero};
+    dyad t, keep, num, den, zero, total;
+    dyad *all[] = {&m.S1, &m.S2, &m.T, &m.den, &m.nd, &t, &keep, &num, &den, &zero, &total};
     init_dyads(all, sizeof all / sizeof *all);
     value xv, rv;
     dyad_init(&xv.v);
@@ -795,20 +808,27 @@ int norm_running_reference(unsigned char *enc, unsigned char *fl, unsigned char 
     big_init(&a);
     big_init(&b);
     entry e;
+    if (!group) group = 1;
     /* keep = 1 - mom */
     int rc = dyad_set_si(&keep, 1, 0);
     if (!rc && !(rc = dyad_neg(&t, mom))) rc = dyad_add_exact(&keep, &keep, &t);
     for (size_t r = r0; !rc && r < r1; r++) {
         size_t at = r - r0;
-        if ((rc = part_read(&rv, px, running, r, running_big)) || (rc = row_moments(&m, NORM_CENTERED, px, x, x_big, r * n, n, &zero, &rv, &rv, &xv, &t)))
-            break;
-        if (m.state || rv.kind != VALUE_FINITE || (variance && n < 2)) {
+        int bad = 0;
+        if ((rc = part_read(&rv, px, running, r, running_big)) || (rc = dyad_set_si(&total, 0, 0))) break;
+        for (size_t i = 0; !rc && !bad && i < group; i++) {
+            if ((rc = row_moments(&m, NORM_CENTERED, px, x, x_big, (r * group + i) * n, n, &zero, &rv, &rv, &xv, &t))) break;
+            if (m.state) bad = 1;
+            else rc = dyad_add_exact(&total, &total, variance ? &m.T : &m.S1);
+        }
+        if (rc) break;
+        if (bad || rv.kind != VALUE_FINITE || (variance && n < 2)) {
             rc = write_special(&o, at, VALUE_NAN, 0);
             continue;
         }
-        if ((rc = dyad_set_si(&den, (int64_t)n, 0))) break;
+        if ((rc = dyad_set_si(&den, (int64_t)n, 0)) || (rc = dyad_set_si(&t, (int64_t)group, 0)) || (rc = dyad_mul_exact(&den, &den, &t))) break;
         if (variance && !(rc = dyad_set_si(&t, (int64_t)n - 1, 0))) rc = dyad_mul_exact(&den, &den, &t);
-        if (rc || (rc = dyad_mul_exact(&num, &keep, &rv.v)) || (rc = dyad_mul_exact(&num, &num, &den)) || (rc = dyad_mul_exact(&t, mom, variance ? &m.T : &m.S1)) ||
+        if (rc || (rc = dyad_mul_exact(&num, &keep, &rv.v)) || (rc = dyad_mul_exact(&num, &num, &den)) || (rc = dyad_mul_exact(&t, mom, &total)) ||
             (rc = dyad_add_exact(&num, &num, &t)))
             break;
         if (!num.m.n) {

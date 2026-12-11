@@ -46,12 +46,20 @@ library functions), then every fl(y) with y in X is finite and lies in
 (X + [-r, r]) intersected with [-L, L], where
 
     r = c * ulp(M)                       (no flushing)
-    r = c * ulp(M) + 2**emin             (flushing, if X reaches below 2**emin in magnitude)
+    r = c * ulp(M) + 2**emin             (flushing, if X reaches below 2**emin in magnitude, or,
+                                          for c > 1/2, if its end nearest 0 less c * ulp(M) reaches
+                                          the largest subnormal value 2**emin - 2**(emin - p + 1))
 
 *Proof.* ulp is nondecreasing in |y|, so for y in X,
 |fl(y) - y| <= c * ulp(y) <= c * ulp(M). With flushing, a flushed result is 0
-and comes from a y whose rounded value is subnormal, so |y| < 2**emin and the
-error is |y| < 2**emin; a result that is not flushed obeys the first bound.
+and comes from a y whose value before the flush is subnormal. For c = 1/2
+(one rounding) that needs |y| < 2**emin, since 2**emin is a value of F and a
+rounding is monotone; so X reaches below 2**emin, and the error is
+|y| < 2**emin. For c > 1/2 the value before the flush is a subnormal value
+within c * ulp(M) of y, at most 2**emin - 2**(emin - p + 1) in magnitude, so
+X's end nearest 0 less c * ulp(M) reaches that value, and the error is
+|y| <= that value + c * ulp(M) < 2**emin + c * ulp(M). A result that is not
+flushed obeys the first bound.
 Rounding to nearest gives a value of magnitude at most L for every |y| < T: a
 y between L and T rounds to L. A directed rounding of |y| <= L gives a value
 between y and the next value of F toward its direction, so at most L; a
@@ -84,6 +92,50 @@ is). A bound that needs the error itself, |fl(y) - y| <= r, takes r (the
 This is `lean_ends` (`errors.c`). Where M
 reaches the threshold it reports no bound, and the tolerance is infinite. Below it, clipping to [-L, L] changes nothing when M + r <= L;
 when M + r > L it keeps a bound that is still finite.
+
+### One rounding at each end
+
+A correct rounding (c = 1/2, to nearest with either tie, or a directed
+rounding) is monotone: for y < y', fl(y) <= fl(y'). To nearest, a = fl(y')
+below b = fl(y) would put y at or above the midpoint of a and b (b is at
+least as near to y) and y' at or below it (a is at least as near to y'), so
+y' <= y; a directed rounding is the largest (smallest) value of F at most
+(at least) its argument, which rises with it. With flushing a result
+below 2**emin becomes 0, which lies between the results of its own sign and
+those of the other, so the flushed rounding is monotone too. So every fl(y)
+with y in X lies between fl(lo) and fl(hi), and each end needs Lemma 1 at
+its own magnitude only: where an interval spans many binades, as a
+gradient's over a box does, its lower end is no longer moved by an ulp of
+its upper end's binade.
+
+Each end moves by Lemma 1's error at its own magnitude: lo to lo - r(lo)
+and hi to hi + r(hi), where r(y) = c ulp(y) in y's own binade, except that
+a |y| exactly a power of two P above 2**emin takes the ulp of the binade
+below it, r(P) = c ulp(P) / 2. That is sound: P is a value of F and fl(P)
+= P. It also keeps a wider interval's range around every narrower one's,
+as an earlier result's box needs (Results as inputs: a box's bounds hold
+the bounds at each of its points). Let a(y) be y - r(y) rounded up to F's
+grid. fl(y) is a value of F at or above y - r(y), so a(y) is at most
+fl(y), and for every y' in X, fl(y') is at least fl(lo) and so at least
+a(lo). And a rises with y. Within a binade y - r(y) rises, and by the rule
+at P it is continuous from below at each P > 0: just below P it is y - c
+ulp(P) / 2. Just above P it drops to y - c ulp(P), but rounded up to the
+grid that drop vanishes. The values of F just below P are P - ulp(P) / 2
+and P - ulp(P). For c = 1/2, both P - ulp(P) / 2 + e (small e > 0) and P -
+ulp(P) / 4 round up to P. For c = 1, both P - ulp(P) + e and P - ulp(P) /
+2 round up to P - ulp(P) / 2. Below 0, y - r(y) only rises at each power
+of two's negation -P, from -P - c ulp(P) to -P - c ulp(P) / 2. So an
+interval X' inside X has a(lo) at most a(lo'). The upper end is the
+mirror: y + r(y) rounded down to the grid is -a(-y). At 2**emin and below,
+ulp is the same in both binades, and the rule changes nothing. Without the
+rule, y - r(y) would drop at each P to P - c ulp(P), below fl(y) = P for y
+just under P, and a narrower interval whose lower end is P would take a
+bound below its wider one's. With flushing, where X reaches below 2**emin
+in magnitude, each end moves a further 2**emin, as in Lemma 1. Each end is
+then clipped to [-L, L] and snapped inward to F's values, and where M
+reaches the threshold there is no bound, as above. This is
+`elementary.c`'s `lean_or_left_each`; Lemma 3's `final_bounds_each` takes
+the final rounding the same way.
 
 ## Flush to zero between formats
 
@@ -128,7 +180,8 @@ it with this threshold.
 **R2, the last rounding.** With flush, a value y before the final rounding
 to O with |y| < t(O) may give a zero of its sign. Where t(O) is at most C's
 smallest normal number this adds nothing: y is a value of C or its flushed
-zero already (Lemma 1's flushing case).
+zero already (Lemma 1's flushing case), unless the bound on y leaves out the
+root's rounding, whose flush R2 then takes (Lemma 3, The root's rounding).
 
 **R3, the normal answer.** It reads by R1, always as zero; it flushes a
 result in C where the exact value before the rounding is below C's smallest
@@ -154,6 +207,57 @@ An operation whose kernel takes each operand on its own can read an exact
 promoted operand by R1 directly, with t(A) as its threshold, and keep the
 radius for earlier results: `divide` does (`divide.md`), so its readings of
 an exact operand stay the two values, x and the zero of its sign.
+
+## Integers read in a floating-point format
+
+An integer array beside a floating-point operand (`multiply`, `add`,
+`subtract`, `divide`) gives a floating-point format, as PyTorch gives: the
+format of the floating-point arrays of shape () beside it (promoted as
+PyTorch promotes them), else, beside a floating-point scalar, float32. An
+integer input to gelu, silu, and softplus gives float32. Call that format F.
+PyTorch promotes no integer to a float8 format, so a float8 F raises
+TypeError. The reference is the operation at the integers themselves.
+PyTorch's kernels convert each integer n to F first, rounding to nearest
+even, to float16 and bfloat16 through float32, and compute on n'. An
+integer scalar in [-2**63, 2**64 - 1] beside floating-point operands of
+`multiply`, `add`, `subtract`, and `divide` that no binary format of at most
+64 bits holds exactly is read the same way, held exactly in int64 or uint64:
+PyTorch converts it to F, or to float32 beside float16 and bfloat16, before
+it computes. Beside complex operands it is the real part of a complex
+value, read the same way with F the parts' format, and so is an integer
+array of shape () where every operand of `multiply`, `add`, `subtract`, or
+`divide` has shape () and some are complex, and an integer array beside a
+complex operand of shape () or a complex scalar, which gives that operand's
+complex format, else complex64, as PyTorch gives (`multiply.md`, Wide
+integer scalars beside complex operands; `add.md`; `divide.md`, Integer
+operands).
+
+The model takes the operand as an input with the value n and the radius
+r = max |n' - n| over the direct conversion fl_F(n) and the one through
+float32, fl_F(fl_32(n)), and 0 where F holds n (every n of at most 2**p in
+magnitude, p F's precision; every n of int8, uint8, int16 and bool for
+float32). For |n| < 2**64, r is an integer of at most 2**(63 - p) + 2**39
+(half an ulp of F and half one of float32 below 2**64; 2**(63 - p) without
+the conversion through float32): below 2**56 for bfloat16 (p = 8), more bits
+than float64 holds exactly. The model holds r as a float64 rounded up (exact
+below 2**53), so the radius is never below r. So n' lies within the radius
+of n, and by Results as inputs the bound for that radius holds every output
+an implementation computes from n'. A nonzero integer never rounds to zero, and
+|n| < 2**64 is below the largest value of float32, float64 and bfloat16, so
+for those the conversion adds no flag. float16's largest value is 65504: an
+integer that converts past it becomes an infinity of its sign, and the model
+takes that infinity as a value the input may have been stored as (its flag),
+with the radius of the integers it holds. The normal answer computes on n',
+converted as PyTorch converts it. An earlier result's integers are exact
+(integer arithmetic is), so they have no radius of their own. The radius holds
+every value between n and n', which a correctly rounding conversion does not
+make; the bound is wider than n' alone gives by at most that step, and only
+where F does not hold n. Where `add` cannot fold a floating-point scalar into
+its coefficient (the coefficient would not fit a format of at most 64 bits,
+or the scalar is an earlier result), integers of at most 2**53 in magnitude
+are held exactly in float64 with the same radius, values, and flags; this
+changes no value the model reads. The activations' methods, PyTorch's
+formulas, run on n' itself, their range measured from the reference.
 
 ## Lemma 2: a sum in any order
 
@@ -896,7 +1000,12 @@ output
 
 which `finish.c`'s `final_bounds` rounds up to float64, from the exact
 differences: the tolerance. This is why it is snapped to representable
-outputs. Where X reaches past the value that rounds to M, an output may be
+outputs. The rounding to O is monotone, so every output also lies between
+the roundings of X's ends, and each end may instead be widened by Lemma 1's
+error at its own binade, taking the lowest (highest) over X as Lemma 1's One
+rounding at each end says (`final_bounds_each`): an X that spans many
+binades, as an exponential's range or a gradient's over a box, keeps its
+lower end so. Where X reaches past the value that rounds to M, an output may be
 what O encodes beyond M (`FloatFormat.encode` with the operation's
 `overflow`):
 
@@ -910,7 +1019,9 @@ what O encodes beyond M (`FloatFormat.encode` with the operation's
 With flush to zero, a value y of X with |y| < t(O) may also give a zero of
 its sign (Flush to zero between formats, R2): where t(O) is above C's
 smallest normal number and X holds such a y, X' is widened to hold 0
-(`final_bounds`, from the operation's compute format and its flush).
+(`final_bounds`, from the operation's compute format and its flush), and at
+C's own threshold where the final rounding is also a sum's root rounding (The
+root's rounding below).
 
 An infinity or NaN sets its flag (`may_be()`), and M joins the range.
 Infinities and NaN that reach the final rounding from earlier steps (Lemmas O
@@ -931,6 +1042,102 @@ finite outputs that can occur, and is empty when every value of X rounds past
 M. If no finite enclosure exists, the tolerance is infinite, the range holds
 every finite value and every flag is set.
 
+### The root's rounding
+
+A sum's bound (Lemma S, Lemma A, the running sums of `cumulative_sum.md`)
+holds the computed sum s', its last rounding included: the root's, the
+rounding of the value y that the last addition forms (or, for one term, of
+that term). Lemma 3 then rounds s' to O. Where that rounding and the root's
+are one, the bound counts it twice.
+
+**Statement.** Let the root round y to the compute format C, let the output
+be the rounded root rounded to O with no step between, and let O be C and
+`rounding` be to nearest (ties to even or away). Then the outputs are
+exactly the values fl_O(y), to nearest with either tie, over the values y
+can take, and with flush also a zero of y's sign where |y| < 2**emin of C.
+So Lemma 3 applied to an interval Y that holds every y, with its final
+rounding taking either tie and R2 at C's smallest normal number, bounds
+every output; Y is the sum's bound without the root's rounding (below).
+
+**Proof.** The root rounds y to C to nearest with either tie (The normal
+standard, Units: every accumulator rounding may take either). C is O, so
+fl_C(y) is a value of O, which a rounding to O to nearest leaves as it is:
+the output is fl_O(y) with the root's tie. An implementation that leaves the
+root's rounding out rounds y to O directly, with `rounding`'s tie: fl_O(y)
+again. With flush, the root may also give a zero of y's sign: where y is
+below 2**emin of C (ARM's test of the exact value), or where y rounded to C's
+precision is (x86's test), which by monotonicity holds only where |y| <
+2**emin as well. And where the root does not flush, the output's R2 acts on
+the rounded root, a value of C, at t(O), which is 2**emin of C or below it
+(Flush to zero between formats): a zero of its sign again, for a y below
+2**emin. So the outputs are the values fl_O(y), either tie, and with flush a
+zero of y's sign where |y| < 2**emin of C, every one of them an output of
+some correct implementation. Rounding to nearest with a given tie rule is
+monotone, so for Y = [lo, hi] every output lies between the lowest of lo's
+roundings by the two tie rules and the highest of hi's, and each of these is
+an output where y can take Y's end: Lemma 3 takes them as the finite range's
+ends, in place of Y widened by Lemma 1, with R2 at 2**emin of C (an end
+below it moving to 0), and at an end that reaches O's overflow threshold
+either tie's encoding sets its flag (`finish.c`'s `final_bounds_root`). []
+
+**The bounds without the root.** Let D be the most roundings on a term's
+path (Lemma S's additions; Lemma 2's D).
+
+- *Lemma S.* With n >= 2 terms the root is an internal node whose exact
+  value is s, and y = L' + R' adds its children's computed values. In Lemma
+  S's unrolling the root contributes its own r |v_root| + a' and one factor
+  (1 + r) to every path; y has neither, and below it every path has at most
+  D - 1 additions:
+
+      |y - s| <= Growth(D - 1) ( r (mass + sum over the other internal nodes |v_node|) + n a + moved + (n - 2) a' ).
+
+  The code takes N - 2 |s| in place of N (N = 2 (mass + sum |v_node|), The
+  normal bound; the root's |v_node| is |s|), Growth(D - 1), and n - 2
+  absolute parts a' (a for exact terms that A need not hold, Lemma U), and
+  with exact terms N less 2 mass as there (`sums.c`'s `lemma_s`). With one
+  term the only rounding is the term's own, the root: y is the term as it is
+  read, and |y - s| <= moved.
+- *Lemma A.* With n >= 2 the root is the last merge, and every term's path
+  passes through it, so below it each path has at most D - 1 roundings.
+  Lemma 2's unrolling over the root's two subtrees gives
+
+      |y - s| <= gamma(D - 1) mass + R eta (1 + gamma(D - 1)) + moved,
+
+  R as Lemma 2 counts it less the root, where it counts the root: with flush,
+  where every rounding counts (2n - 2 in place of 2n - 1, so that
+  (2 (D - 1) + 1) 2**emin (1 + gamma(D - 1)) holds for D = n, and n - 2 for
+  exact terms), and for exact terms that A need not hold, where every merge
+  does; without flush R counts only the roundings that take an exact term,
+  which the root need not be, and stays. The capped form has Growth(n - 1)
+  and n - 2 additions, each moving its value by at most r Theta_A + a'. Lemma O's overflow check and Lemma A's
+  sides are unchanged: they bound the rounded root, which is the output.
+- *The running sum* (`cumulative_sum.md`, index order). The j-th prefix's
+  last addition forms y_j = acc_(j-1) + x'_j, with x'_j the j-th element as C
+  reads it, so
+
+      |y_j - S_j| <= E_(j-1) + (half a unit at |x_j| where C does not hold the inputs) + (|x_j| for an element read as zero under flush, R1).
+
+  Its any-order bound is gamma(j - 2) mass_j: D = j - 1 before, now j - 2;
+  where C does not hold the inputs D = j before and j - 1 now, as each
+  element's own rounding stays. With flush it adds 2**emin (1 + gamma(D))
+  for each of the 2 D + 1 roundings it counted at the old D but the root,
+  and without it, where C does not hold the inputs, the elements' own
+  roundings to a subnormal value as before. The
+  running state E_j keeps the root's rounding: the next prefix adds to the
+  rounded value.
+
+**Where it applies.** The root's format must be O, the output must round to
+nearest, and no step may follow the root. In the product kernel
+(`product.c`'s `product_bounds_run`): the default model, normal and any
+order, and the named orders and given trees, where the accumulator format is
+O and there is no epilogue (gemm's alpha and beta c follow the product's
+root), no divisor (a mean's division follows it), and no tensor cores (their
+last steps have their own formats). Exact accumulation counts no root
+rounding, and the 16-slot algorithm's trees keep theirs. In the running sums (`running.c`), every prefix where
+C is O and `rounding` is to nearest. Softmax's and attention's sums are
+followed by an exponential or a division, so their bounds keep the root's
+rounding.
+
 ### A chain's range holds the reference
 
 An operation whose bounds are those of a chain of this library's operations on
@@ -948,6 +1155,27 @@ reference is 2228. The widening leaves the tolerance as it is, the
 reference's distance from itself being 0, and adds no flag but a non-finite
 reference's own. A named algorithm's bounds are its own computations' and are
 not widened.
+
+The reference is the exact value at the inputs' stored values. Where an
+input is an earlier result, a correct implementation's output is the exact
+value rounded once at whichever value of its box was stored, and a chain
+whose formula reads a stored rounded intermediate (the forward's result)
+need not reach those either. A backward g f'(x) whose f' is positive and
+monotone (exp, expm1), or even and largest at 0 (tanh, sigmoid), joins them
+too: it is linear in g and monotone in x on each side of 0, so over the
+boxes of g and x its least and greatest values are at their ends, and at
+x = 0 where x's box holds it inside. The rounding is monotone, so each
+output lies between the references at those corners, each the exact value
+rounded once; where one corner's overflows beside a finite one, the finite
+values between reach the format's largest value (A step at the corners of
+its inputs' ranges, Past an overflow). An input whose flags name
+infinities also takes each of them as a corner, the exact value there
+by IEEE 754's rules (with 0 for the other input where its box holds 0
+inside), and no reach past the overflow from it, as no value lies between;
+one whose flags name NaN gives NaN there, which the chain's bounds flag, and
+its finite range the corners above. An input with the flag ANY, or with NaN
+as its only value, adds its centre's reference, the operation's own
+(`functions.py`'s `_exact_over_boxes`).
 
 ### A finite part next to a non-finite input
 
@@ -974,6 +1202,144 @@ not know which orders the standard allows. For example, the float32 sum of
 [M, M, -M] (M the largest finite value) gets the +inf flag, although every
 allowed order gives M: the only order that overflows adds M + M first, which
 both standards exclude.
+
+### A library value over a positive range
+
+A library value within c units in the last place at precision p (no exponent
+limit) of an exact value v that lies in [lo, hi], 0 <= lo, lies in [lo', hi']
+with, ulp taken in each end's own binade,
+
+    hi' = hi + c ulp(hi),
+    lo' = lo - c ulp(lo), or P (1 - c 2**(1 - p)) if lower, where hi reaches the
+          power of two P above lo.
+
+*Proof.* v + c ulp(v) rises with v (ulp is nondecreasing), so its largest
+value is at hi. Within a binade, v - c ulp(v) rises with v; at a power of two P
+it drops to P - c ulp(P) = P (1 - c 2**(1 - p)), which rises with P while
+c <= 2**(p - 1). So over [lo, hi] its lowest value is at lo or at the power of
+two above lo, where hi reaches it. []
+
+For c > 2**(p - 1) the drop goes below 0, and c units of the larger end's
+binade bound both ends instead. A value rounded to nearest with no exponent
+limit from one in [lo, hi], 0 < lo, lies within half a unit of lo's binade below
+lo and half a unit of hi's above hi: the rounding is monotone, and moves each
+end by at most half a unit of its own binade. Either way the ends are then
+narrowed to the values of precision p (Lemma 1). This is `widen_positive_ulps`
+and `widen_rounded` (`elementary.c`); a range that holds a power of two keeps
+each end's own unit, so a wide range stays as tight as its ends.
+
+**In a format's range** (`elementary.c`'s `library_end`), ulp_C(v) =
+2**(max(top(v), emin) - (p - 1)) is constant below 2**emin, so v - c ulp_C(v)
+drops only at the powers of two above 2**emin, and the same argument holds
+for every c: the drops P (1 - c 2**(1 - p)) rise with P for c <= 2**(p - 1)
+and fall for a larger c, so the lowest value over [lo, hi] is lo's, the
+first drop's (the power of two above lo), or the last one's (the largest
+power of two at most hi), whichever of those [lo, hi] holds. Below 0, v -
+c ulp_C(|v|) rises with v, so for lo <= 0 the negative values' lowest is
+lo's, and the values from 0 up are at least -c ulp_C(0) >= lo - c ulp_C(|lo|)
+and their drops; the highest of v + c ulp_C(|v|) is the same rule on -hi and
+-lo, negated. Each candidate is the value at a point of [lo, hi], so their
+least is the lowest itself. With flush, a lowest value that is positive and
+below 2**emin is 0: a value or a library value there may be a zero.
+
+### A step at the corners of its inputs' ranges
+
+Let a chain's step take values u_1, ..., u_k, each in a finite range
+[a_i, b_i]: an earlier step's value in its finite range (each value stored
+is an output of that step), or the method's input, an earlier result, from
+the least to the greatest value of its format within its radius of its
+midpoint. Let the step be, for every choice the model allows it (each
+rounding with either tie, made or left out where the model leaves it out,
+each flush) and with its other operands fixed, a monotone function of each
+u_i: fl(1 + e), x / s and 1 / s for s > 0, fl(-x), fl(-q / 2), and a
+product u_1 u_2 are, each one rounding (a library function's values are not:
+their lowest drops at each power of two). Then over the box it takes only
+values between its values at the box's corners, each u_i at a_i or b_i,
+since moving one input at a time to the end its direction favours never
+decreases (or never increases) the value. So the step's range is the hull
+of its bounds at the corners, each corner's values exact inputs
+(`activation.py`'s `_at_ends`).
+Each corner's rounding is then at its own binade, where an interval of the
+inputs would take Lemma 1 at its largest magnitude for both ends, and no
+value outside the ranges enters, where an input's radius around its midpoint
+would add one. The square u u of one input is monotone on each side of 0 and
+takes 0 as a further corner where [a, b] holds it. A stored input that a
+flush reads as zero (R1) is covered: the function at 0 lies between its
+values at the ends where [a, b] holds 0, and otherwise the end nearest 0 is
+below the flush threshold too, and its corner is read as zero as well.
+
+An input whose flags name infinities or NaN, and not ANY (a forward that
+may overflow, a grad that may be infinite, a square root over a box reaching
+below 0), takes its finite range and those special values, and nothing
+else: each infinity is one more corner, an exact input, where the
+step's value follows IEEE 754 (an infinity times a value above 0, or plus
+a finite value, is that infinity). An infinity times 0 is NaN, so
+where another input's range holds 0 inside, 0 is a further coordinate of the
+corners with that infinity. No value lies between the infinity and the
+finite range, so those corners add their outputs and flags and no reach past
+the overflow (below). NaN is no corner: every step here gives NaN where an
+input is NaN, so a NaN an input's flags name adds NaN to the output's flags,
+and the finite range gives the finite corners as before. Where an input has
+no finite range its infinities are its only values, and with none of those
+either it is NaN alone, and so is the output. With an input that may be
+anything (its bounds' flag ANY) the step's own bounds apply instead.
+
+**Past an overflow.** An output between two corners' lies between them in
+value, but a corner whose value overflows has no finite output, so the hull
+of the corners' finite ranges does not hold the finite values next to it.
+Where +inf is among the corners' outputs beside a finite output or -inf,
+some point of the box has a value from that finite one up to the format's
+largest value L, which rounds to L or below: the finite range reaches L, and
++inf stays among the flags. Likewise -inf beside a finite output or +inf
+takes the range down to -L. In a format without infinity an overflow gives
+NaN, of either sign, and the range then reaches both -L and L
+(`activation.py`'s `_past_overflow`).
+
+Only the corners that can hold an end are evaluated. The square's corner at
+0 gives exactly 0. A product q x with q at least 0 is least at (a_q, a_x)
+for a_x > 0 and at (b_q, a_x) otherwise, and greatest at (b_q, b_x) for
+b_x > 0 and at (a_q, b_x) otherwise. The rounding is monotone, so the other
+corners' outputs lie between those two corners' outputs, and an overflow at
+another corner overflows at one of the two as well; with the range taken
+past an overflow as above, the two give the same bounds as all four. At
+exact operands, the compute format the output's and no flush, a product's
+outputs are its roundings to nearest with either tie (Lemma F, one term),
+found directly (`module.c`'s `product_ends`).
+
+### A step on a value's finite range
+
+A step that takes a chain's value I as an earlier result reads any value
+within I's tolerance of its reference, which may reach far past I's finite
+range on one side where the reference lies near one end. Every value the
+step may read is also within the range, so the step's outputs lie in the
+bounds the step gives on an earlier result holding that range (stored near
+the range's midpoint, rounded toward the end of larger magnitude, with a
+radius reaching both ends, rounded up, so that the end nearer 0 stays where
+it is), and in the step's bounds on I itself: in both, so the range is the
+larger low end to the smaller high end, and the flags those both give
+(`activation.py`'s `_ranged`). Where I has a flag, the step's bounds on I
+apply. The step's bounds on the held range are measured from the step's own
+reference where their ends and flags do not depend on which reference
+measures them: for exp of a value at most 0 both references are finite, and
+a finite reference sets only the tolerance (Lemma 3).
+
+### A chain past an infinite intermediate
+
+An earlier result that may be infinite bounds nothing in the operations that
+take it (its stored value has no radius), though IEEE rules define a chain past
+an infinity: x / inf = 0, exp(-inf) = 0, tanh(inf) = 1. A named method whose
+chain passes an intermediate I that can overflow takes its bounds per element by
+how I may be infinite, read from I's bounds (`infinite_split`): where I cannot
+be infinite, or may be NaN or either infinity, the chain's own (with no bound
+in the second case); where it can only be +inf (or only -inf), the chain
+written from that infinity by IEEE rules up to its first value that is finite
+or NaN (the tanh form's gradient past its square's overflow: 0 times inf),
+whose bounds are an operation's on such operands; where it may be finite or
+infinite, the hull of those and of the chain on an earlier result holding I's
+finite range (the value nearest its midpoint, with a radius reaching both ends,
+rounded up). Every
+value I may take falls in one of these cases, so the range holds every output
+the chain can give (`activation.py`, `_overflowed`).
 
 ## The exact output
 
@@ -1762,6 +2128,598 @@ and up for an upper one, to w bits.
 Past the saturation point, a = 2**21 and beyond, the kernel does not call
 this lemma (`exp.md`, Far outside the format; `expm1.md`).
 
+### Lemma D: erf and erfc
+
+For p >= 3, `sqrt_pi_bounds(p)` (`special.c`) returns dyadics
+lo <= sqrt(pi) <= hi with hi - lo <= 2**(4 - p) lo, and for a dyadic x > 0,
+`erf_series(x, p)` (x < 7) and `erfc_fraction(x, p)` (7 <= x, x**2 < 2**21)
+return lo < erf(x) < hi and lo < erfc(x) < hi with
+hi - lo <= 2**(8 - p) lo. Every operation below is rounded down for a lower
+bound and up for an upper one; w = p + 16 is the working precision.
+
+**Every enclosure here is strict**: the value lies strictly inside it, so
+the kernel's one unit interval (Transcendental values, Finding r) holds the
+value strictly inside without any appeal to transcendence. sqrt(pi) and
+e**(-x x) (x != 0) are irrational, so no dyadic end equals them; the
+series' lower sum leaves out a positive tail and its upper sum adds more
+than the tail (below); the continued fraction's value lies strictly between
+two consecutive convergents; and products, quotients, and sums of strict
+positive bounds, rounded outward, stay strict.
+
+1. **sqrt(pi).** Lemma M at p + 4 bits gives P_lo <= pi <= P_hi, and lo and
+   hi are the square roots of P_lo and P_hi rounded down and up to p + 4
+   bits (`dyad_sqrt`, by the integer square root, as in Lemma R). Each
+   rounding moves an end by at most 2**(-p - 3) of it, and
+   sqrt(P_hi) / sqrt(P_lo) <= 1 + 2**(3 - p), so hi - lo <= 2**(4 - p) lo.
+2. **The series, 0 < x < 7.** erf(x) = (2 / sqrt(pi)) e**(-x x) S with
+   S = sum over k >= 0 of t_k, t_0 = x and t_k = t_(k - 1) 2 x**2 / (2k + 1):
+   the product of erf's Maclaurin series with e**(x x), whose terms are all
+   positive. The ratio 2 x**2 / (2k + 1) falls with k and is at most 1/2 from
+   2k + 1 >= 4 x**2. In fixed point with F = w + 32 + max(0, -top(x))
+   fractional bits (so that x 2**F >= 2**(w + 31)),
+   L_0 = floor(x 2**F), U_0 = ceil(x 2**F), and L_k = floor(L_(k - 1) R_k),
+   U_k = ceil(U_(k - 1) R_k) with R_k = 2 x**2 / (2k + 1) exact: by
+   induction L_k <= 2**F t_k <= U_k (the terms are positive). Let n be the
+   first index with 2n + 3 >= 4 x**2 and U_n <= 2**-(p + 6) of the lower
+   sum so far, sum over k <= n of L_k (at most 2**F S). Every term
+   after t_n is at most half the one before, so their sum is below t_n
+   (a convergent series of positive terms, each at most half the one before
+   and not every one equal to half), and
+
+       sum over k <= n of L_k <= 2**F S <= sum over k <= n of U_k + U_n.
+
+   With E_lo <= e**(-x x) <= E_hi from Lemma X at w bits and step 1's
+   sqrt(pi) at w bits, lo = 2 S_lo E_lo / sqrt(pi)_hi and
+   hi = 2 S_hi E_hi / sqrt(pi)_lo, S's ends times 2**-F.
+3. **The continued fraction, x >= 7.** Laplace's continued fraction
+
+       sqrt(pi) e**(x x) erfc(x) = K = 1 / (x + (1/2) / (x + 1 / (x + (3/2) / (x + 2 / (x + ...)))))
+
+   has partial numerators a_1 = 1, a_k = (k - 1) / 2 for k >= 2, and
+   partial denominators x; it converges for x > 0, and as every partial
+   numerator and denominator is positive, its value lies between any two
+   consecutive convergents (the even ones increase to it and the odd ones
+   decrease to it; Cuyt et al., Handbook of Continued Fractions for Special
+   Functions, 13.2.20 and Theorem 3.12). The convergents K_n = A_n / B_n,
+   from A_(-1) = 1, A_0 = 0, B_(-1) = 0, B_0 = 1 and
+   A_k = x A_(k - 1) + a_k A_(k - 2) (and B alike), are exact rationals.
+   With n the first index from 2 with |K_n - K_(n - 1)| <= 2**-(p + 6) K_n,
+   K lies between K_(n - 1) and K_n, and lo = E_lo K_lo / sqrt(pi)_hi,
+   hi = E_hi K_hi / sqrt(pi)_lo, K's ends rounded outward to w bits.
+4. **erf and erfc of any x.** erf(0) = 0 and erfc(0) = 1 exactly; erf is
+   odd and erfc(-x) = 2 - erfc(x). For 0 < x < 7, erfc(x) = 1 - erf(x) with
+   step 2 at w + 80 bits (its width 2**(4 - w - 80)): erfc(x) > erfc(7) >
+   2**-75, so the subtraction keeps the relative width within 2**(8 - p).
+   For x >= 7, erf(x) = 1 - erfc(x) with step 3: erfc(x) < 2**-74, so
+   erf(x) > 1/2 and the difference's ends keep their width. For x < 0, erfc(x) = 1 + erf(|x|),
+   in (1, 2).
+5. **Past the format.** For x**2 >= 2**21, e**(-x x) is below
+   2**-EXACT_LIMIT (Lemma X's saturation point, `exp.md`), so erfc(x) is
+   below every format and every factor a format holds, and erf(x) is within
+   that of 1: the kernel takes one point beyond every format for erfc's
+   magnitude, and for erf the two numbers next to 1 at the precision asked
+   for, as it does for tanh (`elementary.c`, `logistic_ends`).
+
+*Proof.* Each step bounds its value from its side: step 1 by Lemma R's
+argument; step 2 by the positivity of the terms, the induction on floors and
+ceilings, and the geometric bound on the tail; step 3 by the bracketing of
+the convergents; and every product and quotient of positive bounds, rounded
+outward, by monotonicity.
+
+For the width of step 2, in units of 2**-F: with e_k the distance of L_k
+(or U_k) from 2**F t_k, e_0 <= 1 and e_k <= e_(k - 1) R_k + 1, so
+e_k <= sum over j <= k of t_k / t_j <= (k + 1) max(1, t_k / t_0): the
+terms rise from t_0 while R_k > 1 and then fall, so t_j >= t_0 for every j
+up to the largest term, and t_k <= t_j for j past it. The two sums differ
+by at most 2 (n + 1)**2 max(1, S / t_0) units plus U_n, which is at most
+2 (n + 1)**2 2**-(w + 31) S 2**F, as L_0 = floor(t_0 2**F) >= 2**(w + 31).
+The number of terms is bounded: as x < 7, 4 x**2 < 196, so from k = 98 on
+each term is at most half the one before, U_(98 + j) <= 2**-j U_98 + 2
+with U_98 at most about S 2**F, and the stopping test holds by
+j = p + 8: n <= p + 106. With the tail and U_n each at most
+2**-(p + 6) S 2**F,
+S_hi - S_lo <= (2 (p + 107)**2 2**-(w + 31) + 2**-(p + 5)) S
+<= 2**-(p + 4) S for every p up to the cap ((p + 107)**2 < 2**29 there). E and sqrt(pi) contribute Lemma X's 2**(3 - w)
+and step 1's 2**(4 - w), and the four outward roundings at w bits
+2**(3 - w): hi - lo <= 2**(4 - p) lo. For step 3, K's two convergents are
+within 2**-(p + 6) K of each other and the roundings add 2**(1 - w), and
+the same factors give hi - lo <= 2**(4 - p) lo. Step 4's subtraction for
+0 < x < 7 scales step 2's relative width 2**(4 - w - 80) by at most 2**75,
+within 2**(4 - p). []
+
+The continued fraction needs about (p ln 2 / (2 x))**2 / 2 terms, and its
+exact convergents grow with each one, so its cost rises fast as x falls;
+from 7 it takes about 26 terms at the first precision (p about 146), where
+the series below 7 takes at most p + 106. The cap (2**14 bits) bounds both.
+
+### Lemma G: log Gamma
+
+For a dyadic x > 0 and p >= 3, `lgamma_bounds(x, p)` (`special.c`) returns
+dyadics lo < log Gamma(x) < hi with hi - lo <= 2**(6 - p) (1 + |y log y|),
+y as below: an absolute width, which the kernel's refinement turns into the
+relative precision it needs (`Transcendental values`, Finding r; near
+log Gamma's zeros it doubles p until the enclosure has a sign).
+
+1. **The shift.** With q = p + 16 and m the least integer >= 0 with
+   y = x + m >= max(10, floor(q / 3)), log Gamma(x) = log Gamma(y) - log P with
+   P = x (x + 1) ... (x + m - 1), an exact dyadic (P = 1 for m = 0), since
+   Gamma(t + 1) = t Gamma(t).
+2. **Stirling's series.** For real y > 0 and N >= 1,
+
+       log Gamma(y) = (y - 1/2) log y - y + (1/2) log(2 pi)
+                      + sum over k = 1 .. N of B_2k / (2k (2k - 1) y**(2k - 1)) + R_N,
+
+   and R_N has the sign of the next term T_(N+1) = B_(2N+2) /
+   ((2N + 2)(2N + 1) y**(2N + 1)) and |R_N| < |T_(N+1)| (the series envelops
+   log Gamma on y > 0; Whittaker and Watson, 12.33, Olver, Asymptotics and
+   Special Functions, 8.4). The Bernoulli numbers come from the tangent
+   numbers T_k, integers (Brent and Harvey's recurrence, 2011):
+   B_2k = (-1)**(k - 1) 2k T_k / (2**2k (2**2k - 1)), so each term is an
+   integer over an integer times a power of y, enclosed by outward-rounded
+   products and quotients at p + 32 bits, and the sum S through N by
+   outward-rounded additions. N is the first whose next term's enclosure
+   is at most 2**-(p + 8) in magnitude (the least N with
+   |T_(N+1)| <= 2**-(p + 8), or one more):
+   as |B_2k| < 4 (2k)! / (2 pi)**(2k), the terms fall while 2k < 2 pi y, so
+   with y >= q / 3 the bound is reached before they rise again. The value
+   lies strictly between S and S + T_(N+1); with S in [s_0, s_1] and
+   T_(N+1) in its interval, the bracket is [s_0, s_1] widened on the next
+   term's side by that term's interval, and it holds the value strictly
+   (each end is at or beyond S or S + T_(N+1), which the value is strictly
+   inside).
+3. **The logarithms.** log y and log P by Lemma Y, log(2 pi) as ln 2 (Lemma
+   Q) plus log pi (Lemma Y at pi's two ends, Lemma M), each at q bits and
+   rounded outward; products and sums of the pieces rounded outward. All are
+   strict (logarithms of dyadics other than 1 and of pi are irrational; the
+   series' bracket is strict).
+4. **Width.** Each logarithm is within 2**(2 - q) of itself relative, times
+   at most y + 1 or m + 1 for its factor; the series' bracket is 2**-(p + 8)
+   wide; so hi - lo <= 2**(6 - p) (1 + |y log y|) for the q chosen.
+
+5. **log Gamma*.** `lgamma_star_bounds(x, p)` returns
+   lo < log Gamma*(x) < hi, Gamma*(x) = Gamma(x) e**x x**(1/2 - x) /
+   sqrt(2 pi), for a dyadic x > 0: where step 1 needs no shift (m = 0),
+   log Gamma*(x) is step 2's sum and remainder alone, without the terms
+   (x - 1/2) log x - x + (1/2) log(2 pi), so its bracket, 2**-(p + 8) wide,
+   is computed with no large terms to cancel; elsewhere it is
+   log Gamma(x) less those terms, each at p + 24 + 2 max(0, top(x)) bits.
+
+For x < 0 not an integer, Gamma's reflection gives
+log |Gamma(x)| = log pi - log |sin(pi f)| - log Gamma(1 - x) with f = x -
+round(x) (exact, |f| <= 1/2, f != 0). The box pi f, from pi's enclosure
+(Lemma M) times f at q bits plus f's leading zeros plus 8, goes to
+`cos_sin_range` (Lemma Z over an interval); |pi f| <= pi / 2 and f != 0,
+so sin keeps f's sign, and the extra bits keep the box's sin from 0 (a box
+that still reached it would report the element undecided). log |sin| at the box's ends, log pi at pi's, and
+log Gamma(1 - x) by steps 1 to 3.
+
+### Lemma H: psi and its derivatives
+
+For an integer n >= 0, a dyadic x > 0, and p >= 3, `psi_bounds(n, x, p)`
+returns lo < psi_n(x) < hi, psi_0 = digamma and psi_n its n-th derivative
+(polygamma(n, x)), with hi - lo <= 2**(6 - p) (1 + |psi_n(y)| + R),
+R = n! sum over the shift of 1 / |x + k|**(n + 1) (the shift's own size;
+in step 5, n! times the kept terms' magnitudes).
+
+1. **The shift.** psi_n(t + 1) = psi_n(t) + (-1)**n n! / t**(n + 1), so
+   with y = x + m, m the least integer >= 0 with
+   y >= max(10, floor(q / 3), n + 10) (Lemma G's target, and n + 10 so that the
+   series' terms fall from the first for any n), psi_n(x) = psi_n(y) -
+   (-1)**n n! sum over k = 0 .. m - 1 of 1 / (x + k)**(n + 1), enclosed
+   as in step 2. The recurrence holds off the poles, so for n >= 16 and
+   x < 0 not an integer, where step 5 is not taken, the shift is taken from
+   x itself in place of step 3's reflection (whose polynomial costs about
+   n**2 steps on numbers of about n log n bits) where it is cheaper: for an odd n with
+   -x <= n**2 / 4, whose terms are all positive, and for an even n with
+   K = floor(-x) <= n / 4 and (n + 1) bits(2K + 3) <= 8192, whose terms on
+   the two sides of 0 cancel to about (n + 1) log2(2K + 3) bits at a
+   half-integer x. For -1 < x < 0, outside step 4 and where step 5 is not
+   taken, the shift is taken from x itself too: its first step,
+   psi_n(x) = psi_n(1 + x) + (-1)**(n + 1) n! / x**(n + 1), carries the
+   term that dominates near 0, and at x = -2**-k that term is an exact
+   dyadic, a point of every coarser rounding grid, which the shift's sum
+   keeps exactly where step 3's cot(pi f) would lose it. A term with
+   x + k < 0 is 1 / |x + k|**(n + 1) with the sign (-1)**(n + 1).
+2. **The asymptotic series.** For real y > 0,
+
+       psi_0(y) = log y - 1 / (2 y) - sum over k = 1 .. N of B_2k / (2k y**(2k)) + R_N,
+       psi_n(y) = (-1)**(n + 1) [ (n - 1)! / y**n + n! / (2 y**(n + 1))
+                  + sum over k = 1 .. N of B_2k (2k + n - 1)! / ((2k)! y**(2k + n)) ] + R_N   (n >= 1),
+
+   Euler and Maclaurin's formula for (-1)**(n + 1) n! zeta(n + 1, y) and for
+   psi_0, whose remainder after N terms has the sign of the next term and
+   is smaller in magnitude (the series envelops psi_n on y > 0, as
+   Stirling's does: Olver, 8.4; DLMF 5.15.8 and 5.15.9). N is the least
+   with |T_(N+1)| <= 2**-(p + 8) s, s = 1 for n = 0 and (n - 1)! / y**n,
+   psi_n(y)'s leading term, for n >= 1; the terms, the sum, and the bracket
+   are enclosed as in Lemma G (the coefficient B_2k (2k + n - 1)! / (2k)!
+   is (-1)**(k - 1) T_k Q_k / (2**2k (2**2k - 1)), with
+   Q_k = 2k (2k + 1) ... (2k + n - 1) an integer), and the shift's sum by
+   outward-rounded reciprocals of (x + k)**(n + 1) times n!; log y
+   (n = 0) by Lemma Y. The terms' ratio is about (2k + n)**2 / (2 pi y)**2,
+   so with y >= n + 10 they fall while 2k + n < 2 pi y, and with
+   y >= q / 3 they reach the bound before they rise (the kernel stops with
+   an internal error if they rose first).
+3. **The reflection**, for x < 0 not an integer: psi_n(1 - x) +
+   (-1)**(n+1) psi_n(x) = (-1)**n pi d**n/dx**n cot(pi x), that is
+
+       psi_n(x) = (-1)**n psi_n(1 - x) - pi**(n + 1) P_n(cot(pi f)),
+
+   with f = x - round(x) as in Lemma G (cot has period 1) and P_n the
+   polynomial with d**n/dz**n cot z = P_n(cot z): P_0(c) = c and
+   P_(n+1)(c) = -(1 + c**2) P_n'(c), integer coefficients. cot(pi f) =
+   cos / sin over the box of Lemma G's reflection (the hull of the four
+   quotients of the cos and sin boxes), at w = p + 16 + 8 n bits; the
+   polynomial is evaluated by Horner's rule in interval arithmetic over
+   cot's box, times pi**(n+1)'s box, each operation rounded outward.
+4. **Half-integers, an even n.** At x = -K - 1/2 (K >= 0 an integer),
+   psi_n(x) = psi_n(1 - x) = psi_n(K + 3/2), enclosed by steps 1 and 2:
+   with x = h + s, h a half-integer, cot(pi x) = -tan(pi s) is odd in s, so
+   its derivatives of even order vanish at s = 0, and step 3's identity
+   leaves psi_n(1 - x) - psi_n(x) = 0. (In step 5's sum the terms at
+   -(j + 1/2) and j + 1/2, j = 0 .. K, cancel exactly, n + 1 being odd.)
+   This comes before step 5, whose sum cancels there to about
+   (n + 1) log2(2K + 3) bits.
+5. **The partial fractions, n >= 16, x < 0 not an integer.**
+   psi_n(x) = (-1)**(n + 1) n! sum over k >= 0 of 1 / (x + k)**(n + 1)
+   (DLMF 5.15.1; it converges for n >= 1 off the poles). With K = floor(-x),
+   u = x + K + 1 and v = 1 - u in (0, 1), the terms are 1 / (u + j)**(n + 1)
+   for j >= 0 and (-1)**(n + 1) / (v + j)**(n + 1) for j = 0 .. K. With
+   t = max(1, ceil((p + 8) / n)) and T = 2**t, where t <= 10 (at most about
+   2**11 terms; otherwise steps 1 and 3), the terms of base at most T are
+   summed, each by outward-rounded reciprocals of the base's power, its
+   products rounded outward, into [A_lo, A_hi]. Each side's rest, terms
+   of bases b_0 + i (i >= 0) with b_0 > T, lies strictly between 0 and
+   b_0**-(n + 1) + the integral of s**-(n + 1) over s >= b_0, below
+   B = T**-(n + 1) + T**-n / n, as the terms fall strictly. So the sum lies
+   strictly in (A_lo, A_hi + 2B) for an odd n, both rests positive, and in
+   (A_lo - B, A_hi + B) for an even n, the v side's rest negative; then
+   times n!, exact, with the sign (-1)**(n + 1). The leading term is at
+   least 2**(n + 1), as min(u, v) <= 1/2, and n t >= p + 8 puts 2B below
+   2**-(p + 8 + n) times it, so the width is as stated.
+6. **Poles and limits** are the operations' special values, not this
+   lemma's.
+
+*Proof of Lemmas G and H.* The identities are Gamma's recurrence and
+reflection, their logarithmic derivatives, and the enveloping property of
+Stirling's series and of psi_n's asymptotic series for real positive
+arguments (each remainder is a positive multiple, at most 1, of the first
+omitted term; Olver, Asymptotics and Special Functions, chapter 8, 4).
+The tangent numbers are made afresh in each call (an integer recurrence,
+cheap beside the series, and no table shared between worker threads).
+Every bound is taken from its side: the series' bracket, Lemmas Y, Q, M,
+and Z's enclosures, and outward rounding; every enclosure is strict:
+each total adds closed enclosures to at least one strict piece (the series'
+bracket for x > 0, and log Gamma(1 - x) or psi_n(1 - x), so bracketed, in
+a reflection, and the rests' strict bounds in the partial fractions), and a
+sum with one strictly enclosed term is strictly enclosed. The
+widths add as stated: each piece is computed at q = p + 16 bits and the
+pieces' magnitudes are those in the bounds. []
+
+### Lemma I: the regularized incomplete gamma functions
+
+For finite dyadic a and x with x != 0, a not an integer <= 0, and a an
+integer >= 1 where x < 0, and p >= 3, `igamma_bounds(q, a, x, p)`
+(`igamma.c`) returns lo < v < hi for v = P(a, x) (q = 0) or
+Q(a, x) = 1 - P(a, x) (q = 1), or reports |v| beyond 2**LIMIT or below
+2**-LIMIT with v's sign. P(a, x) = x**a e**(-x) sum over k >= 0 of
+x**k / Gamma(a + k + 1) (DLMF 8.7.1; x**-a P is entire in a and x, so P is
+real for every a when x > 0 and for an integer a when x < 0). Intervals are
+rounded outward at w = p + 72 + 2 top(|a|) + top(|x|) bits (room for the
+logarithms' magnitudes and up to 2**22 terms); log Gamma by Lemma G, logs by
+Lemma Y, exponentials by Lemma X. Every step counts terms, head terms, and
+recurrence steps against the work cap of 2**22 (the plan's Choice 5), and
+no finite element reaches it: steps 1 and 2 (a > 0) hand an element to
+step 6 where Temme's expansion costs less than their own work, estimated
+before any (`temme_cost`), and wherever they would pass the cap; steps 3
+and 4 decide by their far bounds every element that would pass it (shown
+in each). The count stays as a guard: past it an element would raise
+`ReferenceUnavailableError`.
+
+1. **Q by the continued fraction, x >= max(49, a + 1).** Legendre's
+   fraction (DLMF 8.9.2) gives, for 0 < b < 1 and x > 0,
+   Gamma(b, x) = e**(-x) x**b K with
+   K = 1 / (x + (1 - b) / (1 + 1 / (x + (2 - b) / (1 + 2 / (x + ...))))):
+   partial numerators 1, 1 - b, 1, 2 - b, 2, ..., denominators x, 1, x, 1,
+   ..., all positive, so K lies strictly between consecutive convergents,
+   which are exact (as Laplace's in Lemma D, 3), and the fraction is
+   stopped once |K_n - K_(n-1)| <= 2**-(p + 6) K_n. With
+   Gamma(c, x) = e**(-x) x**c R(c): b = a for a < 1 (any negative
+   non-integer a too, whose numerators k - a are positive), R(b) = K; for
+   a >= 1, b = a - ceil(a) + 1 in (0, 1], R(1) = 1 / x (Gamma(1, x) =
+   e**(-x)), and R(c + 1) = (c R(c) + 1) / x from Gamma(c + 1, x) =
+   c Gamma(c, x) + x**c e**(-x): positive terms, so the relative width grows
+   only by the roundings, a - b steps. For every a > 1 the bounds
+   x**(a - 1) e**(-x) <= Gamma(a, x) <= x**a e**(-x) / (x - a + 1)
+   (DLMF 8.10.1, x > a - 1; strict for a > 1) come first, and decide Q
+   below 2**-LIMIT (P within it of 1). Otherwise, from a = 2**22 the steps
+   pass the work cap, and step 6 takes the element at once; from a = 2**16
+   they are weighed before any work against step 6's cost T in series
+   terms, IG_TEMME_BASE + IG_TEMME_SQUARE N**2 for its N terms (step 6), a
+   step counting as half a term, and step 6 takes the element where
+   a > 2 T; and where the steps and the fraction's terms together pass the
+   cap (counted before the recurrence runs), step 6 takes the element.
+   For a < 0 the fraction converges in few terms however large |a| is: its
+   even part has partial numerators k (k - a) over denominators
+   x + 2k + 1 - a, ratios about k / |a|.
+   Then
+   Q = sign(Gamma(a)) exp(a log x - x - log |Gamma(a)|) R(a), at any
+   magnitude (no 1 - P; step 5 decides the far ones), and P = 1 - Q. Q's size is what needs this: Q far
+   below the output's range (Q(1, 20000) is about 2**-28,800) is stored to
+   full relative precision, which 1 - P cannot reach within the cap. The
+   fraction converges quickly from 49 (tens of terms at the first
+   precision).
+2. **P by the series, a > 0, x > 0, elsewhere.** P = e**L S,
+   L = a log x - x - log Gamma(a + 1), S = sum t_k, t_0 = 1,
+   t_k = t_(k-1) x / (a + k): positive terms, which fall once a + k > x.
+   Summed through the first k with a + k + 1 > x and
+   t_k r / (1 - r) <= 2**-(p + 6) S_k, r = x / (a + k + 1); every later
+   ratio is smaller, so the tail lies strictly between 0 and t_k r / (1 - r),
+   and S strictly in [S_k, S_k + t_k r / (1 - r)]. Q = 1 - P.
+   For x < a + 1 and a >= 2**16, before any term, the series' terms are
+   estimated as k = sqrt(d**2 + 2 x (p + 6) log 2) - d, d = a - x (t_k is
+   about e**(-(k d + k**2 / 2) / x)), and step 6 takes the element where
+   k exceeds its cost T, compared exactly as x (p + 6) 45/32 > T (T + 2 d)
+   (45/64 > log 2). For x < a + 1 every ratio is at most x / (a + 1), so
+   1 < S < (a + 1) / (a + 1 - x), and log P lies strictly in
+   [L, L + log((a + 1) / (a + 1 - x))]: where that lies below -IG_FAR, P is
+   decided below 2**-LIMIT (step 5) before any term. The cap is then
+   checked before the first term, for the series at any c > -1 with
+   x < c + 1 (step 3's tail too): every ratio x / (c + k) is below 1, so the
+   largest term is t_0 = 1 and S_k <= k + 1. With N the terms the cap
+   leaves, for k <= N, t_k >= t_N >= e**(-(N (c - x) + N (N + 1) / 2) / x)
+   (log u <= u - 1 at u = (c + j) / x) and r / (1 - r) =
+   x / (c + k + 1 - x) >= x / (c + N + 1 - x), so the test, which needs the
+   exact t_k r / (1 - r) <= 2**-(p + 6) S_k (its interval form is stricter),
+   fails at every k <= N when
+   N (c - x + (N + 1) / 2) / x < log(x / (c + N + 1 - x)) + (p + 6) log 2 -
+   log(N + 1). The kernel checks this with 11/16 < log 2 and
+   log(N + 1) < 16, its roundings directed so that any precision is safe,
+   and where it holds, for c = a, step 6 takes the element before any term.
+   Ahead of the series it is made from x = 2**29 on, as below that its left
+   side exceeds 16383 and its right side stays below 11300 up to the
+   precision cap; the series makes it again at every x. Where the series
+   reaches the cap anyway, step 6 takes the element during it; in step 3's
+   tail the element raises. As the check only gets stricter as p grows, no
+   refinement would have passed. For x >= c + 1 the series runs only for
+   x < 49 (step 1 takes the rest), where it takes few terms. Q's
+   cancellation is absolute: Q is small here only for tiny a (Q is about
+   a E_1(x)), and the kernel's refinement doubles p until Q's rounding is
+   decided.
+3. **a < 0 not an integer, x > 0, x < 49.** First the bounds: for a < 1,
+   t**(a - 1) falls and is at least x**(a - 1) e**((a - 1)(t - x) / x) on
+   t >= x, so x**a e**(-x) / (x + 1 - a) <= Gamma(a, x) <= x**(a - 1)
+   e**(-x), and Q = Gamma(a, x) / Gamma(a) has Gamma(a)'s sign,
+   (-1)**ceil(-a). Where they put |Q| beyond 2**LIMIT (P = 1 - Q with the
+   other sign) or below 2**-LIMIT (P within it of 1, enclosed as
+   [1 - 2**-(p + 8), 1] or [1, 1 + 2**-(p + 8)] on Q's other side), the
+   value is decided (a = -2**51 + 0.5 without its head). Otherwise
+   P = x**a e**(-x) (head + h_K S'): h_0 = 1 / Gamma(a + 1) with its sign,
+   h_k = h_(k-1) x / (a + k), the head the K = floor(-a) terms
+   h_0 .. h_(K-1), and S' step 2's positive series at a + K in (-1, 0)
+   (its terms x**j / ((a + K + 1) ... (a + K + j))). Q = 1 - P. The head
+   and the tail pass the work cap only for K > 2**22 - 2**14 (the tail's
+   ratios x / (a + K + j) are below 1/2 from j = 98, and its test then
+   needs at most p + 8 more terms), that is |a| > 4.17e6; for a of any
+   format, whose fractional part is at least its last place, the bounds'
+   lower end of log |Q| there is at least
+   |a| (log |a| - 1 - log 49) - log(x + 1 - a) - 75 > 4e7 > IG_FAR
+   (-log |Gamma(a)| = log Gamma(1 - a) + log |sin(pi a)| - log pi), so |Q|
+   has been decided beyond 2**LIMIT before the head.
+4. **x = -t < 0, an integer a >= 1.** P = (-t)**a / Gamma(a) S with
+   S = sum t**k / (k! (a + k)), the integral of s**(a - 1) e**(t s) over
+   [0, 1], all terms positive. First the bounds
+   e**(t a / (a + 1)) / a <= S <= e**t / a (Jensen's inequality on the
+   Beta(a, 1) weight a s**(a - 1), whose mean is a / (a + 1), and e**(t s) <= e**t) decide |P| beyond 2**LIMIT or
+   below 2**-LIMIT as in step 3; otherwise the series, summed through a k
+   with r = t / (k + 1) <= 1/2 and tail u_k r / (1 - r) <= 2**-(p + 6) S_k
+   (each later ratio u_(j+1) / u_j = t / (j + 1) (a + j) / (a + j + 1) is
+   below r), and P = (-1)**a exp(a log t - log Gamma(a)) S. Q = 1 - P.
+   Where t <= (a + 1) / 2 and 2 t > p + 8 (the series takes more than 2 t
+   terms, the form here at most p + 7), S = e**t M / a with
+   M = M(1, a + 1, -t) = sum over k of (-1)**k u_k,
+   u_k = t**k / ((a + 1) (a + 2) ... (a + k)): S = M(a, a + 1, t) / a, as
+   (a)_k / (a + 1)_k = a / (a + k), and Kummer's transformation (DLMF
+   13.2.39) gives M(a, a + 1, t) = e**t M(1, a + 1, -t). The terms fall
+   strictly, by t / (a + k + 1) <= 1/2, so M lies strictly between
+   consecutive partial sums (Leibniz) and M > 1 - t / (a + 1) >= 1/2; it is
+   summed until a term is at most 2**-(p + 6) of the lower sum, and
+   P = (-1)**a exp(a log t - log Gamma(a) + t - log a) M. Where t >= 2 a,
+   the finite form takes a terms in place of more than 2 t:
+   Q(a, -t) = e**t E with E = e_(a-1)(-t) = sum over k < a of (-t)**k / k!
+   (`regularized_gamma.md`, The value). Its terms T_k grow by t / k >= 2
+   from k = 1 to a - 1, so the alternating sum has the last term's sign,
+   (-1)**(a - 1), with |E| >= |T_(a-1)| - |T_(a-2)| >= |T_(a-1)| / 2, while
+   the terms' magnitudes sum to at most 2 |T_(a-1)|: the outward roundings of
+   E's sum lose at most 2 bits against |E|, and E is summed 8 bits wider.
+   |T_(a-1)| = t**(a - 1) / (a - 1)! >= 1, so |Q| >= e**2 / 2 > 3, and
+   P = 1 - Q has Q's other sign with |Q| / 2 < |P| < 3 |Q| / 2: no
+   cancellation, and P is beyond 2**LIMIT where Q is, which step 5 decides
+   from log |Q| = t + log |E| (Q's logarithm past IG_FAR puts |Q| above
+   1.68 2**LIMIT, so |P| > |Q| - 1 is past 2**LIMIT too). The enclosure is
+   strict: e**t's is (Lemma X), times E's closed one, which lies apart from
+   0. It takes a - 1 terms, and a <= t / 2 < 2**20 there, as the bounds
+   below decide every t >= 2**21. The series of the
+   other case takes at most 2 t + p + 8 terms (from k = 2 t each is at most
+   half the one before, and u_(2t) <= S), so it passes the work cap only
+   for t > 2**21 - 2**14, and only where t > (a + 1) / 2; there the bounds'
+   lower end of log |P|, a log t - log Gamma(a) + t a / (a + 1) - log a, is
+   at least t a / (a + 1) + a (1 - log 2) - 1 - log a >= t / 2 - 2 > IG_FAR
+   (log Gamma(a) <= a log a - a + 1 for a >= 1, and log(t / a) >= -log 2
+   for t > a / 2), so |P| has been decided beyond 2**LIMIT.
+5. **The magnitude.** Q of step 1, P of step 2, step 4's finite form, and the
+   derivative below are e**L times a positive factor R, S, |E|, or 1 (with a
+   sign); where L plus the factor's
+   logarithm lies wholly beyond IG_FAR = 726818 > LIMIT log 2 (or below its
+   negative), the value is beyond 2**LIMIT (below 2**-LIMIT), decided without
+   forming e**L, whose exponent may pass every dyad's; P = 1 - Q (Q = 1 - P)
+   is then far with the other sign, or within 2**-(p + 8) of 1 on the far
+   value's other side. A value whose interval lies wholly beyond 2**LIMIT or
+   below 2**-LIMIT is reported so, with its sign; one that crosses either
+   bound is refined.
+6. **Temme's expansion, a > 0, x > 0, where steps 1 and 2 hand the
+   element over.** The smaller side V, Q for x >= a and P for x < a, is
+   e**(-z**2) m with z = |eta| sqrt(a / 2) and m the factor of
+   `regularized_gamma.md` (Temme's expansion), whose theorem, remainder
+   bound, and enclosures are proved there; step 5's test on -z**2 + log m
+   decides V below 2**-LIMIT, and the other function is 1 - V (within
+   2**-LIMIT of 1, below, where V is far). Its terms are capped at 1024,
+   which reach 8800 bits at a = 2**22 and the precision cap from a = 2**30;
+   past them `temme_cost` finds no N, and below a = 2**22 steps 1 and 2 keep
+   the element; from 2**22 it raises, as at the precision cap.
+
+For P's derivative in x, D = x**(a - 1) e**(-x) / Gamma(a) (x > 0, with
+Gamma(a)'s sign) or (-t)**(a - 1) e**t / Gamma(a) (x = -t < 0, an integer
+a >= 1, with the sign (-1)**(a - 1)), `igamma_derivative_bounds` encloses
+exp((a - 1) log t - x - log |Gamma(a)|) with step 5's magnitudes.
+
+*Proof.* The identities are DLMF 8.7.1, 8.8.1 (the recurrence), and 8.9.2,
+and for step 4 the substitution s = u / x in the integral of u**(a - 1)
+e**(-u), with Kummer's transformation and Leibniz's bound for its
+alternating form; Legendre's fraction has positive elements for b < 1, so its
+convergents bracket it (Cuyt et al., Handbook of Continued Fractions for
+Special Functions, Theorem 3.12, as in Lemma D); the series' tails are
+geometric bounds of positive terms with falling ratios; the bounds of step
+1 integrate x**(a - 1) < t**(a - 1) < x**(a - 1) e**((a - 1)(t - x) / x)
+over t > x, for a > 1 (log u < u - 1 for u > 1), times e**(-t); those of
+steps 3 and 4 are monotonicity and Jensen's inequality. Every enclosure is strict:
+each value is a sum or product with one strictly enclosed factor (the
+fraction's bracket, a series' tail, or a transcendental exponential or
+logarithm of a dyadic other than 0 or 1), and outward rounding keeps it so.
+Step 6 rests on the theorem of `regularized_gamma.md` (Temme's expansion).
+The widths shrink to 0 as p grows, for a fixed element (step 6's as its
+terms rise with p), so the refinement ends unless the value is itself a
+grid point or the cap comes first. []
+
+### Lemma P2: powers
+
+**Real powers.** For finite dyadic x != 0 with |x| != 1, finite dyadic
+y != 0, `pow_classify` (`power.c`) puts |x|**y in one of four classes, with
+|x| = m 2**e (m odd) and y = k / 2**j in lowest terms (j >= 0):
+
+1. **Past every format.** |x|**y beyond 2**(2 LIMIT) or below 2**-(2 LIMIT).
+   For m = 1 this is decided exactly from e y; otherwise from y log |x|
+   (Lemma Y) refined from 64 bits until it is on one side of
+   +-2 LIMIT log 2 (Lemma Q). It never equals either: that would make |x|**y
+   a power of two with m >= 3. The value then stands as a point beyond
+   every format on its side, as exp's far values do (`exp.md`, Far outside
+   the format); twice LIMIT keeps it there after any factor a format holds
+   (the derivatives' y and log |x|).
+2. **An exact dyadic.** For m = 1, 2**(e y) where e y is an integer. For
+   m >= 3 and j = 0, k > 0, m**k 2**(e k) when m's bit length times k is at
+   most 12288. For j >= 1, where m is a perfect 2**j-th power r**(2**j) (j
+   successive exact integer square roots, possible only while 2**j is below
+   m's bit length) and 2**j divides e: r**k 2**(e k / 2**j), within the same
+   bound for r.
+3. **An exact rational with an odd denominator > 1.** The same with k < 0:
+   2**(e k) / m**|k| or 2**(e k / 2**j) / r**|k|. It is not a dyadic, so it
+   is neither a grid point nor a midpoint of any binary format; it is
+   rounded, compared, and entered exactly (exact division, cross
+   multiplication), with no precision cap.
+4. **Enclosed.** Every other value: exp(y log |x|) (Lemmas Y and X), with
+   log |x| at p + 32 bits (|y log |x|| < 2**21 here, so the exponent's
+   absolute error is below 2**-(p + 10)).
+
+*Proof of the classes.* x**y is rational only as stated: for m = 1 it is
+2**(e y), irrational unless e y is an integer; for m >= 3, (m 2**e)**(k / 2**j)
+is rational exactly when m and 2**e are perfect 2**j-th powers up to the
+power k (m odd and 2**e a power of two, so separately), by unique
+factorization. The class-4 values are irrational, or rational past the
+bound; those last are m**k 2**(e k) or 2**s / m**|k| with m**k odd and
+above 2**6144 (m's bit length b >= 2 and b |k| > 12288 give
+(b - 1) |k| >= b |k| / 2 > 6144), and the same with r. A format's element
+has at most 64 bits, so its grid points and midpoints have at most 64
+significant bits. Times the factors a derivative or a complex part adds (y
+and g, or |x|, at most 64 bits each), m**k keeps an odd part above 2**6144,
+neither a grid point nor a midpoint; 2**s / m**|k| times them, a numerator
+with an odd part of at most 2**128, keeps an odd denominator above 1, not a
+dyadic. None is a rounding boundary, so the refinement decides it unless the
+precision cap comes first. []
+
+**Gaussian powers.** For z = a + b i with dyadic parts, z != 0, and an
+integer n:
+
+- z real, imaginary, or with |a| = |b| are the only Gaussian dyadics with a
+  power that has a part exactly 0 (z**n real means (z / conj z)**n = 1, so
+  z / conj z is 1, -1, i, or -i). There z**n is decided at any n through
+  real powers: (x)**n, (i y)**n = y**n i**n, and for z = x (1 + s i),
+  s = +-1, (1 + s i)**2 = 2 s i gives z**(2m) = (2 x x)**m (s i)**m and
+  z**(2m + 1) = x (2 x x)**m (1 + s i) (s i)**m: each part 0 or
+  +-c (2 x x)**m with c = 1 or |x|, classified as above (2 x x is never 1).
+- Otherwise z**n is the Gaussian rational (A + B i)**n 2**(e n), with
+  conj(z)**|n| / |z|**(2 |n|) for n < 0 (A and B integers of at most b
+  bits), formed exactly while |n| (b + 1), or 2 |n| (b + 1) for n < 0, is
+  at most 12288: for n > 0 each part is an exact dyadic, and for n < 0 an
+  odd denominator stays (below), so the part is enclosed by division at any
+  precision. Past the bound each part is enclosed as a complex power
+  (Complex powers); for n > 0 a part the first precision leaves undecided
+  is then formed exactly while n (b + 1) is at most 2**16.
+- For a real dyadic w = k / 2**j, j >= 1, z**w = exp(w Log z) = r**k with r
+  the j-th successive principal square root of z: Log(sqrt z) = (Log z) / 2
+  because arg z / 2 lies in (-pi / 2, pi / 2], the principal range, and
+  exp(k L) = exp(L)**k. z**w is a Gaussian rational exactly when r is
+  (k is odd: r = r**(u k + v 2**j) = (z**w)**u z**v by Bezout), and r is a
+  Gaussian dyadic exactly when each root is: sqrt(a + b i) =
+  sqrt((|z| + a) / 2) + i sign(b) sqrt((|z| - a) / 2), each an exact
+  dyadic square root of an exact dyadic. A zero b takes its sign bit as
+  the branch's (the root of -t - 0 i is -i sqrt t).
+
+*The integer powers' parts*, off the axes and diagonals (v2(x) is the
+power of 2 in an integer x). Write A + B i = g (1 + i)**h u with
+g = gcd(A, B), h = 0 or 1 (2 = -i (1 + i)**2 does not divide
+A / g + B i / g), and u of odd norm, so u = i**t (c + d i) with c odd and d
+even; d != 0 and N(u) = c**2 + d**2 > 1, as z is on no axis or diagonal.
+
+- *n = -m < 0: no part is a dyadic.* z**n = 2**(-e m) W / (g**m 2**(h m)
+  N(u)**m) with W = conj((1 + i)**h u)**m. u's parts are coprime, so a prime
+  q = 1 (mod 4) divides N(u) and is pi conj(pi), pi dividing u and conj(pi)
+  not (else q would divide u). Then pi divides conj(W) but not W (pi divides
+  neither conj(1 + i) nor conj(u)). A part X of W has 2 X = W + conj(W) or
+  2 i X = W - conj(W), so q dividing X would make pi divide W: q does not
+  divide X, and the part's reduced denominator keeps q. It is neither a grid
+  point nor a midpoint of any binary format.
+- *n > 0: a part is a boundary only through a deep cancellation.* A part is
+  P 2**(e n) with P a nonzero integer. A grid point or midpoint of a format
+  of at most 64 bits has at most 65 significant bits, so the part is one
+  only where |P| < 2**(v2(P) + 65). In (c + d i)**n the part with c**n is
+  odd, and the other is d (n c**(n - 1) - C(n, 3) c**(n - 3) d**2 + ...),
+  whose later terms each hold at least two more factors 2 than the first
+  (C(n, j) = (n / j) C(n - 1, j - 1) with j odd holds at least v2(n) of
+  them): its v2 is v2(d) + v2(n). (1 + i) times a Gaussian integer with one
+  odd part has two odd parts, and (1 + i)**2 = 2 i, so
+  v2(P) <= n v2(g) + floor(h n / 2) + v2(d) + v2(n). With
+  |P| = |A + B i|**n |T|, T = cos(n arg z) or sin(n arg z), and
+  |A + B i|**2 = g**2 2**h N(u) >= 5 g**2 2**h, a boundary part has
+  |T| < 2**(v2(d) + v2(n) + 65) / 5**(n / 2): far below |z**n|. Past the
+  bound the first precision decides every part outside its error of a
+  boundary; the parts it leaves undecided are formed exactly while
+  n (b + 1) is at most 2**16, and refined to the cap past that (the cap's
+  `ReferenceUnavailableError` only for a part that is a boundary there).
+
+**Complex powers.** z**w = exp(w Log z) = exp(R) (cos F, sin F) with
+R = c log|z| - d arg z and F = d log|z| + c arg z for w = c + d i. A part is
+exactly 0 only where F is an exact multiple of pi / 2: with d = 0, on the
+positive real axis (F = 0), and for a negative real z and a half-integer w
+(cos F = 0, the other part +-|z|**w); with d != 0, at z = -1 or +-i (log|z| =
+0) where c arg z is a multiple of pi / 2 (the other part +-exp(-d arg z),
+transcendental, Gelfond); and at the integer and dyadic exponents above.
+Every other part is enclosed: log|z| (half Lemma Y's log of the exact
+a**2 + b**2) and arg z (Lemma K) at p + 48 + top(|c|, |d|) bits, then each
+part as sign(T) exp(R + log |T|) for its factor T = cos F or sin F (Lemma Z
+over F's narrow interval: the hull of its ends' enclosures widened by half
+its width squared) once T excludes 0, so a huge |z**w| is decided past
+every format (|R + log|T|| > 2**21) without a huge exponential.
+
+*Proof.* The identities are the principal branch's. For d = 0, F = c arg z:
+off the axes and the diagonals tan(arg z) = b / a is rational and not 0 or
++-1, so arg z / pi is irrational (Niven's theorem: tan(q pi) is rational for
+rational q only at 0 and +-1) and F is no multiple of pi / 2; on them arg z is
+a multiple of pi / 4, and F one of pi / 2 only in the cases named. For
+d != 0 a zero part is known only on the unit circle, where F = c arg z. The
+enclosures are strict and shrink as p grows. A part the cases above do not
+decide is refined to the cap and raises `ReferenceUnavailableError` if
+undecided there; no prototype or test input was. []
+
 ## The normal standard
 
 Normal accumulation is how ordinary kernels add up a sum. It adds the terms
@@ -1828,6 +2786,10 @@ and s' = s = 0. A term that differs from a reference term by at most rad
 r |t_k| + a + rad: the same proof holds with v_node the sums of the reference
 terms, mass the sum of the actual terms' magnitudes, and the radii added to
 moved.
+
+Where the root's rounding is the output's own, the bound is taken before it,
+without the root's node and with one addition less on every path (Lemma 3,
+The root's rounding).
 
 **Never worse than Lemma 2.** Each |v_node| is at most the mass, so the sum
 over the n - 1 internal nodes is at most (n - 1) mass, and the first-order part
@@ -1992,7 +2954,9 @@ no term overflows on its own is outside the standard and sets no flag; where
 an infinity occurs anyway, the infinities rule (Results as inputs) covers what
 the partial sums meet. `csrc/sums.c` computes it (`sum_bounds_any_order`).
 If every term is exactly 0 (mass = 0) and a flush moves nothing, every
-addition in every order is exact and s' = s = 0, as in Lemma S.
+addition in every order is exact and s' = s = 0, as in Lemma S. Where the
+root's rounding is the output's own, the bound is taken before it, with
+D - 1 roundings below the root (Lemma 3, The root's rounding).
 
 ### Lemma U: exact terms
 
@@ -2029,7 +2993,8 @@ with a = 1 or -1 (`sum.md`, `add.md`).
 
 ### Lemma F: few terms
 
-**Statement.** Let an element have exact inputs, no flushing, and at most two
+**Statement.** Let an element have exact inputs, no flushing (With flushing
+below says where a flush leaves it unchanged), and at most two
 nonzero exact terms t_1, t_2 in each part (a term with an exact zero factor is
 exactly 0). An implementation that performs only some of the model's
 roundings to the compute format C, computing the others exactly, is correct:
@@ -2063,6 +3028,27 @@ Where the model rounds no term on its own (Lemma U's exact terms), the
 implementations' cases are those with r_k = t_k: fl(t_1 + t_2) and t_1 + t_2
 for two terms, and for one, fl(t_1), the addition of t_1 and an exact 0
 rounded in C, and t_1. `multiply.md` says how `multiply` and `add` apply it.
+
+**With flushing.** The statement holds with flush to zero too, for an
+element where no flush can act: every nonzero factor is at least its R1
+threshold (Flush to zero between formats), every nonzero t_k is at least
+C's smallest normal number 2**e, and every nonzero value in the list above
+is at least max(2**e, t(O)). Proof: a flush changes a computation only by
+reading an input below its R1 threshold as zero, by flushing a rounding to
+C whose result is tiny (Lemma 1's flushing case: the exact value below 2**e
+on ARM, its rounding to C's precision with no exponent limit below 2**e on
+x86), or by R2, a value below t(O) before the rounding to O. No factor is
+below its threshold, so every implementation reads the inputs as they are
+and forms the same t_k. The values a rounding to C takes are the t_k and the
+unrounded sums of the list, and 2**e is a value of C, so a rounding of a
+value at least 2**e in magnitude gives at least 2**e in magnitude (rounding
+is monotone), whether its precision has an exponent limit or not: neither
+test marks it tiny, and a zero is not flushed. The values the rounding to O
+takes are the list's, none nonzero below t(O), so R2 does not act. So every
+implementation computes as it does without flushing, and the list holds its
+value. Where a factor, a term, or a value of the list is below its
+threshold, the flush's radius stays: the general bound with flushing
+applies (Lemma 2's moved terms, Lemma 1's flushing case, R2).
 
 ### Lemma V: one rounded value
 
@@ -2233,8 +3219,9 @@ among them where it has a finite range). A flagged stored part
 passes on as flags: through an exact nonzero coefficient part (the coefficient
 rule's terms), an infinity keeps its sign or flips it with a negative
 coefficient part, and NaN stays NaN; through a coefficient that is exactly 0,
-an infinity gives NaN; through a data factor, which may be anything, any flag
-sets all three; infinities of both signs give NaN. Under either standard,
+an infinity gives NaN; through a data factor, which may be of either sign or
+0, NaN stays NaN and an infinity sets all three; infinities of both signs
+give NaN. Under either standard,
 so do two infinities of opposite signs that an implementation's sum can meet
 (the infinities rule): a passed one, the exact value's own (an infinite input,
 or C's in gemm), a term rounded on its own past the threshold (Lemma O (a),
@@ -2248,7 +3235,15 @@ flag, unless the exact value is infinite: every implementation's value is
 then that infinity or NaN. An infinite factor times a value an
 implementation may read as 0 (a stored value whose radius reaches 0, or with
 flush a value below its read threshold, R1) gives NaN, in every
-implementation that read 0, on every path. With the products exact (tensor-core steps, exact
+implementation that read 0, on every path. Where the exact value is not
+finite and a term's finite factor has a radius, each term with an infinite
+factor allows the infinity of the sign of each value it can take (across the
+other factor's radius, or at its stored value, none where that is 0 or NaN),
+and the element may be an infinity of a sign only where every such term
+allows it, since +inf + -inf is NaN; gemm takes each channel with its
+coefficient's sign and c's stored infinities among the terms. So an exact 0
+times an infinity is NaN, yet a stored value near it gives an infinity.
+With the products exact (tensor-core steps, exact
 accumulation) no term rounds past the threshold on its own, so the events are
 the passed infinities and the exact value's own. Exact accumulation sums the
 finite terms exactly, so they reach no threshold. Tensor-core steps can (Lemma

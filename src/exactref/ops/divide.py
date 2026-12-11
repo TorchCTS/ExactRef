@@ -26,7 +26,7 @@ from ._product_core import combined
 from ._rounding import bound_precision, compute_format, encode_options, output_format
 from ._shapes import broadcast_copies
 from .any_of import _widest
-from .elementwise import _SCALARS, _inputs, _sources, multiply
+from .elementwise import _SCALARS, _array_sources, _inputs, _sources, multiply
 from .reduction import sum as _sum
 
 _LIMITATIONS = (
@@ -97,9 +97,43 @@ def _counted(x):
     return Operand(asarray(X.array, uint8)) if X.array.dtype.kind == "bool" else X
 
 
+def _with_zero_parts(array: Array) -> Array:
+    """A real array's elements as complex values' parts, v + 0i: each followed by one with every bit clear (0, or +0.0),
+    as a flat array of its dtype."""
+    data = bytes(take_elements(array, range(array.size), (array.size,)).buffer)  # little-endian
+    size = array.dtype.itemsize
+    parts = bytearray(2 * len(data))
+    for b in range(size):
+        parts[b :: 2 * size] = data[b::size]
+    return Array(array.dtype, (2 * array.size,), bytes(parts))
+
+
+def _as_complex_integers(N: Operand, fmt: Format) -> Operand:
+    """An integer scalar that no binary format of at most 64 bits holds, beside complex operands (``_inputs``' wide
+    integer, read as its parts' format), or an integer of shape () beside complex ones of shape () (``promoted``), as
+    n + 0i for the quotient kernels, which read a complex operand's parts in turn: the integer parts
+    (``_with_zero_parts``), the radius and flags of the conversion on the real parts (0 on the imaginary ones), and the
+    normal values converted to ``fmt`` with a +0 imaginary part."""
+    own, own_normal = N._bounds, N._normal
+
+    def bounds(compute, ulps, flush, standard, workers=None):
+        found = own(compute, ulps, flush, standard, workers)
+        if found is None:
+            return None
+        parts = _with_zero_parts(found.low)
+        return Bounds(_with_zero_parts(found.tolerance), parts, parts, _with_zero_parts(found.flags))
+
+    def normal(compute, flush, workers=None):
+        return asarray(own_normal(compute, flush, workers), fmt)
+
+    return Operand(_with_zero_parts(N.array), None if own is None else bounds, normal, N.uncertain)
+
+
 def _quotient(op: str, x, y, dtype=None, rounding: Rounding = Rounding.NEAREST_EVEN, overflow=None, workers=None, backward=None) -> Result:
     sources = (_counted(x), _counted(y))
-    (X, Y), fmt, _, shape = _inputs(op, *sources)
+    (X, Y), fmt, _, shape = _inputs(op, *sources, wide_integers=("float", "complex"))
+    if fmt.kind == "complex":
+        X, Y = (_as_complex_integers(A, fmt) if A.array.dtype.kind == "int" else A for A in (X, Y))
     # the formats the operands were held in before a promotion: with a flush each is read by its own threshold
     own = [None if isinstance(s, _SCALARS) else _part_format(operand(s).held or operand(s).array.dtype)._layout for s in sources]
     # integer operands give float32 unless dtype says otherwise, as PyTorch gives; the model converts them to it first
@@ -196,10 +230,16 @@ def _gradient(op: str, which: int, G: Operand, X: Operand | None, Y: Operand, ta
     options = encode_options(out, rounding, overflow)
     codes = _float_codes(part, options["rounding"], options["overflow"])
     wide = target.shape + (width,)
-    g, y = (_data(take_elements(A.array, gather, wide)) for A in (G, Y))
-    x = None if X is None else bytes(take_elements(X.array, gather, wide).buffer)
+
+    def gathered(A: Operand) -> Array:
+        # an integer operand beside complex ones is n + 0i (_as_complex_integers)
+        found = take_elements(A.array, gather, wide)
+        return _with_zero_parts(found) if parts == 2 and found.dtype.kind == "int" else found
+
+    g, y = (_data(gathered(A)) for A in (G, Y))
+    x = (None, None) if X is None else _data(gathered(X))[:2]
     tile = max(1, _TILE // max(width, 1))
-    calls = [functools.partial(_native.quotient_backward_reference, which, parts, *g, x, *y, width, not elementwise, part._layout, *codes, i0,
+    calls = [functools.partial(_native.quotient_backward_reference, which, parts, *g, *x, *y, width, not elementwise, part._layout, *codes, i0,
                                min(target.size, i0 + tile)) for i0 in range(0, target.size, tile)]
     found = _native.run(calls, workers)
     encodings, flags, midpoints = _native.joined(found, 3)
@@ -210,15 +250,25 @@ def _gradient(op: str, which: int, G: Operand, X: Operand | None, Y: Operand, ta
         """PyTorch's formula, step by step, on the operands ``G``, ``X``, and ``Y``, up to the sum: the terms of the
         copies at ``gather[i0:i1]`` (each copy one element), as a result of shape ``block``."""
         at = gather[i0:i1]
-        g, y = (A.take(at, block) for A in (G, Y))
+
+        def taken(A):
+            # an integer operand is an integer scalar no 64-bit binary format holds (_inputs' wide_integers): by its value,
+            # which _quotient reads as the forward does
+            return A.array.value((0,) * A.array.ndim) if A.array.dtype.kind == "int" else A.take(at, block)
+
+        g, y = G.take(at, block), taken(Y)
 
         def conj(r):
-            return operand(r).take(range(math.prod(block)), block, conjugate=True) if fmt.kind == "complex" else r
+            # an integer n beside complex operands is n + 0i: its conjugate n - 0i has the same value, and the sign of
+            # its zero imaginary part changes no bound, so it is taken as n
+            if fmt.kind != "complex" or isinstance(r, int):
+                return r
+            return operand(r).take(range(math.prod(block)), block, conjugate=True)
 
         if which == _GRAD_X:
             return _quotient("divide", g, conj(y), workers=workers, **last)
         if which == _GRAD_Y:
-            ratio = _quotient("divide", _quotient("divide", X.take(at, block), y, workers=workers), y, workers=workers)
+            ratio = _quotient("divide", _quotient("divide", taken(X), y, workers=workers), y, workers=workers)
             return multiply(_negated(g), conj(ratio), workers=workers, **last)
         r = _quotient("reciprocal", 1, y, workers=workers)
         return multiply(_negated(g), conj(multiply(r, r, workers=workers)), workers=workers, **last)
@@ -354,8 +404,9 @@ def _divide_backward(x, y, grad, *, dtype: Format | str | None = None, rounding:
     that term's IEEE sign. Any other element is a sum, as in PyTorch: its exact zero is +0
     (-0 when rounding toward -inf). ``grad`` must have the output's shape.
     """
-    (X, Y), fmt, _, shape = _inputs("divide", _counted(x), _counted(y))
-    G = grad_operand("divide", grad, shape, fmt)
+    x, y = _sources(x, y)
+    (X, Y), fmt, _, shape = _inputs("divide", _counted(x), _counted(y), wide_integers=("float", "complex"))
+    G = grad_operand("divide", grad, shape, fmt, operands=_array_sources(x, y))
     gradients = {}
     for name, original, which in (("grad_x", x, _GRAD_X), ("grad_y", y, _GRAD_Y)):
         if isinstance(original, _SCALARS):
@@ -377,7 +428,7 @@ def _reciprocal_backward(x, grad, *, dtype: Format | str | None = None, rounding
     ``-grad``, or NaN where ``grad`` is zero. ``grad`` must have ``x``'s shape.
     """
     (_, X), fmt, _, shape = _inputs("reciprocal", 1, _counted(x))
-    G = grad_operand("reciprocal", grad, shape, fmt)
+    G = grad_operand("reciprocal", grad, shape, fmt, operands=_array_sources(x))
     return combined("reciprocal.backward", {"grad_x": _gradient("reciprocal.backward", _RECIPROCAL, G, None, X, X.array, shape, fmt, dtype, rounding,
                                                                overflow, workers)})
 
@@ -390,9 +441,9 @@ def divide(x, y, *, dtype: Format | str | None = None, rounding: Rounding = Roun
     Each output element is the exact quotient rounded once to ``dtype`` (default: the
     operands' promoted format, as in ``multiply``, whose rules for scalars and for operands
     of shape () apply). Integer and bool operands give float32 unless ``dtype`` names another
-    floating-point format, as PyTorch gives; the reference is the quotient of the integers
-    themselves, and the tolerance covers an implementation that converts each to float32
-    first.
+    floating-point format, as PyTorch gives (beside a floating-point or complex operand, the format
+    ``multiply`` gives); the reference is the quotient of the integers themselves, and the
+    tolerance covers an implementation that converts each to that format first.
 
     Special values follow IEEE 754 on the exact values: a nonzero value divided by a zero is
     an infinity, ``0 / 0`` and ``inf / inf`` are NaN, and a zero quotient has the product of

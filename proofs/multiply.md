@@ -14,25 +14,51 @@ reference output (one exact product rounded once), the normal answer (Lemma E:
 the product rounded to the compute format, then to the output), results as
 inputs (the deviation |x| q + r |y| + r q) and the tolerance (Lemmas S and A
 with one term; for complex operands each part is the two-term sum
-a_re b_re - a_im b_im or a_re b_im + a_im b_re). Integer products wrap once.
+a_re b_re - a_im b_im or a_re b_im + a_im b_re; where the compute format is
+the output's and `rounding` is to nearest, the last rounding, the product's
+own with one term, is the output's, and the bounds are taken before it:
+`matmul.md`, The tolerance; `foundations.md`, Lemma 3, The root's rounding). Integer products wrap once.
 Its elements are not reductions, so an exact zero takes the sign IEEE
 arithmetic gives the product, and each complex part the sign of its two-term
 sum (`matmul.md`, The reference output).
 
 Operands of different formats are promoted to one that holds both values
-exactly (as PyTorch promotes). A scalar operand is taken by its value and held
-exactly in a format that represents it: a Python scalar, and an array of shape
-() beside an operand with dimensions, which PyTorch leaves out of the
-promotion, whatever its format. Neither changes a value, so the exact product
-is the same (with flush to zero, an implementation may read a promoted
+exactly (as PyTorch promotes). An integer array beside a floating-point
+operand gives a floating-point format, as PyTorch gives: that of a
+floating-point array of shape () beside it, else float32 (`foundations.md`,
+Integers read in a floating-point format); beside a complex array of shape ()
+it gives that array's format, and beside a complex scalar complex64, each
+integer n read as converted to the parts' format F and the real part of
+n + 0i (Wide integer scalars beside complex operands below). A scalar operand is taken by its
+value and held exactly in a format that represents it: a Python scalar, and an
+array of shape () beside an operand with dimensions, which PyTorch leaves out
+of the promotion, whatever its format. Neither changes a value, so the exact
+product is the same (with flush to zero, an implementation may read a promoted
 operand's value, or such an array of shape (), as zero where it is below its
 own format's threshold: `foundations.md`, Flush to zero between formats,
-Promoted operands; the model takes it as an input with that radius), and the model has no rounding of a scalar: its one rounding before
-the output's is the product's. An integer scalar is not wrapped to the
-array's format first either, so with overflow "saturate" or "error" an exact
-product outside the output format saturates or raises. An earlier result of
-shape () there is an operand in its own format, with its bounds
-(`foundations.md`, Results as inputs).
+Promoted operands; the model takes it as an input with that radius), and the
+model has no rounding of a scalar: its one rounding before the output's is the
+product's. An integer scalar is not wrapped to the array's format first
+either, so with overflow "saturate" or "error" an exact product outside the
+output format saturates or raises. An earlier result of shape () there is an
+operand in its own format, with its bounds (`foundations.md`, Results as
+inputs), but for an integer one beside floating-point or complex operands:
+integer arithmetic is exact, so it is taken by its value. A real one beside
+complex operands is converted to a complex format whose parts hold it, as
+PyTorch converts it: exactly, with an imaginary part +0 and its bounds on
+the real part; the backward gives it no gradient. Where every operand has
+shape (), complex and real ones promote together, as PyTorch promotes them:
+to the complex format whose parts are the promoted format of the complex
+operands' parts and the real operands, the real ones converted to it as
+above; integer ones there do not change the format: each is read as an
+integer array is, converted to the parts' format F (`foundations.md`,
+Integers read in a floating-point format), and is the real part of n + 0i
+(taken by its value where F holds it, else as Wide integer scalars beside
+complex operands below says). An integer scalar beside floating-point operands that no binary
+format of at most 64 bits holds exactly is held exactly in int64 or uint64
+and read as an integer array is (`foundations.md`, Integers read in a
+floating-point format); beside complex operands, see Wide integer scalars
+beside complex operands below.
 
 **Special values.** Real products follow IEEE rules (matmul's rule with one
 term). A complex product whose operands have a non-finite part follows IEEE
@@ -42,8 +68,8 @@ output parts, so both parts are then non-finite and their tolerance is NaN.)
 
 The code applies Lemma F (`foundations.md`, few terms) to each part that
 qualifies and keeps the general
-bound for the others (an uncertain operand with a nonzero radius, flushing, or
-more terms). An earlier result whose radius is 0 there qualifies too, with
+bound for the others (an uncertain operand with a nonzero radius, a flush that
+can act, by Lemma F's With flushing, or more terms). An earlier result whose radius is 0 there qualifies too, with
 its flags (`foundations.md`, Results as inputs): each stored part is then its
 midpoint or a non-finite value its flags allow. With every stored part its
 midpoint the inputs are exact and Lemma F gives the values. With some stored
@@ -66,6 +92,30 @@ infinity). Both standards keep every case: a product rounded on its own past
 the threshold overflows in every implementation that rounds it
 (`foundations.md`, Lemma O (a)). For a real product of two values of a format that C holds,
 the cases are fl_O(fl_C(t_1)) and fl_O(t_1), and the tolerance is often exactly 0.
+
+## Wide integer scalars beside complex operands
+
+An integer scalar n that no binary format of at most 64 bits holds is, beside
+complex operands, the value n + 0i, and so is an integer array of shape ()
+beside complex ones of shape () whose value the parts' format F may not hold,
+and each element n of an integer array beside a complex scalar: PyTorch converts it to the complex
+format, n to its parts' format F and 0 to +0. No format of at most 64 bits
+holds n + 0i, so the product is made part by part. With the operand c, the
+complex product's parts are the two-term sums c_re n - c_im 0 and
+c_re 0 + c_im n (`matmul.md`, The reference output and The tolerance). Each
+output part is one real product of two terms, n and 0 an integer column read
+as an integer array is (`foundations.md`, Integers read in a floating-point
+format, with F): [c_re, -c_im] . [n, 0] and [c_re, c_im] . [0, n]. The term
+(-c_im) 0 is -(c_im 0) exactly: a zero of the opposite sign, or NaN where
+c_im is not finite. So each part has the complex product's terms, in its
+order, with their values, signs of zeros, and special values, and the part's
+reference, normal answer, and tolerance are those `matmul.md` gives that
+two-term sum. The product n c has the same terms, its imaginary part's in the
+other order, which changes no sum of two terms. The backward's
+grad conj(n + 0i) = grad (n - 0i) is made the same way, its parts
+[g_re, g_im] . [n, 0] and [-g_re, g_im] . [0, n] (g_im (+0) and g_re (-0) as
+the complex product has them); the output has the operand's shape, so each
+element is one copy, as with any scalar operand.
 
 ## Held scalars
 

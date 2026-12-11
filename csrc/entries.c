@@ -121,8 +121,8 @@ int entry_value(entry *x, int kind, int neg, const bigint *a, int64_t e) {
     return rc;
 }
 
-/* The entry of (-1)**neg * num / den for num >= 0 and den > 0 (exact.py's exact_entry of a
-   Fraction): rounded once to nearest when it is not dyadic. */
+/* The entry of (-1)**neg * num / den for num >= 0 and den > 0, in lowest terms or not (exact.py's
+   exact_entry of a Fraction): rounded once to nearest when it is not dyadic. */
 int entry_ratio(entry *x, int neg, const bigint *num, const bigint *den) {
     if (!num->n) {
         pack_zero(x, KIND_FINITE, 0, 0);
@@ -140,15 +140,21 @@ int entry_ratio(entry *x, int neg, const bigint *num, const bigint *den) {
     if (!rc && big_cmp_mag(top >= 0 ? num : &a, top >= 0 ? &b : den) < 0) top--;
     if (!rc && !range_mark(x, top + 1, neg)) {
         /* q = round(num / den / 2**e) with 2**127 <= num / den / 2**e < 2**128: the quotient at
-           one more bit, then halved upward (no ties: the value is not dyadic) */
+           one more bit, then halved upward. A remainder of 0 makes the value the dyadic q 2**(e - 1),
+           whose entry entry_value gives; else the value lies strictly between two values of 129 bits,
+           so it is no tie and q's halving rounds it to nearest */
         int64_t e = top - (ENTRY_BITS - 1), me;
         int exact;
         rc = 1 - e >= 0 ? big_shl(&a, num, 1 - e) : big_copy(&a, num);
         if (!rc) rc = 1 - e >= 0 ? big_copy(&b, den) : big_shl(&b, den, e - 1);
         if (!rc) rc = big_divmod(&q, &exact, &a, &b);
-        if (!rc) rc = big_shr(&q, &q, 1, 1);
-        if (!rc) rc = round128(&m, &me, &exact, &q, e, 0); /* only a carry to 2**128 is renormalized */
-        if (!rc) pack(x, KIND_FINITE, ENTRY_OFFSET - 1, neg, &m, me);
+        if (!rc && exact) {
+            rc = entry_value(x, VALUE_FINITE, neg, &q, e - 1);
+        } else {
+            if (!rc) rc = big_shr(&q, &q, 1, 1);
+            if (!rc) rc = round128(&m, &me, &exact, &q, e, 0); /* only a carry to 2**128 is renormalized */
+            if (!rc) pack(x, KIND_FINITE, ENTRY_OFFSET - 1, neg, &m, me);
+        }
     }
     big_free(&a);
     big_free(&b);

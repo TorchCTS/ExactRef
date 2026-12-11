@@ -92,10 +92,33 @@ static int half_ulp(dyad *r, const dyad *mag, const floatfmt *compute) {
     return dyad_set_si(r, 1, top - compute->man_bits - 1);
 }
 
+/* Lemma 2's bound for any order of a prefix (foundations.md, Lemma 2), D roundings on a term's path: gamma(D) mass,
+   plus count eta (1 + gamma(D)) for the count roundings with an absolute part, eta = 2**emin with flush, else
+   2**(emin - p) (where the compute format does not hold the elements: those rounded to a subnormal value); 0 where
+   D is 0, D below 2**p (the caller's). */
+static int prefix_any_order(dyad *c, int64_t D, int64_t count, const dyad *mass, int flush, int held, const floatfmt *compute, int64_t w) {
+    int64_t pbits = compute->man_bits + 1;
+    if (D <= 0) return dyad_set_si(c, 0, 0);
+    dyad b, k;
+    dyad_init(&b);
+    dyad_init(&k);
+    /* gamma = D u / (1 - D u), rounded up */
+    int rc = dyad_set_si(&b, D, -pbits);
+    if (!rc && !(rc = dyad_set_si(&k, 1, 0)) && !(rc = sub_dir(&k, &k, &b, w, 0)) && !(rc = dyad_div(&b, &b, &k, w, 1))) rc = dyad_mul(c, &b, mass, w, 1);
+    if (!rc && (flush || !held) && !(rc = dyad_set_si(&k, 1, 0)) && !(rc = dyad_add(&b, &b, &k, w, 1)) &&
+        !(rc = dyad_set_si(&k, count, flush ? compute->emin : compute->emin - pbits)) && !(rc = dyad_mul(&b, &b, &k, w, 1)))
+        rc = dyad_add(c, c, &b, w, 1);
+    dyad_free(&b);
+    dyad_free(&k);
+    return rc;
+}
+
 /* The bounds of rows r0 .. r1 - 1 (proofs/cumulative_sum.md): per prefix the tolerance (8 bytes), the lowest and
    highest finite output and the flags, against the reference in refs. normal: additions in index order, each
    rounded in the compute format; else any order of each prefix's additions. rx holds the elements' radii (f64) or
-   is NULL, mx their marks or NULL; held is whether the compute format holds every input value. */
+   is NULL, mx their marks or NULL; held is whether the compute format holds every input value. Where the compute
+   format is f and rnd rounds to nearest, each prefix's last addition is its output's rounding: its bound is the value
+   before that addition's rounding, which the final rounding takes (foundations.md, The root's rounding). */
 int running_bounds_run(unsigned char *t, unsigned char *lo_out, unsigned char *hi_out, unsigned char *fl, const partfmt *px, const unsigned char *x,
                        int x_big, const unsigned char *rx, int rx_big, const unsigned char *mx, size_t r0, size_t r1, size_t n,
                        const floatfmt *compute, int flush, int normal, int held, const floatfmt *f, const floatfmt *f64, int rnd, int ovf,
@@ -103,8 +126,8 @@ int running_bounds_run(unsigned char *t, unsigned char *lo_out, unsigned char *h
     size_t itemsize = (size_t)(1 + f->exp_bits + f->man_bits) / 8;
     prefix p;
     value v, rad;
-    dyad E, mass, R, a, b, c, lo, hi, theta, largest, tiny, tiny_read, u; /* tiny_read: the elements' read threshold */
-    dyad *all[] = {&E, &mass, &R, &a, &b, &c, &lo, &hi, &theta, &largest, &tiny, &tiny_read, &u};
+    dyad E, Ey, mass, R, a, b, c, cy, lo, hi, theta, largest, tiny, tiny_read, u; /* tiny_read: the elements' read threshold */
+    dyad *all[] = {&E, &Ey, &mass, &R, &a, &b, &c, &cy, &lo, &hi, &theta, &largest, &tiny, &tiny_read, &u};
     const int64_t emin_x = part_flush_emin(px, compute->emin);
     for (size_t i = 0; i < sizeof all / sizeof *all; i++) dyad_init(all[i]);
     bigint ref, tol, low, high;
@@ -115,10 +138,19 @@ int running_bounds_run(unsigned char *t, unsigned char *lo_out, unsigned char *h
     dyad_init(&p.s);
     dyad_init(&v.v);
     dyad_init(&rad.v);
+    candidates few; /* the first prefix's values before its final rounding */
+    bigint num, den;
+    for (int k = 0; k < QUOTIENT_CANDIDATES; k++) {
+        big_init(&few.nums[k]);
+        big_init(&few.dens[k]);
+    }
+    big_init(&num);
+    big_init(&den);
     partfmt f64p;
     f64p.is_int = 0;
     f64p.f = *f64;
     int64_t pbits = compute->man_bits + 1;
+    const int root = floatfmt_same(compute, f) && (rnd == ROUND_NEAREST_EVEN || rnd == ROUND_NEAREST_AWAY);
     int rc = floatfmt_threshold(&theta, &largest, compute);
     if (!rc) rc = dyad_set_si(&tiny, 1, compute->emin);
     if (!rc) rc = dyad_set_si(&tiny_read, 1, emin_x);
@@ -137,6 +169,7 @@ int running_bounds_run(unsigned char *t, unsigned char *lo_out, unsigned char *h
             if ((rc = dyad_set_si(&rad.v, 0, 0))) break;
             if (rx && ((rc = part_read(&rad, &f64p, rx, in, rx_big)) || (rc = part_radius(&rad, &v, flush ? &emin_x : NULL)))) break;
             if ((mx && mx[in]) || rad.kind != VALUE_FINITE) dead = 1;
+            int first = j == 0 && !dead && v.kind == VALUE_FINITE && !rad.v.m.n; /* a prefix of one exact finite term */
             if ((rc = prefix_add(&p, &v))) break;
             if (dead) {
                 rc = final_bounds(&tol, &low, &high, &found, f, f64, rnd, ovf, flush, compute->emin, NULL, NULL, &ref, w, FLAG_ANY);
@@ -159,9 +192,11 @@ int running_bounds_run(unsigned char *t, unsigned char *lo_out, unsigned char *h
                         if ((rc = dyad_abs(&b, &v.v)) || (rc = sub_dir(&b, &b, &rad.v, w, 0))) break;
                         if (dyad_cmp(&b, &tiny_read) < 0 && (rc = dyad_add(&E, &E, &a, w, 1))) break;
                     }
+                    /* with root, the bound before the prefix's last rounding: the one before it with this element's own */
+                    if (root && (rc = dyad_copy(&Ey, &E))) break;
                     /* M: the largest magnitude the addition's exact result can have */
                     if ((rc = dyad_abs(&a, &p.s)) || (rc = dyad_add(&a, &a, &E, w, 1)) || (rc = dyad_add(&a, &a, &R, w, 1))) break;
-                    if (j > 0 || !held) {
+                    if (j > 0) {
                         /* one rounding of the running sum (the first addition, to zero, is exact) */
                         if ((rc = half_ulp(&b, &a, compute)) || (rc = dyad_add(&E, &E, &b, w, 1)) || (rc = dyad_add(&a, &a, &b, w, 1))) break;
                     }
@@ -171,51 +206,65 @@ int running_bounds_run(unsigned char *t, unsigned char *lo_out, unsigned char *h
                     dead = 1; /* the running sum may overflow, and what follows it is no longer bounded */
                     rc = final_bounds(&tol, &low, &high, &found, f, f64, rnd, ovf, flush, compute->emin, NULL, NULL, &ref, w, FLAG_ANY);
                 } else {
-                    const dyad *err = &E;
+                    const dyad *err = &E, *err_y = root ? &Ey : &E;
                     int none = 0;
                     if (flush) {
-                        /* a running sum below the smallest normal value may be given as zero */
+                        /* a running sum below the smallest normal value may be given as zero (with root, the final
+                           rounding's flush) */
                         if ((rc = dyad_abs(&b, &p.s)) || (rc = sub_dir(&b, &b, &E, w, 0)) || (rc = sub_dir(&b, &b, &R, w, 0))) break;
                         if (dyad_cmp(&b, &tiny) < 0 && (rc = dyad_add(&E, &E, &tiny, w, 1))) break;
                     }
                     if (!normal) {
-                        /* any order: gamma(D) mass with D roundings on a term's path (foundations.md, Lemma 2) */
+                        /* any order: gamma(D) mass with D roundings on a term's path and 2 D + 1 absolute parts with flush, D
+                           without (foundations.md, Lemma 2); with root, D - 1 below the root, and with flush the root's
+                           absolute part left out */
                         int64_t D = (int64_t)j + (held ? 0 : 1);
                         if (D >= (INT64_C(1) << (pbits < 62 ? pbits : 62))) {
                             none = 1;
-                        } else if (D > 0) {
-                            /* gamma = D u / (1 - D u), rounded up */
-                            if ((rc = dyad_set_si(&b, D, -pbits)) || (rc = dyad_set_si(&c, 1, 0)) || (rc = sub_dir(&c, &c, &b, w, 0)) ||
-                                (rc = dyad_div(&b, &b, &c, w, 1)) || (rc = dyad_mul(&c, &b, &mass, w, 1)))
-                                break;
-                            if (flush || !held) {
-                                /* Lemma 2's absolute term times (1 + gamma): (2 D + 1) 2**emin with flush, else D 2**(emin - p)
-                                   for the elements rounded to a subnormal value */
-                                dyad k;
-                                dyad_init(&k);
-                                if (!(rc = dyad_set_si(&k, 1, 0)) && !(rc = dyad_add(&b, &b, &k, w, 1)) &&
-                                    !(rc = flush ? dyad_set_si(&k, 2 * D + 1, compute->emin) : dyad_set_si(&k, D, compute->emin - pbits)) &&
-                                    !(rc = dyad_mul(&b, &b, &k, w, 1)))
-                                    rc = dyad_add(&c, &c, &b, w, 1);
-                                dyad_free(&k);
-                                if (rc) break;
-                            }
+                        } else {
+                            if ((rc = prefix_any_order(&c, D, flush ? 2 * D + 1 : D, &mass, flush, held, compute, w))) break;
                             if (dyad_cmp(&c, &E) > 0) err = &c;
+                            if (root) {
+                                if ((rc = prefix_any_order(&cy, D - 1, flush ? 2 * D : D, &mass, flush, held, compute, w))) break;
+                                if (dyad_cmp(&cy, err_y) > 0) err_y = &cy;
+                            } else {
+                                err_y = err;
+                            }
                         }
                     }
                     if (none) {
                         rc = final_bounds(&tol, &low, &high, &found, f, f64, rnd, ovf, flush, compute->emin, NULL, NULL, &ref, w, FLAG_ANY);
-                    } else if (!(rc = dyad_add(&b, err, &R, w, 1)) && !(rc = sub_dir(&lo, &p.s, &b, w, 0)) && !(rc = dyad_add(&hi, &p.s, &b, w, 1))) {
+                    } else {
                         /* any order: a prefix whose bound reaches the compute format's threshold may be that side's
-                           infinity (foundations.md, Lemma A); index order's own case is the one above */
+                           infinity (foundations.md, Lemma A), the bound with the last rounding; index order's own case
+                           is the one above */
                         int sides = 0;
-                        if (!normal) {
+                        if (!normal && !(rc = dyad_add(&b, err, &R, w, 1)) && !(rc = sub_dir(&lo, &p.s, &b, w, 0)) && !(rc = dyad_add(&hi, &p.s, &b, w, 1))) {
                             dyad up = lo; /* a read-only view of -lo */
                             up.m.neg = !up.m.neg && up.m.n;
                             sides = (dyad_cmp(&hi, &theta) >= 0 ? FLAG_PLUS_INF : 0) | (dyad_cmp(&up, &theta) >= 0 ? FLAG_MINUS_INF : 0);
                         }
-                        rc = final_bounds(&tol, &low, &high, &found, f, f64, rnd, ovf, flush, compute->emin, &lo, &hi, &ref, w, sides);
+                        if (!rc && !(rc = dyad_add(&b, err_y, &R, w, 1)) && !(rc = sub_dir(&lo, &p.s, &b, w, 0)) && !(rc = dyad_add(&hi, &p.s, &b, w, 1)))
+                            rc = (root ? final_bounds_root : final_bounds)(&tol, &low, &high, &found, f, f64, rnd, ovf, flush, compute->emin, &lo, &hi, &ref,
+                                                                           w, sides);
                     }
+                }
+            }
+            if (!rc && first) {
+                /* the first prefix: the term itself, as the compute format rounds it where that does not hold the inputs,
+                   and with flush a zero where it is read below its threshold, each rounded to the output format: the
+                   exact worst case where the reference is finite (foundations.md, Lemma F) */
+                int kind, neg;
+                if (!(rc = floatfmt_decode(&kind, &neg, &a.m, &a.e, f, &ref)) && kind == VALUE_FINITE) {
+                    few.n = 0;
+                    int sign = v.v.m.neg != 0;
+                    if (!(rc = quotient_add_dyad(&few, &v.v, 0, &num, &den)) && v.v.m.n) {
+                        if (!held) rc = quotient_add_rounded(&few, compute, sign, &num, &den, flush);
+                        if (!rc && flush && top_bit(&v.v) < emin_x) rc = quotient_add_special(&few, VALUE_FINITE, sign, &num, &den);
+                    }
+                    if (!rc)
+                        rc = candidate_bounds(&tol, &low, &high, &found, f, f64, rnd, ovf, flush, compute->emin, few.n, few.kinds, few.negs, few.nums,
+                                              few.dens, &ref);
                 }
             }
             if (rc) break;
@@ -233,6 +282,12 @@ int running_bounds_run(unsigned char *t, unsigned char *lo_out, unsigned char *h
     dyad_free(&p.s);
     dyad_free(&v.v);
     dyad_free(&rad.v);
+    for (int k = 0; k < QUOTIENT_CANDIDATES; k++) {
+        big_free(&few.nums[k]);
+        big_free(&few.dens[k]);
+    }
+    big_free(&num);
+    big_free(&den);
     return rc;
 }
 

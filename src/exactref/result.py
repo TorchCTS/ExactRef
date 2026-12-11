@@ -131,7 +131,9 @@ class Bounds:
         Computed on up to ``workers`` threads."""
         dtype = self.low.dtype
         if dtype.kind == "int":
-            return None
+            # integers are finite: only a conversion past a format's range (integers_read_as) flags an infinity
+            flags = bytes(self.flags.buffer)
+            return flags if flags.count(0) != len(flags) else None
         component = _part_format(dtype)
         arguments = (component._layout, float64._layout, *_data(values), *_data(self.low), *_data(self.tolerance), bytes(self.flags.buffer),
                      dtype.components)

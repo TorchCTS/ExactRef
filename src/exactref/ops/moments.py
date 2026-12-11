@@ -26,14 +26,14 @@ from ..algorithm import Algorithm
 from ..boundaries import NO_INTEGER_GRADIENT, Boundary, OpSpec, Uses, register
 from ..exact import ExactArray
 from ..formats import Format, Rounding, _float_codes, float32, float64, get_format, uint8
-from ..result import ALL, IMAG, Bounds, Result, check_standard, check_ulps
+from ..result import ALL, IMAG, Bounds, Result, check_standard, check_ulps, exact_bounds
 from ._operands import Operand, grad_operand, operand, repeated_operand
 from ._product_core import MatmulShape, _kernel_operands, combined, product, reshaped
 from ._rounding import bound_precision, compute_format, encode_options, output_format
 from .any_of import _widest
 from .divide import _quotient
 from .elementwise import add, multiply
-from .reduction import _axes, _reduction_groups
+from .reduction import _axes, _group_places, _pair_positions, _reduction_groups
 from .reduction import sum as _sum
 from .roots import sqrt
 
@@ -104,7 +104,7 @@ def mean(x, axis=None, *, keepdims: bool = False, dtype: Format | str | None = N
         return reshaped(inner, out_shape, backward)
     # A complex mean: its parts are two real means, side by side.
     parts = X.as_real()
-    pair_positions = [] if k == 0 else [2 * p + part for start in range(0, len(positions), k) for part in (0, 1) for p in positions[start : start + k]]
+    pair_positions = _pair_positions(X.array.shape, axes)
     component = fmt.component
     inner = product("mean", parts.take(pair_positions, (2 * outer, k)), repeated_operand(_ONE, "float", k, component), out.component,
                     rounding, overflow, component, name="mean", exact_terms=True, workers=workers, divisor=divisor)
@@ -136,9 +136,7 @@ def _mean_backward(x, grad, axis=None, *, keepdims: bool = False, dtype: Format 
     positions, outer, k, out_shape = _reduction_groups(X.array.shape, axes, keepdims)
     G = grad_operand("mean", grad, out_shape, X.array.dtype)
     # Element p of x was averaged into output source[p].
-    source = [0] * X.array.size
-    for at, p in enumerate(positions):
-        source[p] = at // k if k else 0
+    source = _group_places(X.array.shape, axes, groups=True)
     shape = X.array.shape
     inner = _quotient("mean.backward", G.take(source, shape), max(k, 1), dtype=out, rounding=rounding, overflow=overflow, workers=workers)
     return combined("mean.backward", {"grad_x": inner})
@@ -268,6 +266,347 @@ def _pytorch_tree(n: int, half: bool) -> tuple:
     return max(best_h, 1), best_s2
 
 
+def _tree_states(counts: list, exact: int) -> tuple:
+    """Each thread's sequential Welford pass over its elements: (count, height, count roundings) per thread and the passes'
+    share of S2 (element i joins a block of i at height i). A thread's count is converted from an integer, one rounding
+    past ``exact``."""
+    s2 = 0
+    states = []
+    for c in counts:
+        # the sum of h**2 for h = 1 .. c - 1
+        s2 += (c - 1) * c * (2 * c - 1) // 6 if c else 0
+        states.append((c, c - 1, int(c > exact)) if c else (0, 0, 0))
+    return states, s2
+
+
+def _merged(a: tuple, b: tuple, acc: list, exact: int) -> tuple:
+    """Chan's merge of two blocks (count, height, count roundings), merging an empty one a no-op; acc[0] gains min(na, nb)
+    h**2. The merged count is the sum of the two counts as the format holds them: one more rounding past ``exact``."""
+    if a[0] == 0:
+        return b
+    if b[0] == 0:
+        return a
+    h = max(a[1], b[1]) + 1
+    acc[0] += min(a[0], b[0]) * h * h
+    return a[0] + b[0], h, max(a[2], b[2]) + int(a[0] + b[0] > exact)
+
+
+def _warp_reduce(lanes: list, acc: list, exact: int) -> tuple:
+    """CUDA's WarpReduce over 32 lanes: lane i merges lane i + 16, 8, 4, 2, and 1; lane 0's block."""
+    lanes = lanes + [(0, 0, 0)] * (32 - len(lanes))
+    for offset in (16, 8, 4, 2, 1):
+        # only lanes below the offset hold a block that reaches lane 0's result
+        lanes = [_merged(lanes[i], lanes[i + offset], acc, exact) for i in range(offset)]
+    return lanes[0]
+
+
+def _block_tree(counts: list, exact: int) -> tuple:
+    """H, S2, and the most count roundings of a block's threads (counts per thread, a multiple of 32 threads): each warp's
+    WarpReduce, then the warps' results by a second WarpReduce in warp 0."""
+    states, s2 = _tree_states(counts, exact)
+    acc = [s2]
+    warps = [_warp_reduce(states[w : w + 32], acc, exact) for w in range(0, len(states), 32)]
+    top = _warp_reduce(warps, acc, exact) if len(warps) > 1 else warps[0]
+    return top[1], acc[0], top[2]
+
+
+def _strided(total: int, threads: int, unit: int) -> list:
+    """Elements per thread where thread t takes the units t, t + threads, ... of `unit` elements each (the last unit may
+    be short: none here, as the callers' totals are multiples)."""
+    units = total // unit
+    return [unit * len(range(t, units, threads)) for t in range(threads)]
+
+
+@functools.lru_cache(maxsize=256)
+def _cuda_tree(n: int, D: int, G: int, vec: int, p: int) -> tuple:
+    """The height H, the sum S2 of ``min(na, nb) h**2`` over the merges, and the most roundings in any count, of CUDA's
+    group_norm statistics trees for a group of ``n`` elements of ``D`` channels among ``G`` groups, ``vec`` elements to 16
+    bytes, counts held in a format of precision ``p`` (PyTorch 2.15, ``group_norm_kernel.cu`` and ``block_reduce.cuh``;
+    ``proofs/group_norm.md``, CUDA's tree): the largest of each over the trees it may take. ``RowwiseMomentsCUDAKernel``:
+    512 threads (32 below 512 elements), thread t a sequential pass over the 16-byte vectors t, t + 512, ... (or single
+    elements where n is not a multiple of ``vec``, or the data is not aligned), then each warp's WarpReduce and the warps'
+    results by a second; the channels-last kernel takes the same tree on single elements; for D of 1 or 2 with G >= 4,
+    ``RowwiseMomentsChannelsLastSmallDCUDAKernel``: 256 / (4 D) threads to a channel, each a sequential pass over every
+    (256 / (4 D))th position, then one thread merging them all in turn. A count is exact up to 2**p; past that, each
+    conversion of a thread's count and each sum of two counts is one rounding (``WelfordOps``' ``nf``)."""
+    if n <= 1:
+        return 1, 0, 0
+    exact = 1 << p
+    threads = 512 if n >= 512 else 32
+    trees = [_block_tree(_strided(n, threads, 1), exact)]
+    if n % vec == 0 and vec > 1:
+        trees.append(_block_tree(_strided(n, threads, vec), exact))
+    if D in (1, 2) and G >= 4 and n % D == 0:
+        per = 256 // (4 * D)
+        hw = n // D
+        states, s2 = _tree_states([len(range(t, hw, per)) for _ in range(D) for t in range(per)], exact)
+        acc = [s2]
+        top = (0, 0, 0)
+        for state in states:
+            top = _merged(top, state, acc, exact)
+        trees.append((top[1], acc[0], top[2]))
+    return max(1, max(t[0] for t in trees)), max(t[1] for t in trees), max(t[2] for t in trees)
+
+
+@functools.lru_cache(maxsize=256)
+def _rows_tree(n: int, p: int) -> tuple:
+    """H, S2, and the most count roundings of CUDA layer_norm's ``RowwiseMomentsCUDAKernel`` for a row of ``n`` elements,
+    counts held in a format of precision ``p`` (PyTorch 2.15, ``layer_norm_kernel.cu`` and ``block_reduce.cuh``;
+    ``proofs/layer_norm.md``, CUDA's trees): 512 threads, thread t a sequential pass over the elements t, t + 512, ...,
+    then each warp's WarpReduce and the 16 warps' results by a second."""
+    if n <= 1:
+        return 1, 0, 0
+    return _block_tree(_strided(n, 512, 1), 1 << p)
+
+
+# ---- CUDA batch_norm's statistics trees, per level (proofs/var.md, The tree lemma per level; proofs/batch_norm.md)
+
+def _up(q) -> float:
+    """A rational rounded up to a float64 value (a dyadic the C reads exactly)."""
+    q = Fraction(q)
+    f = float(q)
+    return math.nextafter(f, math.inf) if Fraction(f) < q else f
+
+
+class _Level:
+    """A block's mean bound E = alpha u(3 D + R) + beta u R + kappa eta (each coefficient rounded up) and the merges'
+    W = the sum of min(na, nb) (2.02 E + u D)**2 as a quadratic form in (u(3D+R), u R, u D, eta), with its count and
+    height."""
+
+    __slots__ = ("n", "h", "alpha", "beta", "kappa")
+
+    def __init__(self, n, h, alpha, beta, kappa):
+        self.n, self.h, self.alpha, self.beta, self.kappa = n, h, alpha, beta, kappa
+
+
+def _form_add(W: list, scale, alpha, beta, kappa) -> None:
+    """W += scale (2.02 E + u D)**2 for E's coefficients: (a A + b B + C + k H)**2 with A = u(3D+R), B = u R, C = u D, H = eta."""
+    a, b, k = Fraction(202, 100) * alpha, Fraction(202, 100) * beta, Fraction(202, 100) * kappa
+    terms = {"AA": a * a, "AB": 2 * a * b, "AC": 2 * a, "AH": 2 * a * k, "BB": b * b, "BC": 2 * b, "BH": 2 * b * k, "CC": 1, "CH": 2 * k, "HH": k * k}
+    for i, name in enumerate(_FORM):
+        W[i] = _up(Fraction(W[i]) + scale * terms[name])
+
+
+_FORM = ("AA", "AB", "AC", "AH", "BB", "BC", "BH", "CC", "CH", "HH")
+
+
+def _run_levels(c: int, u: Fraction, W: list, exact: int | None = None) -> _Level:
+    """A thread's sequential Welford pass of c elements: each added element grows E to E' = (E + 1.01 A + 3 eta) /
+    (1 - 7.07 u) (var.md's per-level step; a division by a rounded reciprocal within 1.65 u is inside its budget), and W
+    gains the add's (2.02 E' + u D)**2 (min(na, nb) = 1): its term's factor fl(x - m') carries the new mean's error. With
+    ``exact`` (cuDNN's reciprocal of the count, rcp.approx(k)), an add whose count k is past ``exact`` takes the count's
+    own rounding too, 0.66 u beyond that budget: E' = (E + 1.235 A + 3 eta) / (1 - 8.42 u) (var.md, Counts past the
+    format's exact integers)."""
+    alpha = beta = kappa = 0.0
+    shrink = 1 - Fraction(707, 100) * u
+    # the add past exact: 1.02 (0.66 u)(D + 2 E), with u D <= A / 3
+    shrink_past = 1 - Fraction(842, 100) * u
+    for k in range(2, c + 1):
+        past = exact is not None and k > exact
+        step, divisor = (Fraction(1235, 1000), shrink_past) if past else (Fraction(101, 100), shrink)
+        alpha = _up((Fraction(alpha) + step) / divisor)
+        beta = _up(Fraction(beta) / divisor)
+        kappa = _up((Fraction(kappa) + 3) / divisor)
+        _form_add(W, 1, alpha, beta, kappa)
+    return _Level(c, max(c - 1, 0), alpha, beta, kappa)
+
+
+class _Counts:
+    """How PyTorch's batch_norm kernel holds its counts, for the merges' bounds: ``ub`` the compute format's unit roundoff
+    (the unit E's coefficients count in), ``exact`` the largest count the compute format holds exactly (n and o_n are
+    converted to it), and the merge's factor 1 / fmaxf(1, n + o_n), whose count is converted to float32 whatever the
+    format: exact up to 2**24, else within 2**-24 of itself. ``s`` is the largest merge's sum-of-squares term's relative
+    error in units of ub (5.1 with exact counts)."""
+
+    __slots__ = ("ub", "exact", "s")
+
+    def __init__(self, p: int) -> None:
+        self.ub, self.exact, self.s = Fraction(1, 1 << p), 1 << p, Fraction(51, 10)
+
+    def errors(self, n: int, N: int) -> tuple:
+        """(c_n, c_N): the relative errors of the counts n (the larger block's) and N as the merge uses them."""
+        c_n = self.ub if n > self.exact else Fraction(0)
+        c_N = Fraction(1, 1 << 24) if N > (1 << 24) else Fraction(0)
+        return c_n, c_N / (1 - c_N)
+
+
+def _merge_levels(a: _Level, b: _Level, u: Fraction, W: list, counts: _Counts) -> _Level:
+    """PyTorch's batch_norm kernel's weighted merge (five roundings: E grows to (max E + 4.03 u R + 5 eta) / (1 - 4.1 u)) and
+    W gains min(na, nb) (2.02 max E + u D)**2; with an empty block two roundings of the mean, (E + 3.03 u R + 2 eta) /
+    (1 - 3.1 u), and nothing in W; two empty blocks stay empty. A count past its format's exact integers adds its rounding
+    (``_Counts``): the 4.03 (3.03) becomes ((1 + 4.03 ub)(1 + c_n)(1 + c_N) - 1) / ub, the divisor's term grows by the
+    same excess, and the sum-of-squares term's 5.1 ub becomes (1 + 5.1 ub)(1 + c_n)**2 (1 + c_N) - 1 (var.md, Counts
+    past the format's exact integers)."""
+    if a.n == 0 and b.n == 0:
+        return a
+    ub = counts.ub
+    if a.n == 0 or b.n == 0:
+        s = a if a.n else b
+        c_n, c_N = counts.errors(s.n, s.n)
+        grow = ((1 + Fraction(303, 100) * ub) * (1 + c_n) * (1 + c_N) - 1) / ub
+        shrink = 1 - Fraction(31, 10) * u - (grow - Fraction(303, 100)) * ub
+        return _Level(s.n, s.h + 1, _up(Fraction(s.alpha) / shrink), _up((Fraction(s.beta) + grow) / shrink),
+                      _up((Fraction(s.kappa) + 2) / shrink))
+    alpha, beta, kappa = max(a.alpha, b.alpha), max(a.beta, b.beta), max(a.kappa, b.kappa)
+    _form_add(W, min(a.n, b.n), alpha, beta, kappa)
+    c_n, c_N = counts.errors(max(a.n, b.n), a.n + b.n)
+    grow = ((1 + Fraction(403, 100) * ub) * (1 + c_n) * (1 + c_N) - 1) / ub
+    counts.s = max(counts.s, ((1 + Fraction(51, 10) * ub) * (1 + c_n) ** 2 * (1 + c_N) - 1) / ub)
+    shrink = 1 - Fraction(41, 10) * u - (grow - Fraction(403, 100)) * ub
+    return _Level(a.n + b.n, max(a.h, b.h) + 1, _up(Fraction(alpha) / shrink), _up((Fraction(beta) + grow) / shrink),
+                  _up((Fraction(kappa) + 5) / shrink))
+
+
+def _butterfly(states: list, u: Fraction, W: list, counts: _Counts) -> _Level:
+    """An XOR butterfly over lanes as lane 0 sees it: offset 2**i merges adjacent blocks of 2**i lanes."""
+    level = list(states)
+    while len(level) > 1:
+        level = [_merge_levels(level[j], level[j + 1], u, W, counts) for j in range(0, len(level), 2)]
+    return level[0]
+
+
+@functools.lru_cache(maxsize=128)
+def _bn_native_levels(N: int, HW: int, p: int) -> tuple:
+    """The per-level form of PyTorch's ``batch_norm_collect_statistics_kernel`` (``Normalization.cuh``, PyTorch 2.15) for a
+    channel of N images of HW positions in a compute format of precision p: blocks of (tf, 512 / tf) threads, tf the first
+    of 32, 64, 128, 256 at least HW (else 512); thread (x, y) a Welford pass over images y, y + 512 / tf, ... and in each
+    the positions x, x + tf, ...; each warp's XOR butterfly, then the 16 warps' results by another (lanes past them empty).
+    The steps' divisors take u at most 2**-24 (the merge's factor goes through float32), E's coefficients count in the
+    format's own u, and counts past the format's exact integers add their roundings (``_Counts``). (alpha, beta, kappa,
+    the 10 coefficients of W, H, and the sum-of-squares term's coefficient: 0 where it is var.md's 5.1)."""
+    u = Fraction(1, 1 << min(p, 24))
+    counts = _Counts(p)
+    tf = next((t for t in (32, 64, 128, 256) if HW <= t), 512)
+    by = 512 // tf
+    W = [0.0] * 10
+    runs = {}
+    lanes = []
+    for t in range(512):
+        c = len(range(t // tf, N, by)) * len(range(t % tf, HW, tf))
+        if c not in runs:
+            Wc = [0.0] * 10
+            # a thread's count past the exact integers: converted, then an IEEE division, inside the add's budget
+            runs[c] = (_run_levels(c, u, Wc) if c else _Level(0, 0, 0.0, 0.0, 0.0), Wc)
+        level, Wc = runs[c]
+        for i in range(10):
+            W[i] = _up(Fraction(W[i]) + Fraction(Wc[i]))
+        lanes.append(level)
+    warps = [_butterfly(lanes[32 * w : 32 * w + 32], u, W, counts) for w in range(16)]
+    top = _butterfly(warps + [_Level(0, 0, 0.0, 0.0, 0.0)] * 16, u, W, counts)
+    s = 0.0 if counts.s == Fraction(51, 10) else _up(counts.s)
+    return top.alpha, top.beta, top.kappa, tuple(W), top.h, s
+
+
+def _shuffled_down(states: list, u: Fraction, W: list, counts: _Counts) -> _Level:
+    """A shuffle-down reduction over a power of two of lanes as lane 0 sees it: lane i merges lane i + offset for the
+    offsets half the lanes, a quarter, ..., 1 (only lanes below the offset reach lane 0's result)."""
+    level = list(states)
+    offset = len(level) // 2
+    while offset:
+        level = [_merge_levels(level[i], level[i + offset], u, W, counts) for i in range(offset)]
+        offset //= 2
+    return level[0]
+
+
+@functools.lru_cache(maxsize=128)
+def _ln_vectorized_levels(n: int, p: int) -> tuple:
+    """The per-level form of CUDA layer_norm's ``vectorized_layer_norm_kernel`` (``layer_norm_kernel.cu``'s
+    ``compute_stats``, PyTorch 2.15) for a row of n elements, n a multiple of 4 and at most 2**24, in a compute format of
+    precision p: a block of (32, 4) threads, thread t a Welford pass (``cuWelfordOnlineSum``: the ratio by a rounded
+    reciprocal) over the 4-element vectors t, t + 128, ...; each warp's shuffle-down reduction (``cuWelfordCombine``, a
+    weighted merge whose empty blocks are merged too), then the 4 warps' results by the same halving through shared
+    memory. The counts are float32 values, exact below 2**24. The tuple of ``_bn_native_levels``."""
+    u = Fraction(1, 1 << min(p, 24))
+    counts = _Counts(p)
+    W = [0.0] * 10
+    runs = {}
+    lanes = []
+    vectors = n // 4
+    for t in range(128):
+        c = 4 * len(range(t, vectors, 128))
+        if c not in runs:
+            Wc = [0.0] * 10
+            runs[c] = (_run_levels(c, u, Wc) if c else _Level(0, 0, 0.0, 0.0, 0.0), Wc)
+        level, Wc = runs[c]
+        for i in range(10):
+            W[i] = _up(Fraction(W[i]) + Fraction(Wc[i]))
+        lanes.append(level)
+    warps = [_shuffled_down(lanes[32 * w : 32 * w + 32], u, W, counts) for w in range(4)]
+    top = _shuffled_down(warps, u, W, counts)
+    s = 0.0 if counts.s == Fraction(51, 10) else _up(counts.s)
+    return top.alpha, top.beta, top.kappa, tuple(W), max(top.h, 1), s
+
+
+@functools.lru_cache(maxsize=128)
+def _cudnn_thread_levels(c: int, p: int) -> tuple:
+    """cuDNN ``kernel_NCHW``'s largest thread: a Welford pass of c elements with the reciprocal by rcp.approx (within
+    1.65 u, inside var.md's budget for the ratio and the product; a count past 2**p adds its conversion).
+    (alpha, beta, kappa, W's 10 coefficients, H)."""
+    W = [0.0] * 10
+    level = _run_levels(c, Fraction(1, 1 << p), W, 1 << p)
+    return level.alpha, level.beta, level.kappa, tuple(W), level.h
+
+
+def _cudnn_kernel(n: int, N: int, fmt_name: str, even: bool) -> tuple:
+    """cuDNN's NCHW kernel choice (cudnn-batchnorm-model.md, Which kernel runs): ("nchw", P, largest thread's count) or
+    ("singleread", depth). float64 always, float32 and float16 past 12,288 elements a channel (float16 with an even H W
+    past 45,056), take kernel_NCHW; smaller channels singleread (singleread_spec for float16 with an even H W)."""
+    hw = n // N
+    limit = 45056 if (fmt_name == "float16" and even) else 12288
+    if fmt_name == "float64" or n > limit:
+        P = 512 if N == 1 else 32 if hw < 1024 else 128 if hw < 4096 else 512
+        return ("nchw", P, -(-N // (512 // P)) * -(-hw // P))
+    k = 2 * -(-n // 1024) if (fmt_name == "float16" and even) else -(-n // 512)
+    return ("singleread", k - 1 + 9)
+
+
+def _pair(f: float) -> tuple:
+    """A float64 value as (m, e) with m 2**e, m of at most 53 bits."""
+    if f == 0:
+        return 0, 0
+    frac, e = math.frexp(f)
+    return int(frac * (1 << 53)), e - 53
+
+
+def _levels(tree: tuple, n: int, C, real) -> tuple:
+    """The C's per-level descriptor (kind, H, T, L, alpha, beta, kappa, q0 .. q9, s) of a kernel's tree for a channel of n
+    elements in the compute format C: ("bn", N, HW) PyTorch's batch_norm kernel; ("ln_vectorized",) its layer_norm
+    vectorized kernel; ("cudnn", N, even) cuDNN's, as it picks
+    its kernel by n, N, the format and whether H W is even. s is the batch_norm kernel's sum-of-squares term's
+    coefficient where a count past the exact integers raises it (else 0); cuDNN's counts n and the threads' n_t past 2**p
+    are counted by the C, from n and L."""
+    p = C.precision
+    if tree[0] in ("bn", "ln_vectorized"):
+        alpha, beta, kappa, q, H, s = _bn_native_levels(tree[1], tree[2], p) if tree[0] == "bn" else _ln_vectorized_levels(n, p)
+        return (0, H, 0, 0) + tuple(_pair(v) for v in (alpha, beta, kappa) + q + (s,))
+    kernel = _cudnn_kernel(n, tree[1], real.name, tree[2])
+    if kernel[0] == "singleread":
+        return (2, 1, 0, kernel[1]) + tuple((0, 0) for _ in range(14))
+    alpha, beta, kappa, q, H = _cudnn_thread_levels(kernel[2], p)
+    return (1, H, 512, kernel[2]) + tuple(_pair(v) for v in (alpha, beta, kappa) + q) + ((0, 0),)
+
+
+# PyTorch's CPU RowwiseMoments, one variant per build PyTorch publishes CPU wheels for (proofs/var.md, PyTorch's CPU
+# kernel, replayed): (float32 lanes, fmadd fused, scalar code contracted, its CPUs' flush rules), float64 at half the
+# lanes. In turn: macOS arm64 and Linux aarch64; Windows arm64; Windows x86_64; Linux x86_64 and s390x, and Arm SVE256;
+# x86_64 CPUs without AVX2. The flush rules are emulate.c's: 1 ARM's (a result whose exact value is below 2**emin is
+# zero), 2 x86's (one that stays below 2**emin rounded to p bits). Adjacent variants with the same lanes, fmadd, and flush
+# share their lanes' pass.
+_KERNEL_BUILDS = ((4, 1, 1, (1,)), (4, 1, 0, (1,)), (8, 1, 0, (2,)), (8, 1, 1, (2, 1)), (8, 0, 0, (2,)))
+
+
+def _spliced(found: Bounds, other: Bounds, rows: list) -> Bounds:
+    """``found`` with ``other``'s bounds at the elements ``rows``."""
+    arrays = []
+    for mine, theirs in zip(found._arrays(), other._arrays()):
+        size = mine.dtype.itemsize
+        data, source = bytearray(mine.buffer), bytes(theirs.buffer)
+        for o in rows:
+            data[o * size : (o + 1) * size] = source[o * size : (o + 1) * size]
+        arrays.append(Array(mine.dtype, mine.shape, bytes(data), byteorder=mine.byteorder))
+    return Bounds(*arrays)
+
+
 def _var_core(op: str, x, axis, correction, keepdims: bool, dtype, rounding, overflow, workers, welford: bool, root: bool = False,
               tree: bool = False, of_mean: bool = False) -> tuple:
     """var's single-output result (named ``var``) with the default two-pass bounds, or with
@@ -300,7 +639,15 @@ def _var_core(op: str, x, axis, correction, keepdims: bool, dtype, rounding, ove
         centre = mean(X, axis=axis, keepdims=keepdims, dtype=out, rounding=rounding, overflow=overflow, workers=workers)
         rounded, exact_entries = centre._single(), centre.exact
         encodings = bytes(take_elements(rounded, range(rounded.size), (rounded.size,)).buffer)
-    shape_tree = (None, None, *(_pytorch_tree(k, real.itemsize == 2) if tree and k > 1 else (0, 0)), of_mean) if welford else ()
+    if isinstance(tree, tuple):
+        # a known kernel's tree: CUDA's group trees ("cuda", D, G), layer_norm's ("ln_rows",), or per level batch_norm's
+        # ("bn", N, HW), cuDNN's ("cudnn", N, even), or layer_norm's vectorized kernel's ("ln_vectorized",), by the compute
+        # format, below
+        trees = (0, 0)
+    else:
+        trees = _pytorch_tree(k, real.itemsize == 2) if tree and k > 1 else (0, 0)
+    # the C's (means, mean_layout, H, S2, of_mean)
+    shape_tree = (None, None, *trees, of_mean) if welford else ()
     steps = {}
 
     def held(C) -> Format:
@@ -331,6 +678,47 @@ def _var_core(op: str, x, axis, correction, keepdims: bool, dtype, rounding, ove
         return steps[C]
 
     def tolerance(compute, ulps, flush, standard, workers=None) -> dict[str, Bounds]:
+        found = replayed(compute, flush, standard, workers)
+        if found is None:
+            return lemma(compute, ulps, flush, standard, workers)
+        bounds, bad = found
+        if bad:
+            # rows whose replay or reference is not finite take the lemma's bounds
+            bounds = _spliced(bounds, lemma(compute, ulps, flush, standard, workers)["var"], bad)
+        return {"var": bounds}
+
+    def replayed(compute, flush, standard, workers):
+        """PyTorch's CPU kernel replayed (proofs/var.md, PyTorch's CPU kernel, replayed): the hull of its builds' means
+        or variances, with the rows whose values are not all finite; None where the model does not apply (another tree,
+        a correction, a compute format other than the kernel's, the any-order standard, an earlier result's values)."""
+        if not (welford and tree is True and len(rows) == 1 and c == 0 and k) or check_standard(standard) != "normal":
+            return None
+        C = compute_format(compute, real)
+        if C != compute_format(None, real) or rows[0].uncertain:
+            return None
+        values = rows[0].array
+        data = bytes(values.buffer), values.dtype._layout, values.byteorder == "big"
+        scale = 1 if C.precision <= float32.precision else 2
+        # each build unflushed, and with flush also by its CPUs' rules
+        variants = tuple((lanes // scale, fused, contracted, 0) for lanes, fused, contracted, _ in _KERNEL_BUILDS)
+        if flush:
+            variants += tuple((lanes // scale, fused, contracted, f) for lanes, fused, contracted, rules in _KERNEL_BUILDS for f in rules)
+        half = real.precision < float32.precision
+        found = _native.run([functools.partial(_native.welford_variants, *data, k, C._layout, variants, half, out._layout, *codes, o0, o1)
+                             for o0, o1 in tiles], workers)
+        size = out.itemsize
+        per = [bytearray() for _ in variants]
+        for (o0, o1), pair in zip(tiles, found):
+            part = pair[0 if of_mean else 1]
+            step = (o1 - o0) * size
+            for v in range(len(variants)):
+                per[v] += part[v * step : (v + 1) * step]
+        arrays = [Array(out, out_shape, bytes(b)) for b in per]
+        reference = Array(out, out_shape, encodings)
+        bad = [o for o, values in enumerate(zip(reference.scalars(), *(a.scalars() for a in arrays))) if not all(math.isfinite(v) for v in values)]
+        return _widest(reference, [exact_bounds(a) for a in arrays], workers, hold=True), bad
+
+    def lemma(compute, ulps, flush, standard, workers=None) -> dict[str, Bounds]:
         C = compute_format(compute, real)
         with_radii = [_var_set(r, r, r.radius(compute, ulps, flush, standard, workers), C if flush else None, workers) for r in rows]
         radii = tuple(found[1] for found in with_radii)
@@ -350,23 +738,44 @@ def _var_core(op: str, x, axis, correction, keepdims: bool, dtype, rounding, ove
                 means = (tuple(little), fmt_m._layout)
         w = bound_precision(C, out)
         size = out.itemsize
+        levels = ()
+        if isinstance(tree, tuple) and tree[0] in ("bn", "cudnn", "ln_vectorized") and welford:
+            levels = (None, None, 0, 0, of_mean, _levels(tree, k, C, real))
+        elif isinstance(tree, tuple) and welford:
+            # CUDA's group trees, with the input's elements to 16 bytes, or layer_norm's RowwiseMomentsCUDAKernel: WelfordOps
+            # holds its counts in the compute format (at most the accumulation format, float32, or float64 for a float64
+            # input), exact up to 2**p and past that rounded, which the bound counts (proofs/var.md, Counts past the format's
+            # exact integers)
+            p = min(C.precision, 53 if real.precision > 24 else 24)
+            if k <= 1:
+                H, S2, count_r = 0, 0, 0
+            elif tree[0] == "ln_rows":
+                H, S2, count_r = _rows_tree(k, p)
+            else:
+                H, S2, count_r = _cuda_tree(k, tree[1], tree[2], 16 // real.itemsize, p)
+            if S2 >= 1 << 63:
+                # S2 past the C's 64-bit integers: no bound at any output
+                marks, S2 = b"\x01" * outer, 0
+            levels = (None, None, H, S2, of_mean, None, count_r)
         calls = [functools.partial(_native.var_welford, tuple(found[0] for found in with_radii), None if radii[0] is None else radii, marks, k, c.numerator,
                                    c.denominator, C._layout, flush, out._layout, float64._layout, *codes, w, encodings[o0 * size : o1 * size], o0, o1, *means,
-                                   *shape_tree) for o0, o1 in tiles]
+                                   *(levels or shape_tree)) for o0, o1 in tiles]
         tols, lows, highs, set_flags = _native.joined(_native.run(calls, workers), 4)
         return {"var": Bounds(Array(float64, out_shape, tols), Array(out, out_shape, lows), Array(out, out_shape, highs), Array(uint8, out_shape, set_flags))}
 
     def normal(compute, flush, workers=None) -> dict[str, Array]:
-        if welford and tree and len(rows) == 1 and c == 0 and not k:
+        if welford and tree is True and len(rows) == 1 and c == 0 and not k:
             # layer_norm's moments of no elements: no step rounds, so the answer is the reference's
             return {"var": rounded}
-        if welford and tree and len(rows) == 1 and c == 0:
+        if welford and tree is True and len(rows) == 1 and c == 0:
             # layer_norm's moments: PyTorch's CPU kernel at the narrowest vector, 4 lanes up to float32's precision and 2 above
             C = compute_format(compute, real)
             values = rows[0].normal(compute, flush, workers)
             data = bytes(values.buffer), values.dtype._layout, values.byteorder == "big"
             lanes = 4 if C.precision <= float32.precision else 2
-            calls = [functools.partial(_native.welford_normal, *data, k, C._layout, flush, lanes, of_mean, out._layout, *codes, o0, o1) for o0, o1 in tiles]
+            half = real.precision < float32.precision and C == compute_format(None, real)
+            calls = [functools.partial(_native.welford_normal, *data, k, C._layout, flush, lanes, of_mean, half, out._layout, *codes, o0, o1)
+                     for o0, o1 in tiles]
             return {"var": Array(out, out_shape, b"".join(_native.run(calls, workers)))}
         if welford:
             raise NotImplementedError("var_welford has no normal answer: its rounding sequence depends on how the blocks are merged")
@@ -450,11 +859,7 @@ def _var_backward(x, grad, axis=None, *, correction=1, keepdims: bool = False, d
     parts = _real_parts(X)
     g_data = bytes(G.array.buffer), G.array.dtype._layout, G.array.byteorder == "big"
     # the entries come row by row, each output's elements in turn; back[p] is where element p of x lies among them
-    back = None
-    if not isinstance(positions, range):
-        back = [0] * size
-        for at, p in enumerate(positions):
-            back[p] = at
+    back = None if isinstance(positions, range) else _group_places(shape, axes)
     per_part = []
     for P in parts:
         rows = P.take(positions, (outer, k))
@@ -463,8 +868,8 @@ def _var_backward(x, grad, axis=None, *, correction=1, keepdims: bool = False, d
         encodings, flags, midpoints = _native.joined(found, 3)
         if back is not None:
             encodings = bytes(take_elements(Array(part, (size,), encodings), back, (size,)).buffer)
-            flags = bytes(flags[at] for at in back)
-            midpoints = b"".join(midpoints[at * 24 : at * 24 + 24] for at in back)
+            flags = _native.take_records(flags, 1, back)
+            midpoints = _native.take_records(midpoints, 24, back)
         per_part.append((encodings, flags, midpoints))
     if len(per_part) == 2:
         (er_, fr, mr), (ei, fi, mi) = per_part
@@ -481,9 +886,7 @@ def _var_backward(x, grad, axis=None, *, correction=1, keepdims: bool = False, d
         dof = Fraction(k) - c
         # the scalar 2 / (count - correction), computed in float64 and rounded to the dtype, as a tensor takes a Python scalar
         scale = float("inf") if dof == 0 else Array.from_values(real, (1,), [2.0 / float(dof)]).tolist()[0]
-        source = [0] * size
-        for at, p in enumerate(positions):
-            source[p] = at // k if k else 0
+        source = _group_places(shape, axes, groups=True)
         scaled = multiply(G.take(source, shape), scale, workers=workers)
         for P in parts:
             values = P.take(range(size), shape)
@@ -633,7 +1036,6 @@ def _std_backward(x, grad, axis=None, *, correction=1, keepdims: bool = False, d
     """
     X = _float_input("std", x)
     fmt = X.array.dtype
-    real = fmt.component if fmt.kind == "complex" else fmt
     out = output_format(dtype, fmt)
     part = out.component if out.kind == "complex" else out
     options = encode_options(out, rounding, overflow)
@@ -645,14 +1047,8 @@ def _std_backward(x, grad, axis=None, *, correction=1, keepdims: bool = False, d
     shape, size = X.array.shape, X.array.size
     parts = _real_parts(X)
     g_data = bytes(G.array.buffer), G.array.dtype._layout, G.array.byteorder == "big"
-    back = None
-    source = [0] * size  # the output each element was reduced into
-    for at, p in enumerate(positions):
-        source[p] = at // k if k else 0
-    if not isinstance(positions, range):
-        back = [0] * size
-        for at, p in enumerate(positions):
-            back[p] = at
+    source = _group_places(shape, axes, groups=True)  # the output each element was reduced into
+    back = None if isinstance(positions, range) else _group_places(shape, axes)
     rows = [P.take(positions, (outer, k)) for P in parts]
     sets = [_var_set(r, r, workers=workers)[0] for r in rows]
     per_part = []
@@ -663,8 +1059,8 @@ def _std_backward(x, grad, axis=None, *, correction=1, keepdims: bool = False, d
         encodings, flags, midpoints = _native.joined(found, 3)
         if back is not None:
             encodings = bytes(take_elements(Array(part, (size,), encodings), back, (size,)).buffer)
-            flags = bytes(flags[at] for at in back)
-            midpoints = b"".join(midpoints[at * 24 : at * 24 + 24] for at in back)
+            flags = _native.take_records(flags, 1, back)
+            midpoints = _native.take_records(midpoints, 24, back)
         per_part.append((encodings, flags, midpoints))
     if len(per_part) == 2:
         (er_, fr, mr), (ei, fi, mi) = per_part
@@ -697,7 +1093,6 @@ def _std_backward(x, grad, axis=None, *, correction=1, keepdims: bool = False, d
                    zip(result.low.reshape((outer,)).tolist(), result.high.reshape((outer,)).tolist(), result.flags.reshape((outer,)).tolist())]
         if any(certain):
             zero = spread(certain)
-            n = (len(zero),)
             pieces = [bytearray(bytes(a.buffer)) for a in found._arrays()]
             widths = (8, part.itemsize, part.itemsize, 1)
             for at, dead in enumerate(zero):

@@ -52,7 +52,11 @@ Three points are expm1's own.
 - expm1 takes both signs, so no value of S(v) is left out.
 - An uncertain input's range maps end to end; an end that is 0 gives 0, an
   x_hi at or past 2**21 gives a point beyond every format, and an x_lo at
-  or below -2**21 gives the lower end -1 and the upper end -1 + 2**-w.
+  or below -2**21 gives the lower end -1 and the upper end -1 + 2**-w. The
+  library values of the v below 0 lie above -1 - u ulp_C(1/2): a v in
+  (-1, -1/2] has ulp_C(v) = ulp_C(1/2), and one above -1/2 a smaller unit.
+  So for f(x_lo) < 0 their lowest, f(x_lo) - u ulp_C(|f(x_lo)|), is held at
+  -1 - u ulp_C(1/2), where -1 itself would take the unit of 1's binade.
 - A stored value that may be +inf may give +inf, and one that may be NaN
   may give NaN. A stored -inf gives -1, so the lower end is at most -1
   there.
@@ -64,11 +68,14 @@ reference, special values included (`exp.md`, The backward).
 
 **The model.** PyTorch computes grad * (result + 1) on the forward's stored
 result. The model is that sum and that product, by `add` and `multiply`, on
-the forward's result as an earlier result: the library function within u
-units, the sum rounded in C, the product rounded in C, then the rounding to
-O. Its range is measured from this gradient's own reference (Lemma 3) and
-holds it (`foundations.md`, A chain's range holds the reference). The normal
-answer is the chain's.
+the forward's result read by its finite range: the library function within
+u units, the sum rounded in C, the product rounded in C, then the rounding
+to O, each step taken at the corners of its inputs' ranges (`foundations.md`,
+A step at the corners of its inputs' ranges). Its range is measured from
+this gradient's own reference (Lemma 3) and holds it, and over earlier
+results' boxes the exact gradient rounded once at each of their values
+(`foundations.md`, A chain's range holds the reference). The normal answer
+is the chain's.
 
 ## Complex inputs
 

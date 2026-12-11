@@ -37,7 +37,7 @@ from ._shapes import unravel
 from .any_of import _widest
 from .elementwise import multiply, subtract
 from .functions import _LIBRARY, DEFAULT_ULPS, exp
-from .reduction import _axes, _reduction_groups
+from .reduction import _axes, _group_places, _reduction_groups
 
 builtins_sum = sum
 
@@ -158,13 +158,10 @@ class _Rows:
     def __init__(self, X: Operand, axis, keepdims: bool = False) -> None:
         self.shape = X.array.shape
         self.size = X.array.size
-        axes = _axes(axis, X.array.ndim)
+        self._axes = axes = _axes(axis, X.array.ndim)
         self.positions, self.outer, self.k, self.out_shape = _reduction_groups(self.shape, axes, keepdims)
-        self.back = self._source = None
-        if not isinstance(self.positions, range):
-            self.back = [0] * self.size
-            for at, p in enumerate(self.positions):
-                self.back[p] = at
+        self._source = None
+        self.back = None if isinstance(self.positions, range) else _group_places(self.shape, axes)
         self.rows = X.take(self.positions, (self.outer, self.k))
         self.tiles = _native.tiles(self.outer, max(1, _TILE // max(self.k, 1)))
 
@@ -175,9 +172,7 @@ class _Rows:
     def spread(self, per_row: Operand) -> Operand:
         """An operand with one element per row, repeated at every element of the input."""
         if self._source is None:
-            self._source = [0] * self.size
-            for at, p in enumerate(self.positions):
-                self._source[p] = at // self.k
+            self._source = _group_places(self.shape, self._axes, groups=True)
         return per_row.take(self._source, self.shape)
 
     def elements(self, encodings: bytes, fmt: Format) -> Array:

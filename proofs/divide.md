@@ -108,7 +108,22 @@ other. So x is x itself or fl_32(x), and y is y itself or fl_32(y), and the
 cases are the outputs above for each of the four pairs: at most eight values.
 The reference, which uses x and y themselves, is among them. A nonzero
 integer never rounds to zero and no int64 or uint64 value overflows float32,
-so the conversion adds no special value.
+so the conversion adds no special value. Beside a floating-point operand the
+integers are read as `foundations.md`'s Integers read in a floating-point
+format says: x within its radius of itself, which holds its conversion to
+the promoted format (or that conversion's infinity, its flag, past float16's
+range). So is an integer scalar beside floating-point operands that no
+binary format of at most 64 bits holds (`multiply.md`). Beside complex
+operands such an n, an integer array of shape () beside complex ones of
+shape (), and each element n of an integer array beside a complex scalar
+(which gives the scalar's complex format, else complex64: `multiply.md`), is
+n + 0i, as PyTorch converts it: the kernels read its
+parts as those of any complex operand, n read in the parts' format within its
+radius and an exact +0, so the reference is Smith's formulas on the exact
+values and the bounds Lemma D's with that radius on the real part. The
+backward's chain divides by conj(n + 0i) = n - 0i, which has n's value: the
+sign of a zero part changes no bound, so the chain takes n, while the
+reference takes n - 0i exactly.
 
 **Flush to zero.** With `flush_to_zero`, an operand below its read threshold
 (`foundations.md`, Flush to zero between formats, R1; for an exact operand
@@ -127,7 +142,8 @@ An operand that is an earlier result is any value within its radius of its
 midpoint: x in [x_lo, x_hi] and y in [y_lo, y_hi] (`foundations.md`, Results
 as inputs).
 
-- If y's interval contains 0, the quotient is unbounded and may be an
+- If y's interval contains 0 (and x is not exactly 0, an infinity, or NaN:
+  below), the quotient is unbounded and may be an
   infinity or, where x's interval contains 0 too, NaN: the tolerance is
   infinite, the range holds every finite value, and the flags are set.
 - Otherwise the exact quotient's range is the interval spanned by the four
@@ -137,8 +153,40 @@ as inputs).
   Lemma 1 widens that interval for the rounding to C, and Lemma 3 gives the
   bounds. With flush, an end of y that is subnormal in C counts as a y
   interval that contains 0.
-- A stored operand that its flags allow to be an infinity or NaN leaves no
-  bound: a division can turn a non-finite value into a finite one
+- Where one real operand is exactly 0, an infinity, or NaN (no radius) and
+  the other is finite within a radius that is not 0, every quotient is a
+  zero, an infinity, or NaN, by IEEE 754's rules: a finite value over an
+  infinity is a zero of the signs' product, an infinity over a finite value
+  an infinity of the signs' product, a nonzero value over a zero an infinity
+  of the signs' product, 0 / 0 is NaN, and a NaN operand gives NaN. These
+  depend on the uncertain operand only through its sign and whether it is
+  0, so one value stands for each class its box holds: one above 0, one
+  below 0, and zeros of both signs where the box holds 0 (its radius covers
+  a read flushed to zero). An integer converted to float32 first adds the
+  infinity of each sign whose values the conversion may overflow, and an
+  operand's flags of infinities only add those infinities. The quotients of
+  these values are the outputs, their special values' flags set; the only
+  finite one is 0. *Proof.* Each class the box holds is taken, and the
+  rules above give every member of a class the same quotient. []
+- A real operand stored as NaN whose flags hold NaN and no infinity can
+  only be NaN, and gives NaN alone: IEEE division of NaN by anything, or of
+  anything by NaN, is NaN. Flags of NaN on a finite stored value (a square
+  root over a box reaching below 0) leave its finite values, so that
+  operand keeps the rule below. A complex operand keeps no bound, since a NaN
+  part can still give an infinite quotient.
+- A real operand with a finite value and a finite radius whose flags hold
+  infinities only (an integer whose conversion overflows the promoted
+  format, as past float16's range) is its finite values or those
+  infinities. Its finite values give the bounds above, and the infinities
+  add the quotient's own special values: an infinity over a finite y (or a
+  zero of y's sign) is an infinity of the signs' product, an infinity over
+  an infinity or NaN and an infinity or NaN over an infinity are NaN, with
+  their flags set, and a finite x over an infinity is a zero, which joins
+  the finite range. *Proof.* These are IEEE 754's
+  quotients of the operands' possible values, each pair taken; y's finite
+  values have one sign where the bounds above are finite. []
+- Any other stored operand that its flags allow to be an infinity or NaN
+  leaves no bound: a division can turn a non-finite value into a finite one
   (x / inf = 0), so the element gets every finite value and every flag
   (`foundations.md`, Results as inputs, last sentence).
 
@@ -324,7 +372,9 @@ divide is not a sum, so its normal answer is the model with every rounding
 made, each to nearest with ties to even, on the operands' normal values,
 then the final rounding (the scope's term, Normal answer):
 
-- real: fl_O(fl_C(x / y)), with integer operands converted to float32 first;
+- real: fl_O(fl_C(x / y)), with integer operands converted first to the
+  format F they promote to (`foundations.md`, Integers read in a
+  floating-point format), float32 where every operand is an integer;
 - complex: the steps of Smith's method above with each product rounded on
   its own, as normal accumulation rounds each product and then adds it.
 
@@ -340,6 +390,31 @@ each summed over the copies that broadcasting made of the operand, in the
 operand's shape (the conjugates drop out for real operands). Each element of
 the reference is that sum of exact fractions, rounded once. Integer operands
 have no gradient.
+
+**Summing the copies** (`quotient.c`, `sum_copies`). Where the copies' y
+differ, the sum's exact fraction grows with every copy (its denominator is
+about the product of theirs), so the reference forms it only where bounds
+cannot decide the rounding. Each copy's term n / d (g / y, or each part of
+g y / |y|^2 for complex values) is rounded down and up at a precision p, and
+the ends are added exactly: lo <= v <= hi for the element's exact value v.
+Equal ends are v. Ends of one sign whose encodings agree give v's encoding
+(`foundations.md`, Deciding a rounding by a sign, claim 1). The exact entry
+is v rounded to nearest at 128 bits, with a radius of half a unit unless v
+is such a value (`entries.c`). Where lo and hi lie strictly inside one
+interval between neighbouring values of 129 bits, which include every
+128-bit value and every midpoint of two, that rounding is constant on
+[lo, hi] and v is none of those values, so v's entry is lo's. Else p grows
+fourfold, up to 2**14 bits. The ends approach v, so only a v that is itself
+such a value or a rounding boundary stays undecided; past the cap the exact
+fractions are added. Each term n / d, d > 0, is N / K with K the odd part
+of d and N = n / 2**t the dyadic for d = K 2**t; the terms that share K are
+added first, their N exactly as dyadics, so that copies with one |y| (one
+|y|^2 for complex values) cancel there, whatever their signs: a sum that
+cancels to 0 over +-y pairs never forms the product of the copies'
+denominators. The groups' fractions, in the order of K, are then added in a
+balanced tree (pairs, then pairs of pairs), so that they grow evenly. A part with a non-finite term is the IEEE sum of
+those terms alone: a finite term does not change it. Each way rounds the
+same exact sum, so the reference is the one the sum in order gives.
 
 **The model** is PyTorch's formulas, step by step in C:
 

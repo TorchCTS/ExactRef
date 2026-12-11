@@ -84,13 +84,32 @@ out.
 ## Uncertain inputs
 
 An input that is an earlier result is any value in [x_lo, x_hi]. exp(-x)
-then lies in [exp(-x_hi), exp(-x_lo)], each end by Lemma X rounded outward;
-Lemma 1 with u widens it for the library function, and it is cut at zero.
-The sum 1 + t and the reciprocal are taken on intervals, each widened by
-Lemma 1 for a correct rounding, and Lemma 3 gives the bounds. Where the
-exponential's upper end passes C's largest value, the lower end of the
-output is 0. A stored -inf gives +0 and a stored +inf gives 1: the range is
-widened to hold them. A stored NaN may give NaN.
+then lies in [exp(-x_hi), exp(-x_lo)], each end by Lemma X rounded outward,
+and the library function's values within u units of it, each end widened at
+its own binade as exp's are (`exp.md`, Uncertain inputs), cut at zero.
+Where a library value may pass C's largest value it is an infinity, whose
+reciprocal is +0: the lower end of the output is 0, and the finite values
+of t end at C's largest value. The sum 1 + t and the reciprocal are taken
+on intervals, each end widened by Lemma 1 for a correct rounding at its own
+binade, the rounding being monotone (`foundations.md`, Lemma 1, One
+rounding at each end), and Lemma 3 gives the bounds. Each end is widened at
+its own binade because the interval of t may span many: at the larger end's
+binade alone, the overflow of the upper end would leave the lower end
+without its widening, and sigmoid over [-140, -60] in float32 would miss
+the value one step above sigmoid(-60) that an exponential one step below
+exp(60) gives.
+
+Every value the model gives lies in [0, 1], and the range is held there:
+t >= 0, so 1 + t >= 1, and its rounding to C is at least 1, 1 being a value
+of C and the rounding monotone; so 1 / s <= 1, and its rounding, and the
+output's, is at most 1 and at least 0, whether each is made or left out.
+The widenings alone would pass 1 where the box reaches the values next to
+it (sigmoid over [20, 100] in float32 would reach 1 + 2**-23), and Lemma
+3's widening for the final rounding would take a lower end at 0 below it:
+where it does, the lowest output is 0, and the tolerance is measured again
+to it, as for exp. A stored -inf gives +0 and a
+stored +inf gives 1: the range is widened to hold them. A stored NaN may
+give NaN.
 
 ## The normal answer
 
@@ -123,11 +142,15 @@ the factor is +0, and the table is tanh's (`tanh.md`, The backward).
 
 **The model.** PyTorch computes (grad * (1 - result)) * result on the
 forward's stored result, each of the three operations rounded. The model is
-those operations, by `subtract` and `multiply`, on the forward's result as
-an earlier result, the two before the last kept in the default compute
-format (`tanh.md`, The backward: the 16-bit formats). The range is measured
-from this gradient's own reference (Lemma 3) and holds it (`foundations.md`,
-A chain's range holds the reference). The normal answer is the chain's.
+those operations, by `subtract` and `multiply`, on the forward's result read
+by its finite range, each at the corners of its inputs' ranges (result and
+1 - result are at least 0; `foundations.md`, A step at the corners of its
+inputs' ranges), the two before the last kept in the default compute format
+(`tanh.md`, The backward: the 16-bit formats). The range is measured from
+this gradient's own reference (Lemma 3) and holds it, and over earlier
+results' boxes the exact gradient rounded once at each of their values
+(`foundations.md`, A chain's range holds the reference). The normal answer
+is the chain's.
 
 ## Complex inputs
 

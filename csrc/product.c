@@ -299,6 +299,24 @@ int product_order_pairwise(product_order *o, size_t k) {
     return 0;
 }
 
+/* A given tree (kind 6, a kernel's own reduction tree over its terms in the order the operands hold them): count nodes,
+   node n the little-endian 8-byte pair lo, hi at nodes + 16 n, covering terms lo .. hi - 1; each covers at least 2 of
+   the k terms. */
+int product_order_given(product_order *o, const unsigned char *nodes, size_t count, size_t k) {
+    if (order_alloc(o, count > k ? count : k)) return EXACTREF_NOMEM;
+    for (size_t n = 0; n < count; n++) {
+        uint64_t v[2] = {0, 0};
+        for (int h = 0; h < 2; h++)
+            for (int byte = 7; byte >= 0; byte--) v[h] = v[h] << 8 | nodes[16 * n + 8 * (size_t)h + (size_t)byte];
+        if (v[1] > k || v[0] + 2 > v[1]) {
+            product_order_free(o);
+            return EXACTREF_INTERNAL;
+        }
+        order_add(o, (size_t)v[0], (size_t)v[1]);
+    }
+    return 0;
+}
+
 /* The depth of a named order's tree over k terms, which Lemma S takes (the most additions on a
    term's path): sequential k - 1, blocked (blocks of b) min(b, k) - 1 + ceil(k / b) - 1, pairwise
    ceil(log2 k); 0 for at most one term. */
@@ -1235,6 +1253,60 @@ int product_zero_meets(int *meets, const operand *a, const operand *ra, size_t i
     dyad_free(&r);
     dyad_free(&tiny[0]);
     dyad_free(&tiny[1]);
+    return rc;
+}
+
+/* The infinities element (i, j)'s products can sum to (one source part, or a gemm channel of it, flip where its
+   coefficient is negative): each term with an infinite factor allows the infinity of the sign of each value the term
+   can take (the other factor's sign at its stored value, or across [v - r, v + r] where it has a radius that is not 0,
+   both where that radius is not finite, none where it is exactly 0 or NaN, as inf * 0 = NaN), and the sum may be an
+   infinity of a sign only where every such term allows it (+inf + -inf = NaN). *allowed is ANDed with the terms' sets
+   (unchanged where there are none), *boxed set where a term's finite factor has a radius (proofs/foundations.md,
+   Results as inputs). ra, rb NULL where exact. */
+int product_inf_signs(int *allowed, int *boxed, const operand *a, const operand *ra, size_t i, const operand *b, const operand *rb, size_t j, int flip) {
+    dyad v, r, t;
+    dyad_init(&v);
+    dyad_init(&r);
+    dyad_init(&t);
+    int rc = 0;
+    for (size_t q = 0; !rc && q < a->cols; q++) {
+        if (slot_absent(b, j * b->cols + q)) continue;
+        int ka, na, kb, nb;
+        uint64_t sa, sbg;
+        int64_t ea, eb;
+        slot_value(&ka, &na, &sa, &ea, a, i * a->cols + q);
+        slot_value(&kb, &nb, &sbg, &eb, b, j * b->cols + q);
+        if (ka != VALUE_INFINITE && kb != VALUE_INFINITE) continue;
+        int set = 0;
+        if (ka == VALUE_INFINITE && kb == VALUE_INFINITE) {
+            set = na != nb ? FLAG_MINUS_INF : FLAG_PLUS_INF;
+        } else {
+            /* the finite (or NaN) factor x, with its radius rx, against the infinite factor of sign ny */
+            int side = ka == VALUE_INFINITE, ny = side ? na : nb, kx = side ? kb : ka, finite;
+            const operand *x = side ? b : a, *rx = side ? rb : ra;
+            size_t xrow = side ? j : i;
+            int plus = ny ? FLAG_MINUS_INF : FLAG_PLUS_INF, minus = ny ? FLAG_PLUS_INF : FLAG_MINUS_INF;
+            if (kx == VALUE_FINITE) {
+                if ((rc = slot_with_radius(&finite, &v, &r, x, rx, xrow, q))) break;
+                if (!finite) {
+                    *boxed = 1;
+                    set = plus | minus;
+                } else {
+                    if (r.m.n) *boxed = 1;
+                    /* a value above 0: v + r > 0; below 0: v - r < 0 */
+                    if ((rc = dyad_add_exact(&t, &v, &r))) break;
+                    if (dyad_sign(&t) > 0) set |= plus;
+                    if ((rc = dyad_neg(&t, &r)) || (rc = dyad_add_exact(&t, &v, &t))) break;
+                    if (dyad_sign(&t) < 0) set |= minus;
+                }
+            }
+        }
+        if (flip) set = (set & FLAG_PLUS_INF ? FLAG_MINUS_INF : 0) | (set & FLAG_MINUS_INF ? FLAG_PLUS_INF : 0);
+        *allowed &= set;
+    }
+    dyad_free(&v);
+    dyad_free(&r);
+    dyad_free(&t);
     return rc;
 }
 
@@ -2216,6 +2288,27 @@ static int infinities_meet(int *possible, int passed, const product_sums *const 
         if (rc) goto done;
         if (meets) *possible |= FLAG_NAN;
     }
+    /* an infinite factor times a box: the infinities every infinite term allows, whatever the exact value (an exact
+       0 * inf = NaN, or an infinity of one sign); gemm's channels each with their coefficient's sign, and c's stored
+       infinities through beta */
+    {
+        int allowed = FLAG_PLUS_INF | FLAG_MINUS_INF, boxed = 0;
+        if (!epi->on) {
+            if (bs[0] && P[0] && P[0]->kind != VALUE_FINITE) rc = product_inf_signs(&allowed, &boxed, a, ra, i, bs[0], rbs[0], j, 0);
+        } else {
+            for (int k = 0; !rc && k < epi->ch.n_p[epi->part]; k++) {
+                const gemm_channel *x = &epi->ch.p[epi->part][k];
+                if (P[x->q] && bs[x->q]) rc = product_inf_signs(&allowed, &boxed, a, ra, i, bs[x->q], rbs[x->q], j, x->s.m.neg);
+            }
+            for (int k = 0; !rc && k < epi->ch.n_c[epi->part]; k++) {
+                const gemm_channel *x = &epi->ch.c[epi->part][k];
+                const value *cv = c[x->q];
+                if (cv && cv->kind == VALUE_INFINITE) allowed &= (cv->neg != x->s.m.neg) ? FLAG_MINUS_INF : FLAG_PLUS_INF;
+            }
+        }
+        if (rc) goto done;
+        if (boxed) *possible |= allowed;
+    }
     /* beta c's channel products rounded past theta on their own: |tau| (|c| + its radius) on c tau's side (both where c's
        radius spans 0); a quick test of the exponents first */
     for (int k = 0; !rc && terms_on && epi->on && k < epi->ch.n_c[epi->part]; k++) {
@@ -2365,11 +2458,11 @@ done:
 }
 
 /* One element's interval and flags under matmul's bound (sums.c): normal or any order, or Lemma S
-   over a named order's tree; or gemm's (gemm.c) with the epilogue. *bounded = 0 where its exact
-   value is not finite. */
+   over a named order's tree, before the root's rounding where root is set (foundations.md, The root's rounding); or
+   gemm's (gemm.c) with the epilogue. *bounded = 0 where its exact value is not finite. */
 static int element_box(dyad *lo, dyad *hi, int *bounded, int *possible, const product_sums *const P[2], const sum_bounds *sb, const gemm_bounds *g,
                        const gemm_bounds *g_any, const epilogue *epi, const value *const c[2], const value *const c_radius[2], const operand *a,
-                       int normal, int normal_flags, int tree, const mma_args *mma, int exact,
+                       int normal, int normal_flags, int tree, const mma_args *mma, int exact, int root,
                        const floatfmt *compute, int64_t w) {
     int checked, sides = 0, rc = 0;
     const product_sums *r = P[0];
@@ -2442,14 +2535,36 @@ static int element_box(dyad *lo, dyad *hi, int *bounded, int *possible, const pr
     } else if (mma && mma->on) {
         rc = mma_box(lo, hi, &sides, mma, r);
     } else if (tree) {
-        rc = sum_bounds_tree(lo, hi, &sides, sb, &r->s, &r->mass, &r->N, &r->moved, &r->dev, NULL, r->e);
+        rc = sum_bounds_tree(lo, hi, &sides, sb, &r->s, &r->mass, &r->N, &r->moved, &r->dev, NULL, r->e, root);
     } else if (normal) {
-        rc = sum_bounds_normal(lo, hi, &checked, &sides, sb, &r->s, &r->mass, &r->N, &r->moved, r->e); /* a term's own overflow: infinities_meet */
+        rc = sum_bounds_normal(lo, hi, &checked, &sides, sb, &r->s, &r->mass, &r->N, &r->moved, r->e, root); /* a term's own overflow: infinities_meet */
     } else {
-        rc = sum_bounds_any_order(lo, hi, &sides, sb, &r->s, &r->mass, &r->moved, r->e);
+        rc = sum_bounds_any_order(lo, hi, &sides, sb, &r->s, &r->mass, &r->moved, r->e, root);
     }
     *possible |= sides;
     return rc;
+}
+
+/* Whether a flush to zero leaves element (i, j)'s few-term values as they are without it (foundations.md, Lemma F,
+   With flushing): every nonzero factor at least its read threshold (R1), every nonzero term at least 2**emin, and
+   every nonzero value of the count in vals at least 2**top, top = max(emin, the output's threshold) (R2). */
+static int few_unflushed(const operand *a, size_t i, const operand *b, size_t j, int64_t emin, int64_t top, const value *vals, size_t count) {
+    const int64_t emin_a = part_flush_emin(&a->pf, emin), emin_b = part_flush_emin(&b->pf, emin); /* the read thresholds */
+    for (size_t q = 0; q < a->cols; q++) {
+        int ka, kb, na, nb;
+        uint64_t sa, sb, hi, lo;
+        int64_t ea, eb;
+        if (slot_absent(b, j * b->cols + q)) continue;
+        slot_value(&ka, &na, &sa, &ea, a, i * a->cols + q);
+        slot_value(&kb, &nb, &sb, &eb, b, j * b->cols + q);
+        if ((sa && ea + word_bits(sa) <= emin_a) || (sb && eb + word_bits(sb) <= emin_b)) return 0;
+        if (!sa || !sb) continue;
+        lo = word_mul(&hi, sa, sb);
+        if (ea + eb + (hi ? 64 + word_bits(hi) : word_bits(lo)) <= emin) return 0;
+    }
+    for (size_t n = 0; n < count; n++)
+        if (vals[n].kind == VALUE_FINITE && vals[n].v.m.n && vals[n].v.e + big_bits(&vals[n].v.m) <= top) return 0;
+    return 1;
 }
 
 /* Whether row r of a radii operand is all zero radii: its inputs exact. */
@@ -2459,10 +2574,11 @@ static int radii_zero(const operand *x, size_t r) { return !x->max_sig[r] && !x-
    reference finite, at most two nonzero finite terms; final_bounds' result over the candidates. passed holds
    the flags the inputs' marks pass on (inputs of radius 0: each stored value is its midpoint or a non-finite
    value its marks allow, which makes the value before the final rounding non-finite): their values join the
-   candidates, with NaN where a passed infinity can meet a candidate's infinity of the other sign. */
+   candidates, with NaN where a passed infinity can meet a candidate's infinity of the other sign. With flush the rule
+   applies only where no read or rounding on the way to the candidates can flush (few_unflushed). */
 static int few_bounds(int *applied, bigint *tol, bigint *low, bigint *high, int *found, const operand *a, size_t i, const operand *b, size_t j,
-                      const floatfmt *compute, int exact_terms, const floatfmt *out, const floatfmt *f64, int rnd, int ovf, const bigint *ref,
-                      int passed) {
+                      const floatfmt *compute, int flush, int exact_terms, const floatfmt *out, const floatfmt *f64, int rnd, int ovf,
+                      const bigint *ref, int passed) {
     *applied = 0;
     int kind, neg, rc;
     dyad r;
@@ -2480,6 +2596,7 @@ static int few_bounds(int *applied, bigint *tol, bigint *low, bigint *high, int 
     }
     size_t count;
     rc = product_few_terms(&count, vals, a, i, b, j, compute, exact_terms);
+    if (!rc && count && flush && !few_unflushed(a, i, b, j, compute->emin, flush_emin(out, compute->emin), vals, count)) count = 0;
     for (size_t n = 0; !rc && n < count; n++) {
         /* each candidate as (kind, sign, numerator, denominator) */
         kinds[n] = vals[n].kind;
@@ -3039,21 +3156,22 @@ static int slots_bound(dyad *lo, dyad *hi, int *bounded, int *possible, slots_bo
         if ((rc = sum_bounds_init(&s->trees[at_d], compute, 0, (int64_t)k, d, 0, w))) return rc;
         s->tree_ready[at_d] = 1;
     }
-    if ((rc = sum_bounds_tree(lo, hi, &sides, &s->trees[at_d], s_, mass_, N_, moved_, dev_, largest_, e))) return rc;
+    if ((rc = sum_bounds_tree(lo, hi, &sides, &s->trees[at_d], s_, mass_, N_, moved_, dev_, largest_, e, 0))) return rc;
     *bounded = 1;
     *possible |= sides;
     return 0;
 }
 
 /* The bounds of elements o0 .. o0 + count - 1 of a product: each element's interval under matmul's bound, gemm's with
-   the epilogue, Lemma T's with mma, or a named order's (order_kind, block), and the infinities its sum can meet, made
-   final against its reference in refs; the tolerances into t (8 bytes each), the bounds into lo_out and hi_out (f's item
-   size each) and the flags into fl. */
+   the epilogue, Lemma T's with mma, or a named order's (order_kind, block; for a given tree, kind 6, block its depth and
+   nodes its node_count nodes, product_order_given), and the infinities its sum can meet, made final against its reference
+   in refs; the tolerances into t (8 bytes each), the bounds into lo_out and hi_out (f's item size each) and the flags into
+   fl. */
 int product_bounds_run(unsigned char *t, unsigned char *lo_out, unsigned char *hi_out, unsigned char *fl, const operand *a, const operand *const bs[2],
                        const operand *ra, const operand *const rbs[2], const addressing *where, epilogue *epi, const mma_args *mma, const floatfmt *compute,
                        const floatfmt *f, const floatfmt *f64, int flush, int normal, int exact_terms, int rnd, int ovf, int few, int order_kind,
-                       int64_t block, int64_t w, const unsigned char *refs, const unsigned char *row_marks, const unsigned char *col_marks, int reach,
-                       const unsigned char *reach_marks, size_t o0, size_t count) {
+                       int64_t block, const unsigned char *nodes, size_t node_count, int64_t w, const unsigned char *refs, const unsigned char *row_marks,
+                       const unsigned char *col_marks, int reach, const unsigned char *reach_marks, size_t o0, size_t count) {
     const operand *b = bs[0];
     /* with a complex alpha, the any-order bound only, with the call's own standard's flags (proofs/gemm.md, Normal with a
        complex alpha) */
@@ -3089,10 +3207,18 @@ int product_bounds_run(unsigned char *t, unsigned char *lo_out, unsigned char *h
     if (order_kind == 1) rc = product_order_sequential(&order, k);
     if (order_kind == 2) rc = product_order_pairwise(&order, k);
     if (order_kind == 3) rc = product_order_blocked(&order, k, block > 0 ? (size_t)block : 1);
-    /* exact accumulation (kind 4) takes no nodes */
+    if (order_kind == 6) rc = nodes || !node_count ? product_order_given(&order, nodes, node_count, k) : EXACTREF_INTERNAL;
+    /* a named order's tree: Lemma S over its nodes (kinds 1 to 3, and a given tree, 6, with its depth); exact accumulation
+       (kind 4) takes no nodes */
+    int tree = (order_kind >= 1 && order_kind <= 3) || order_kind == 6;
     int64_t tree_depth = order_kind >= 1 && order_kind <= 3 ? product_order_depth(order_kind, k, block > 0 ? (size_t)block : 1)
-                         : order_kind ? 0 : k ? (int64_t)k - 1 : 0;
+                         : order_kind == 6 ? block : order_kind ? 0 : k ? (int64_t)k - 1 : 0;
     if (!rc && !epi->on && !(rc = sum_bounds_init(&sb, compute, flush, (int64_t)k, tree_depth, exact_terms, w))) ready = 1;
+    /* the sum's root rounds to the output format itself, to nearest, with nothing after it: the default model or a named
+       tree in the output's format, without an epilogue, a divisor or tensor cores; its rounding is then the final one
+       (foundations.md, The root's rounding) */
+    int root = !epi->on && epi->divisor <= 1 && !mma->on && (order_kind == 0 || tree) && floatfmt_same(compute, f) &&
+               (rnd == ROUND_NEAREST_EVEN || rnd == ROUND_NEAREST_AWAY);
     /* gemm's accumulation alone, for the infinities its terms may reach (infinities_meet) */
     sum_bounds sb_acc;
     int acc_ready = 0;
@@ -3166,13 +3292,14 @@ int product_bounds_run(unsigned char *t, unsigned char *lo_out, unsigned char *h
             if (rc) break;
         }
         int marks = has_p && (need[0] || need[1]) ? (row_marks ? row_marks[i] : 0) | (col_marks ? col_marks[j] : 0) : 0, possible = 0, bounded;
-        if (marks) possible = FLAG_ALL | (marks & FLAG_ANY); /* a data factor may be anything */
+        /* through a data factor, of either sign or 0: NaN stays NaN, an infinity (or ANY) may give any of the three */
+        if (marks) possible = (marks & (FLAG_PLUS_INF | FLAG_MINUS_INF | FLAG_ANY) ? FLAG_ALL : 0) | (marks & (FLAG_NAN | FLAG_ANY));
         int found, applied = 0;
         if (few && (!ra || radii_zero(ra, i)) && (!rbs[0] || radii_zero(rbs[0], j))) {
-            /* the few-term rule first (a one-row, one-column product without flush), where the inputs' radii are 0, with
-               the flags their marks pass on as the general rule takes them: all three through a data factor, the
-               coefficient part's sign through a coefficient (product_reach); none can be ANY, as a radius of 0 holds a
-               finite midpoint (Bounds.marks), but one would leave the element to the general rule */
+            /* the few-term rule first (a one-row, one-column product; with flush, where nothing flushes), where the inputs'
+               radii are 0, with the flags their marks pass on as the general rule takes them: through a data factor NaN for NaN and all
+               three for an infinity, the coefficient part's sign through a coefficient (product_reach); none can be ANY, as a radius of
+               0 holds a finite midpoint (Bounds.marks), but one would leave the element to the general rule */
             int passed = possible;
             if (reach) {
                 int ignored, reached;
@@ -3181,7 +3308,7 @@ int product_bounds_run(unsigned char *t, unsigned char *lo_out, unsigned char *h
             }
             if (!(passed & FLAG_ANY)) {
                 if ((rc = bytes_load(&ref, refs + at * itemsize, itemsize, 0)) ||
-                    (rc = few_bounds(&applied, &tol, &low, &high, &found, a, i, b, j, compute, exact_terms, f, f64, rnd, ovf, &ref, passed)))
+                    (rc = few_bounds(&applied, &tol, &low, &high, &found, a, i, b, j, compute, flush, exact_terms, f, f64, rnd, ovf, &ref, passed)))
                     break;
                 if (applied) {
                     bounds_store(t, lo_out, hi_out, fl, at, itemsize, &tol, &low, &high, found);
@@ -3242,7 +3369,7 @@ int product_bounds_run(unsigned char *t, unsigned char *lo_out, unsigned char *h
             boxed = kind == VALUE_FINITE;
         }
         if (!unbounded && boxed && (rc = element_box(&lo, &hi, &bounded, &possible, P, &sb, &g, &g_any, epi, cp, crp, a, normal, normal_flags,
-                                                     order_kind >= 1 && order_kind <= 3, mma, order_kind == 4, compute, w)))
+                                                     tree, mma, order_kind == 4, root, compute, w)))
             break;
         /* the infinities the sum can meet (either standard; with products exact, mma's and exact accumulation's, only the
            inputs' and the exact value's) */
@@ -3313,7 +3440,8 @@ int product_bounds_run(unsigned char *t, unsigned char *lo_out, unsigned char *h
                 big_free(&dens[y]);
             }
         } else if (!rc) {
-            rc = final_bounds(&tol, &low, &high, &found, f, f64, rnd, ovf, flush, compute->emin, bounded ? &lo : NULL, bounded ? &hi : NULL, &ref, w, possible);
+            rc = (root ? final_bounds_root : final_bounds)(&tol, &low, &high, &found, f, f64, rnd, ovf, flush, compute->emin, bounded ? &lo : NULL,
+                                                           bounded ? &hi : NULL, &ref, w, possible);
         }
         if (rc) break;
         bounds_store(t, lo_out, hi_out, fl, at, itemsize, &tol, &low, &high, found);
@@ -3498,20 +3626,149 @@ static int var_row(dyad *R, dyad *D, dyad *rmax, dyad *rho2, int *unbounded, con
 /* r = num / den rounded up, for small positive integers */
 static int up_ratio(dyad *r, int64_t num, int64_t den, int64_t w) { return dyad_ratio(r, num, den, w, 1); }
 
+/* Whether a count v is past the integers a format of precision p holds exactly (2**p) */
+static int past_exact(int64_t v, int64_t p) { return p < 62 && v > (INT64_C(1) << p); }
+
+/* gamma_k = k u / (1 - k u), rounded up */
+static int gamma_up(dyad *r, int64_t k, const dyad *u, int64_t w) {
+    dyad a, b;
+    dyad_init(&a);
+    dyad_init(&b);
+    int rc = dyad_set_si(&a, k, 0);
+    if (!rc) rc = dyad_mul(&a, &a, u, w, 1);
+    if (!rc) rc = dyad_set_si(&b, 1, 0);
+    if (!rc) rc = sub_dir(&b, &b, &a, w, 0);
+    if (!rc) rc = dyad_div(r, &a, &b, w, 1);
+    dyad_free(&a);
+    dyad_free(&b);
+    return rc;
+}
+
+/* The per-level bounds (proofs/var.md, The tree lemma per level, and The combination lemma) for a known kernel's tree,
+   from lv's coefficients: with A = u (3 D' + R'), Bq = u R', Cq = u D', H = eta, the mean's bound E = alpha A + beta Bq +
+   kappa H, and W = q . (A A, A Bq, A Cq, A H, Bq Bq, Bq Cq, Bq H, Cq Cq, Cq H, H H). Kind 0 (PyTorch's batch_norm kernel):
+   Eg = E + rmax, F = 1.2 [2 sqrt(2 M' W) + (1 + 10.2 u) W + 20.4 u M' + (n + 2)(n - 1) eta + 2.01 u lv->H M']. Kind 1 (cuDNN's
+   kernel_NCHW, E and W its largest thread's, lv->T threads of at most lv->L elements): e_m = E + (gamma_9 (1 + u) + 3.03 u)
+   (R' + E) + 2 eta, Delta = (E + e_m)(1 + u), sum F_t = 1.2 [2 sqrt(2 M' T W) + (1 + 8.2 u) T W + 16.4 u M' + 2.01 u H M' +
+   T (L + 2)(L - 1) eta], tau = sum F_t + 2 Delta sqrt(n M') + n Delta**2 + 6.2 u (M' + n Delta**2) + 2 n eta, F = (1 +
+   gamma_10) tau + gamma_10 M'. Kind 2 (cuDNN's singleread, sums over trees of depth L): e_m = gamma_L R' + 2.03 u (R' +
+   gamma_L R') + eta, F = n e_m**2 (1 + gamma_(L+3)) + gamma_(L+3) M'. A count past 2**p adds its rounding (proofs/var.md,
+   Counts past the format's exact integers): kind 0's 10.2 and 20.4 become 2 s and 4 s (lv->s, where not 0); kind 1's
+   3.03 u gains 1.05 u for each of n_t (lv->L) and n past 2**p, and its 6.2 u gains 2.1 u for n_t; kind 2's 2.03 u gains
+   1.05 u for n. */
+static int levels_bound(dyad *Eg, dyad *F, int64_t n, int64_t p, const dyad *u, const dyad *eta, const dyad *R1, const dyad *D1, const dyad *M1,
+                        const dyad *rmax, const welford_levels *lv, int64_t w) {
+    dyad A, Bq, Cq, E, W, a, b, k, em, Dl, tau, g;
+    dyad *all[] = {&A, &Bq, &Cq, &E, &W, &a, &b, &k, &em, &Dl, &tau, &g};
+    for (size_t i = 0; i < sizeof all / sizeof *all; i++) dyad_init(all[i]);
+    /* the counts the format does not hold exactly: n (fl(1 / n)) and a cuDNN thread's n_t */
+    int64_t r_n = past_exact(n, p), r_t = lv->kind == 1 && past_exact(lv->L, p);
+    int rc = dyad_set_si(&k, 3, 0);
+    if (!rc && !(rc = dyad_mul(&A, D1, &k, w, 1)) && !(rc = dyad_add(&A, &A, R1, w, 1))) rc = dyad_mul(&A, &A, u, w, 1);
+    if (!rc) rc = dyad_mul(&Bq, R1, u, w, 1);
+    if (!rc) rc = dyad_mul(&Cq, D1, u, w, 1);
+    if (rc) goto done;
+    if (lv->kind != 2) {
+        /* E and W from the coefficients */
+        const dyad *basis[4] = {&A, &Bq, &Cq, eta};
+        static const int pair[10][2] = {{0, 0}, {0, 1}, {0, 2}, {0, 3}, {1, 1}, {1, 2}, {1, 3}, {2, 2}, {2, 3}, {3, 3}};
+        if ((rc = dyad_mul(&E, &lv->alpha, &A, w, 1)) || (rc = dyad_mul(&a, &lv->beta, &Bq, w, 1)) || (rc = dyad_add(&E, &E, &a, w, 1)) ||
+            (rc = dyad_mul(&a, &lv->kappa, eta, w, 1)) || (rc = dyad_add(&E, &E, &a, w, 1)) || (rc = dyad_set_si(&W, 0, 0)))
+            goto done;
+        for (int i = 0; !rc && i < 10; i++) {
+            if (!(rc = dyad_mul(&a, basis[pair[i][0]], basis[pair[i][1]], w, 1)) && !(rc = dyad_mul(&a, &a, &lv->q[i], w, 1))) rc = dyad_add(&W, &W, &a, w, 1);
+        }
+        if (rc) goto done;
+    }
+    if (lv->kind == 0) {
+        if ((rc = dyad_add(Eg, &E, rmax, w, 1))) goto done;
+        /* 2 sqrt(2 M' W) + (1 + 10.2 u) W + 20.4 u M' + (n + 2)(n - 1) eta + 2.01 u H M', times 1.2; 2 s and 4 s for 10.2 and 20.4
+           where counts past the exact integers raise the merges' term */
+        int counted = dyad_sign(&lv->s) > 0;
+        if ((rc = dyad_mul(&a, M1, &W, w, 1)) || (rc = dyad_shift(&a, 1)) || (rc = dyad_sqrt(&a, &a, w, 1)) || (rc = dyad_shift(&a, 1)) ||
+            (rc = counted ? dyad_copy(&k, &lv->s) : dyad_ratio(&k, 102, 10, w, 1)) || (rc = counted ? dyad_shift(&k, 1) : 0) || (rc = dyad_mul(&k, &k, u, w, 1)) ||
+            (rc = dyad_set_si(&b, 1, 0)) || (rc = dyad_add(&k, &k, &b, w, 1)) || (rc = dyad_mul(&b, &W, &k, w, 1)) || (rc = dyad_add(F, &a, &b, w, 1)) ||
+            (rc = counted ? dyad_copy(&k, &lv->s) : dyad_ratio(&k, 204, 10, w, 1)) || (rc = counted ? dyad_shift(&k, 2) : 0) || (rc = dyad_mul(&k, &k, u, w, 1)) ||
+            (rc = dyad_mul(&b, M1, &k, w, 1)) || (rc = dyad_add(F, F, &b, w, 1)) || (rc = dyad_set_si(&k, (n + 2) * (n > 1 ? n - 1 : 0), 0)) ||
+            (rc = dyad_mul(&b, eta, &k, w, 1)) || (rc = dyad_add(F, F, &b, w, 1)) || (rc = dyad_ratio(&k, 201 * lv->H, 100, w, 1)) ||
+            (rc = dyad_mul(&k, &k, u, w, 1)) || (rc = dyad_mul(&b, M1, &k, w, 1)) || (rc = dyad_add(F, F, &b, w, 1)) || (rc = dyad_ratio(&k, 12, 10, w, 1)))
+            goto done;
+        rc = dyad_mul(F, F, &k, w, 1);
+        goto done;
+    }
+    if (lv->kind == 1) {
+        /* e_m = E + (gamma_9 (1 + u) + 3.03 u)(R' + E) + 2 eta, 1.05 u more for each count past the exact integers */
+        if ((rc = gamma_up(&g, 9, u, w)) || (rc = dyad_set_si(&a, 1, 0)) || (rc = dyad_add(&a, &a, u, w, 1)) || (rc = dyad_mul(&g, &g, &a, w, 1)) ||
+            (rc = dyad_ratio(&k, 303 + 105 * (r_t + r_n), 100, w, 1)) || (rc = dyad_mul(&k, &k, u, w, 1)) || (rc = dyad_add(&g, &g, &k, w, 1)) || (rc = dyad_add(&a, R1, &E, w, 1)) ||
+            (rc = dyad_mul(&a, &a, &g, w, 1)) || (rc = dyad_add(&em, &E, &a, w, 1)) || (rc = dyad_add(&a, eta, eta, w, 1)) || (rc = dyad_add(&em, &em, &a, w, 1)) || (rc = dyad_add(Eg, &em, rmax, w, 1)))
+            goto done;
+        /* Delta = (E + e_m)(1 + u) */
+        if ((rc = dyad_add(&Dl, &E, &em, w, 1)) || (rc = dyad_set_si(&a, 1, 0)) || (rc = dyad_add(&a, &a, u, w, 1)) || (rc = dyad_mul(&Dl, &Dl, &a, w, 1)))
+            goto done;
+        /* the threads' F: 1.2 [2 sqrt(2 M' T W) + (1 + 8.2 u) T W + 16.4 u M' + 2.01 u H M' + T (L + 2)(L - 1) eta] */
+        dyad TW;
+        dyad_init(&TW);
+        if (!(rc = dyad_set_si(&k, lv->T, 0)) && !(rc = dyad_mul(&TW, &W, &k, w, 1)) && !(rc = dyad_mul(&a, M1, &TW, w, 1)) && !(rc = dyad_shift(&a, 1)) &&
+            !(rc = dyad_sqrt(&a, &a, w, 1)) && !(rc = dyad_shift(&a, 1)) && !(rc = dyad_ratio(&k, 82, 10, w, 1)) && !(rc = dyad_mul(&k, &k, u, w, 1)) &&
+            !(rc = dyad_set_si(&b, 1, 0)) && !(rc = dyad_add(&k, &k, &b, w, 1)) && !(rc = dyad_mul(&b, &TW, &k, w, 1)) && !(rc = dyad_add(&tau, &a, &b, w, 1)) &&
+            !(rc = dyad_ratio(&k, 164, 10, w, 1)) && !(rc = dyad_mul(&k, &k, u, w, 1)) && !(rc = dyad_mul(&b, M1, &k, w, 1)) &&
+            !(rc = dyad_add(&tau, &tau, &b, w, 1)) && !(rc = dyad_ratio(&k, 201 * lv->H, 100, w, 1)) && !(rc = dyad_mul(&k, &k, u, w, 1)) &&
+            !(rc = dyad_mul(&b, M1, &k, w, 1)) && !(rc = dyad_add(&tau, &tau, &b, w, 1)) &&
+            !(rc = dyad_set_si(&k, lv->T * (lv->L + 2) * (lv->L > 1 ? lv->L - 1 : 0), 0)) && !(rc = dyad_mul(&b, eta, &k, w, 1)) &&
+            !(rc = dyad_add(&tau, &tau, &b, w, 1)) && !(rc = dyad_ratio(&k, 12, 10, w, 1)))
+            rc = dyad_mul(&tau, &tau, &k, w, 1);
+        dyad_free(&TW);
+        if (rc) goto done;
+        /* tau += 2 Delta sqrt(n M') + n Delta**2 + 6.2 u (M' + n Delta**2) + 2 n eta, 2.1 u more with n_t past the exact integers */
+        if ((rc = dyad_set_si(&k, n, 0)) || (rc = dyad_mul(&a, M1, &k, w, 1)) || (rc = dyad_sqrt(&a, &a, w, 1)) || (rc = dyad_mul(&a, &a, &Dl, w, 1)) ||
+            (rc = dyad_shift(&a, 1)) || (rc = dyad_add(&tau, &tau, &a, w, 1)) || (rc = dyad_mul(&b, &Dl, &Dl, w, 1)) || (rc = dyad_mul(&b, &b, &k, w, 1)) ||
+            (rc = dyad_add(&tau, &tau, &b, w, 1)) || (rc = dyad_add(&a, M1, &b, w, 1)) || (rc = dyad_ratio(&k, 620 + 210 * r_t, 100, w, 1)) || (rc = dyad_mul(&k, &k, u, w, 1)) ||
+            (rc = dyad_mul(&a, &a, &k, w, 1)) || (rc = dyad_add(&tau, &tau, &a, w, 1)) || (rc = dyad_set_si(&k, 2 * n, 0)) || (rc = dyad_mul(&a, eta, &k, w, 1)) ||
+            (rc = dyad_add(&tau, &tau, &a, w, 1)))
+            goto done;
+        /* F = (1 + gamma_10) tau + gamma_10 M' */
+        if ((rc = gamma_up(&g, 10, u, w)) || (rc = dyad_mul(&a, &tau, &g, w, 1)) || (rc = dyad_add(F, &tau, &a, w, 1)) || (rc = dyad_mul(&a, M1, &g, w, 1)))
+            goto done;
+        rc = dyad_add(F, F, &a, w, 1);
+        goto done;
+    }
+    /* kind 2: e_m = gamma_L R' + 2.03 u (R' + gamma_L R') + eta (1.05 u more with n past the exact integers); F = n e_m**2 (1 +
+       gamma_(L+3)) + gamma_(L+3) M': fl(x - m) enters twice */
+    if ((rc = gamma_up(&g, lv->L, u, w)) || (rc = dyad_mul(&a, &g, R1, w, 1)) || (rc = dyad_add(&b, R1, &a, w, 1)) ||
+        (rc = dyad_ratio(&k, 203 + 105 * r_n, 100, w, 1)) ||
+        (rc = dyad_mul(&k, &k, u, w, 1)) || (rc = dyad_mul(&b, &b, &k, w, 1)) || (rc = dyad_add(&em, &a, &b, w, 1)) || (rc = dyad_add(&em, &em, eta, w, 1)) ||
+        (rc = dyad_add(Eg, &em, rmax, w, 1)) || (rc = gamma_up(&g, lv->L + 3, u, w)) || (rc = dyad_mul(&a, &em, &em, w, 1)) || (rc = dyad_set_si(&k, n, 0)) ||
+        (rc = dyad_mul(&a, &a, &k, w, 1)) || (rc = dyad_set_si(&b, 1, 0)) || (rc = dyad_add(&b, &b, &g, w, 1)) || (rc = dyad_mul(F, &a, &b, w, 1)) ||
+        (rc = dyad_mul(&a, M1, &g, w, 1)))
+        goto done;
+    rc = dyad_add(F, F, &a, w, 1);
+done:
+    for (size_t i = 0; i < sizeof all / sizeof *all; i++) dyad_free(all[i]);
+    return rc;
+}
+
 /* Welford's bound for one part (proofs/var.md, var_welford, the tree form): B with |computed - exact| <= B for the
    variance of n elements with the correction cn / cd in a format of precision p, from the row's R, D, exact
    M = T / n, largest radius and sum of squared radii; eta is the absolute error of a product that underflows. The
    merge tree has height H and S2 = the sum over its merges of min(na, nb) h**2; H = 0 takes any tree's H = n - 1
    and S2 = n (n - 1)**2. Eg, where not NULL, gets the mean's bound H g + rmax (part 1, and the data's own
    deviation). Every quantity is rounded up. *none where the lemma's conditions p >= 8 and 16 H u <= 1 fail or a
-   step may overflow (5 n R'**2 or M' + F past top). */
+   step may overflow (5 n R'**2 or M' + F past top). count_r > 0 (a known tree whose counts are values of the format,
+   formed by up to count_r roundings: CUDA's group trees past 2**p) takes the lemma with u* = u + 1.01 c_s in place of u,
+   c_s = (1 + kappa)(1 + c) - 1, c = (1 + kappa) / ((1 - kappa)(1 - u)) - 1, kappa = gamma_(count_r) (proofs/var.md, Counts
+   past the format's exact integers), and *none where u* > 2**-8 or 16 H u* > 1. */
 static int welford_bound(dyad *B, dyad *Eg, int *none, int64_t n, int64_t cn, int64_t cd, int64_t p, const dyad *eta, const dyad *top, const dyad *R,
-                         const dyad *D, const dyad *M, const dyad *rmax, const dyad *rho2, int64_t w, int64_t H, const dyad *S2) {
+                         const dyad *D, const dyad *M, const dyad *rmax, const dyad *rho2, int64_t w, int64_t H, const dyad *S2,
+                         const welford_levels *lv, int64_t count_r) {
     dyad u, R1, D1, sM, sr, M1, G, a, b, c, SX, F, k, dof, s2, span;
     dyad *all[] = {&u, &R1, &D1, &sM, &sr, &M1, &G, &a, &b, &c, &SX, &F, &k, &dof, &s2, &span};
     for (size_t i = 0; i < sizeof all / sizeof *all; i++) dyad_init(all[i]);
     int rc = dyad_set_si(&u, 1, -p);
-    if (!rc && H <= 0) {
+    if (!rc && lv) {
+        H = lv->kind == 2 ? 1 : lv->H; /* the lemma's 16 H u <= 1 for the tree's height (singleread's sums need 2 L u < 1) */
+        rc = dyad_set_si(&s2, 0, 0);
+        if (lv->kind == 2 && lv->L > (INT64_C(1) << (p - 2 < 62 ? p - 2 : 62))) *none = 1;
+    } else if (!rc && H <= 0) {
         /* any tree */
         H = n > 1 ? n - 1 : 0;
         if (!(rc = dyad_set_si(&s2, H, 0)) && !(rc = dyad_mul_exact(&s2, &s2, &s2)) && !(rc = dyad_set_si(&k, n, 0))) rc = dyad_mul_exact(&s2, &s2, &k);
@@ -3520,6 +3777,22 @@ static int welford_bound(dyad *B, dyad *Eg, int *none, int64_t n, int64_t cn, in
     }
     /* p >= 8 and 16 H u <= 1 */
     if (!rc && (p < 8 || H > (INT64_C(1) << (p - 4 < 62 ? p - 4 : 62)))) *none = 1;
+    if (!rc && !lv && count_r > 0) {
+        /* counts past the exact integers: each a value within kappa of itself; the lemma with u* for u */
+        if (count_r > (INT64_C(1) << (p - 4 < 62 ? p - 4 : 62))) {
+            *none = 1;
+        } else if (!(rc = gamma_up(&k, count_r, &u, w)) && !(rc = dyad_set_si(&a, 1, 0)) && !(rc = dyad_add(&a, &a, &k, w, 1)) &&
+                   !(rc = dyad_set_si(&b, 1, 0)) && !(rc = sub_dir(&b, &b, &k, w, 0)) && !(rc = dyad_set_si(&c, 1, 0)) && !(rc = sub_dir(&c, &c, &u, w, 0)) &&
+                   !(rc = dyad_mul(&b, &b, &c, w, 0)) && !(rc = dyad_div(&c, &a, &b, w, 1)) && !(rc = dyad_mul(&c, &c, &a, w, 1)) &&
+                   !(rc = dyad_set_si(&b, 1, 0)) && !(rc = sub_dir(&c, &c, &b, w, 1)) && !(rc = up_ratio(&k, 101, 100, w)) &&
+                   !(rc = dyad_mul(&c, &c, &k, w, 1))) {
+            /* a = 1 + kappa; c = (1 + kappa) (1 + kappa) / ((1 - kappa)(1 - u)) - 1 = (1 + kappa)(1 + c) - 1 = c_s, then 1.01 c_s */
+            rc = dyad_add(&u, &u, &c, w, 1);
+        }
+        /* u* <= 2**-8 and 16 H u* <= 1 */
+        if (!rc && !(rc = dyad_set_si(&a, 1, -8)) && dyad_cmp(&u, &a) > 0) *none = 1;
+        if (!rc && !(rc = dyad_set_si(&a, H, 4)) && !(rc = dyad_mul(&a, &a, &u, w, 1)) && !(rc = dyad_set_si(&b, 1, 0)) && dyad_cmp(&a, &b) > 0) *none = 1;
+    }
     /* the data anywhere within its radii: R' = R + rmax, D' = D + 2 rmax, sqrt(M') = sqrt(M) + sqrt(rho2) */
     if (!rc && !(rc = dyad_add(&R1, R, rmax, w, 1)) && !(rc = dyad_add(&D1, D, rmax, w, 1)) && !(rc = dyad_add(&D1, &D1, rmax, w, 1)) &&
         !(rc = dyad_sqrt(&sM, M, w, 1)) && !(rc = dyad_sqrt(&sr, rho2, w, 1)) && !(rc = dyad_add(&a, &sM, &sr, w, 1)))
@@ -3527,6 +3800,13 @@ static int welford_bound(dyad *B, dyad *Eg, int *none, int64_t n, int64_t cn, in
     /* no step overflows: 5 n R'**2 below the format's largest value */
     if (!rc && !(rc = dyad_mul(&a, &R1, &R1, w, 1)) && !(rc = dyad_set_si(&k, 5 * n, 0)) && !(rc = dyad_mul(&a, &a, &k, w, 1)) && dyad_cmp(&a, top) >= 0)
         *none = 1;
+    if (!rc && lv) {
+        dyad Edummy;
+        dyad_init(&Edummy);
+        rc = levels_bound(Eg ? Eg : &Edummy, &F, n, p, &u, eta, &R1, &D1, &M1, rmax, lv, w);
+        dyad_free(&Edummy);
+        goto divide;
+    }
     /* span = 3 D' + R'; G = 4.4 u span + 11.1 eta; the mean's bound H (2 u span + 5.4 eta) + rmax */
     if (!rc && !(rc = dyad_set_si(&k, 3, 0)) && !(rc = dyad_mul(&span, &D1, &k, w, 1)) && !(rc = dyad_add(&span, &span, &R1, w, 1)) &&
         !(rc = up_ratio(&k, 44, 10, w)) && !(rc = dyad_mul(&a, &span, &k, w, 1)) && !(rc = dyad_mul(&G, &a, &u, w, 1)) && !(rc = up_ratio(&k, 111, 10, w)) &&
@@ -3547,10 +3827,13 @@ static int welford_bound(dyad *B, dyad *Eg, int *none, int64_t n, int64_t cn, in
     if (!rc && !(rc = dyad_set_si(&k, H, 0)) && !(rc = dyad_mul(&a, &M1, &k, w, 1)) && !(rc = dyad_mul(&a, &a, &u, w, 1)) && !(rc = up_ratio(&k, 201, 100, w)) &&
         !(rc = dyad_mul(&a, &a, &k, w, 1)) && !(rc = dyad_add(&F, &SX, &a, w, 1)) && !(rc = up_ratio(&k, 12, 10, w)))
         rc = dyad_mul(&F, &F, &k, w, 1);
+divide:
     /* the sum of squares an implementation holds is at most M' + F: below the format's largest value */
     if (!rc && !(rc = dyad_add(&a, &M1, &F, w, 1)) && dyad_cmp(&a, top) >= 0) *none = 1;
-    /* the division: (F + 2.1 u (M' + F)) / (n - correction) + eta, and the data's own deviation (2 sqrt(M) rho + rho**2) / (n - correction) */
-    if (!rc && !(rc = dyad_add(&a, &M1, &F, w, 1)) && !(rc = dyad_mul(&a, &a, &u, w, 1)) && !(rc = up_ratio(&k, 21, 10, w)) && !(rc = dyad_mul(&a, &a, &k, w, 1)) &&
+    /* the division: (F + 2.1 u (M' + F)) / (n - correction) + eta, and the data's own deviation (2 sqrt(M) rho + rho**2) / (n - correction);
+       cuDNN's fl(1 / n) with n past the exact integers adds 1.05 u */
+    if (!rc && !(rc = dyad_add(&a, &M1, &F, w, 1)) && !(rc = dyad_mul(&a, &a, &u, w, 1)) &&
+        !(rc = up_ratio(&k, 210 + (lv && lv->kind != 0 && past_exact(n, p) ? 105 : 0), 100, w)) && !(rc = dyad_mul(&a, &a, &k, w, 1)) &&
         !(rc = dyad_add(&a, &a, &F, w, 1)) && !(rc = dyad_mul(&b, &sM, &sr, w, 1)) && !(rc = dyad_shift(&b, 1)) && !(rc = dyad_add(&b, &b, rho2, w, 1)) &&
         !(rc = dyad_add(&a, &a, &b, w, 1)) && !(rc = dyad_ratio(&dof, n * cd - cn, cd, w, 0)) && !(rc = dyad_div(B, &a, &dof, w, 1)))
         rc = dyad_add(B, B, eta, w, 1);
@@ -3610,7 +3893,8 @@ static int two_pass_bound(dyad *B, int *none, int64_t n, int64_t cn, int64_t cd,
 int var_welford_run(unsigned char *t, unsigned char *lo_out, unsigned char *hi_out, unsigned char *fl, const var_part *parts,
                     const operand *const *ras, int nparts, const unsigned char *marks, int64_t n, int64_t cn, int64_t cd, const floatfmt *compute,
                     int flush, const floatfmt *f, const floatfmt *f64, int rnd, int ovf, int64_t w, const unsigned char *refs, size_t o0, size_t count,
-                    const var_means *means, const partfmt *pm, int64_t tree_h, int64_t tree_s2, int of_mean) {
+                    const var_means *means, const partfmt *pm, int64_t tree_h, int64_t tree_s2, int of_mean, const welford_levels *lv,
+                    int64_t count_r) {
     size_t itemsize = (size_t)(1 + f->exp_bits + f->man_bits) / 8;
     product_sums r[2];
     dyad T, Tp, S1, M, R, D, rmax, rho2, B, Bp, eta, top, largest, lo, hi, ex_lo, ex_hi, a, b, floor_r, s2, Eg;
@@ -3628,9 +3912,13 @@ int var_welford_run(unsigned char *t, unsigned char *lo_out, unsigned char *hi_o
     if (!rc) rc = flush ? dyad_set_si(&floor_r, 1, part_flush_emin(&parts[0].a1->pf, compute->emin)) : dyad_set_si(&floor_r, 0, 0);
     if (!rc) rc = floatfmt_threshold(&top, &largest, compute);
     if (!rc) rc = dyad_set_si(&s2, tree_s2, 0);
+    /* a known kernel's counts are values of the compute format: where n rounds past its largest value (fl(n) = inf, so
+       fl(1 / n) = 0) the kernel's statistics are no longer near the exact ones, and there is no bound */
+    int count_overflows = 0;
+    if (!rc && (lv || count_r > 0) && !(rc = dyad_set_si(&a, n, 0))) count_overflows = dyad_cmp(&a, &top) >= 0;
     for (size_t at = 0; !rc && at < count; at++) {
         size_t o = o0 + at;
-        int found = 0, finite = n > 0, none = marks && marks[o], unbounded = 0;
+        int found = 0, finite = n > 0, none = count_overflows || (marks && marks[o]), unbounded = 0;
         if ((rc = dyad_set_si(&T, 0, 0)) || (rc = dyad_set_si(&B, 0, 0)) || (rc = bytes_load(&ref, refs + at * itemsize, itemsize, 0))) break;
         for (int q = 0; !rc && finite && q < nparts; q++) {
             int part_finite;
@@ -3650,7 +3938,7 @@ int var_welford_run(unsigned char *t, unsigned char *lo_out, unsigned char *hi_o
                     break;
             }
             if (!means) {
-                rc = welford_bound(&Bp, of_mean ? &Eg : NULL, &none, n, cn, cd, p, &eta, &largest, &R, &D, &M, &rmax, &rho2, w, tree_h, &s2);
+                rc = welford_bound(&Bp, of_mean ? &Eg : NULL, &none, n, cn, cd, p, &eta, &largest, &R, &D, &M, &rmax, &rho2, w, tree_h, &s2, lv, count_r);
             } else {
                 /* E: how far the mean an implementation holds may be from the exact one, S1 / n */
                 value mlo, mhi;
@@ -3775,14 +4063,32 @@ static int fdiv(fvalue *r, moments_emu *m, const fvalue *a, const fvalue *b) {
     r->neg = neg;
     r->sig = kind == VALUE_FINITE && m->sig.n ? m->sig.w[0] : 0;
     if (!r->sig) r->e = 0;
-    /* R3: a quotient whose exact value is below 2**emin is a zero of its sign */
-    if (m->x.flush && r->kind == VALUE_FINITE && !(rc = ratio_flush_below(&below, &m->num, &m->den, m->compute->emin)) && below) r->sig = 0, r->e = 0;
+    /* R3: a quotient whose exact value is below 2**emin is a zero of its sign; by x86's rule only where it does not round
+       up to 2**emin at p bits, which it then is */
+    if (m->x.flush && r->kind == VALUE_FINITE && !(rc = ratio_flush_below(&below, &m->num, &m->den, m->compute->emin)) && below) {
+        int tiny = 1;
+        if (m->x.flush == FEMU_FLUSH_X86 && (rc = ratio_tiny_x86(&tiny, &m->num, &m->den, m->compute->emin, m->x.p))) return rc;
+        r->sig = tiny ? 0 : (uint64_t)1 << (m->x.p - 1);
+        r->e = tiny ? 0 : m->compute->emin - m->x.p + 1;
+    }
     return rc;
 }
 
+/* r = a b + c: one rounding where the build fuses it (fmadd, or a contracted a * b + c), else the product rounded
+   first */
+static void fmadd_as(fvalue *r, const moments_emu *m, const fvalue *a, const fvalue *b, const fvalue *c, int fused) {
+    if (fused) {
+        femu_fma(r, &m->x, a, b, c);
+        return;
+    }
+    fvalue p;
+    femu_mul(&p, &m->x, a, b);
+    femu_add(r, &m->x, &p, c);
+}
+
 /* The vector merge (moments_utils.h, AddMomentsVec): c = n1 / n; m1 += c delta; m2 += m2' + (delta m0) (c delta),
-   the last product fused into the sum. */
-static int merge_vector(moments3 *s, const moments3 *t, moments_emu *m) {
+   the last product fused into the sum where the build's fmadd is (fused). */
+static int merge_vector(moments3 *s, const moments3 *t, moments_emu *m, int fused) {
     uint64_t n = s->m0 + t->m0;
     fvalue c, delta, tmp, cd, md, a, b;
     int rc = 0;
@@ -3799,14 +4105,14 @@ static int merge_vector(moments3 *s, const moments3 *t, moments_emu *m) {
     fcount(&a, m, s->m0);
     femu_mul(&md, &m->x, &delta, &a);
     femu_add(&s->m1, &m->x, &s->m1, &cd);
-    femu_fma(&s->m2, &m->x, &md, &cd, &tmp);
+    fmadd_as(&s->m2, m, &md, &cd, &tmp, fused);
     s->m0 = n;
     return 0;
 }
 
-/* The scalar merge (AddMoments), as the ARM compilers contract it: m1 = fma(c, delta, m1);
-   m2 = m2 + fma((delta delta) c, m0, m2'). */
-static int merge_scalar(moments3 *s, const moments3 *t, moments_emu *m) {
+/* The scalar merge (AddMoments): m1 += c delta; m2 += m2' + delta delta c m0. Where the compiler contracts (the ARM
+   builds): m1 = fma(c, delta, m1) and m2 = m2 + fma((delta delta) c, m0, m2'); else every product rounded. */
+static int merge_scalar(moments3 *s, const moments3 *t, moments_emu *m, int contract) {
     uint64_t n = s->m0 + t->m0;
     fvalue c, delta, a, b, sq;
     int rc = 0;
@@ -3818,115 +4124,186 @@ static int merge_scalar(moments3 *s, const moments3 *t, moments_emu *m) {
     }
     if (rc) return rc;
     fsub(&delta, m, &t->m1, &s->m1);
-    femu_fma(&s->m1, &m->x, &c, &delta, &s->m1);
+    fmadd_as(&s->m1, m, &c, &delta, &s->m1, contract);
     femu_mul(&sq, &m->x, &delta, &delta);
     femu_mul(&sq, &m->x, &sq, &c);
     fcount(&a, m, s->m0);
-    femu_fma(&sq, &m->x, &sq, &a, &t->m2);
+    fmadd_as(&sq, m, &sq, &a, &t->m2, contract);
     femu_add(&s->m2, &m->x, &s->m2, &sq);
     s->m0 = n;
     return 0;
 }
 
-/* layer_norm's normal answer for the mean (of_mean) or the variance (the correction 0) of rows o0 .. o1 - 1 of n
-   elements (proofs/layer_norm.md, The normal answer): PyTorch's CPU kernel RowwiseMoments step by step in the
-   compute format, every step rounded to nearest even, at `lanes` vector lanes. Each lane takes every lanes-th
-   element of the leading lanes * floor(n / lanes): blocks of 16 updates (delta = x - m1; m1 = fma(1 / k, delta, m1);
-   m2 = fma(delta, x - m1, m2)) merged by a binary cascade of vector merges; then the remaining elements update a
-   scalar state (m1 += delta / k; m2 = fma(delta, x - m1, m2)), into which the lanes are merged in order by the
-   scalar merge; the variance is m2 / n. Encoded in out (rnd, ovf). */
-int welford_normal_run(unsigned char *enc, const partfmt *px, const unsigned char *x, int x_big, size_t n, size_t o0, size_t o1, const floatfmt *compute,
-                       int flush, int lanes, int of_mean, const floatfmt *out, size_t size, int rnd, int ovf) {
-    enum { BLOCK = 16, DEPTH = 64 };
+enum { WELFORD_BLOCK = 16, WELFORD_DEPTH = 64, WELFORD_MAX_LANES = 8 };
+
+/* The state of one row's pass, and the values its steps share. */
+typedef struct {
     moments_emu m;
-    m.compute = compute;
-    bigint *bigs[] = {&m.num, &m.den, &m.bits, &m.sig};
-    for (size_t i = 0; i < sizeof bigs / sizeof *bigs; i++) big_init(bigs[i]);
     value v;
-    dyad_init(&v.v);
-    size_t W = (size_t)lanes, nvec = W ? n / W : 0, blocks = nvec ? (nvec + BLOCK - 1) / BLOCK : 0, depth = 0;
-    while (((size_t)1 << depth) < blocks) depth++;
-    const int64_t read_emin = part_flush_emin(px, compute->emin);
-    moments3 stack[DEPTH + 2], cur, state, lane;
-    fvalue xv, delta, k, one, t;
-    int rc = femu_set(&m.x, compute, ROUND_NEAREST_EVEN, flush);
-    fcount(&one, &m, 1);
+    const partfmt *px;
+    const unsigned char *x;
+    int x_big, half;
+    int64_t read_emin;
+    fvalue one;
+    moments3 stack[WELFORD_DEPTH + 2];
+} welford_pass;
+
 /* element `at` as the kernel holds it: read (with flush, below its threshold a zero), then converted to the compute
    format, a rounding where that format does not hold the input's values */
-#define READ(at) \
-    do { \
-        if (!(rc = part_read(&v, px, x, (at), x_big))) { \
-            femu_read(&xv, &m.x, v.kind, v.neg, v.v.m.n ? v.v.m.w[0] : 0, v.v.e, read_emin); \
-            femu_mul(&xv, &m.x, &xv, &one); \
-        } \
-    } while (0)
+static int welford_read(fvalue *r, welford_pass *p, size_t at) {
+    int rc = part_read(&p->v, p->px, p->x, at, p->x_big);
+    if (rc) return rc;
+    femu_read(r, &p->m.x, p->v.kind, p->v.neg, p->v.v.m.n ? p->v.v.m.w[0] : 0, p->v.v.e, p->read_emin);
+    femu_mul(r, &p->m.x, r, &p->one);
+    return 0;
+}
+
+/* One block update (UpdateMomentsVec): delta = x - m1; m1 = fmadd(1 / k, delta, m1); m2 = fmadd(delta, x - m1, m2). */
+static int welford_update(moments3 *cur, welford_pass *p, size_t at, const fvalue *weight, int fused) {
+    fvalue xv, delta, t;
+    int rc = welford_read(&xv, p, at);
+    if (rc) return rc;
+    fsub(&delta, &p->m, &xv, &cur->m1);
+    fmadd_as(&cur->m1, &p->m, weight, &delta, &cur->m1, fused);
+    fsub(&t, &p->m, &xv, &cur->m1);
+    fmadd_as(&cur->m2, &p->m, &delta, &t, &cur->m2, fused);
+    cur->m0++;
+    return 0;
+}
+
+static void moments_zero(moments3 *s) {
+    s->m0 = 0;
+    fzero(&s->m1);
+    fzero(&s->m2);
+}
+
+/* The lanes' block passes and cascades of the row at `base` (n elements, W lanes of the compute format), into lane[]:
+   lane l takes element l of each vector of W, or with half (a 16-bit input) of each vector of 2 W its elements l and
+   W + l in two accumulators, both merged into the cascade's first level, each block in turn. */
+static int welford_lanes(moments3 *lane, welford_pass *p, size_t base, size_t n, size_t W, int fused) {
+    const size_t V = p->half ? 2 * W : W, nvec = n / V, blocks = (nvec + WELFORD_BLOCK - 1) / WELFORD_BLOCK;
+    size_t depth = 0;
+    while (((size_t)1 << depth) < blocks) depth++;
+    fvalue weight[WELFORD_BLOCK];
+    for (size_t j = 0; j < WELFORD_BLOCK; j++) {
+        fvalue k;
+        fcount(&k, &p->m, j + 1);
+        int rc = fdiv(&weight[j], &p->m, &p->one, &k);
+        if (rc) return rc;
+    }
+    int rc = 0;
+    for (size_t l = 0; !rc && l < W; l++) {
+        for (size_t d = 0; d < WELFORD_DEPTH + 2; d++) moments_zero(&p->stack[d]);
+        for (size_t i = 0; !rc && i < blocks; i++) {
+            size_t count = nvec - i * WELFORD_BLOCK < WELFORD_BLOCK ? nvec - i * WELFORD_BLOCK : WELFORD_BLOCK;
+            moments3 cur[2];
+            moments_zero(&cur[0]);
+            moments_zero(&cur[1]);
+            for (size_t j = 0; !rc && j < count; j++) {
+                size_t at = base + (i * WELFORD_BLOCK + j) * V + l;
+                rc = welford_update(&cur[0], p, at, &weight[j], fused);
+                if (!rc && p->half) rc = welford_update(&cur[1], p, at + W, &weight[j], fused);
+            }
+            if (!rc) rc = merge_vector(&p->stack[0], &cur[0], &p->m, fused);
+            if (!rc && p->half) rc = merge_vector(&p->stack[0], &cur[1], &p->m, fused);
+            size_t mask = i + 1;
+            for (size_t d = 1; !rc && d < depth && !(mask & 1); d++) {
+                rc = merge_vector(&p->stack[d], &p->stack[d - 1], &p->m, fused);
+                moments_zero(&p->stack[d - 1]);
+                mask >>= 1;
+            }
+        }
+        for (size_t d = 1; !rc && d < depth; d++) rc = merge_vector(&p->stack[0], &p->stack[d], &p->m, fused);
+        lane[l] = p->stack[0];
+    }
+    return rc;
+}
+
+/* The row's end: the scalar tail (m1 += delta / k; m2 += delta (x - m1), contracted or not) from element `from`, into
+   which the lanes are merged in order by the scalar merge. */
+static int welford_finish(moments3 *state, welford_pass *p, const moments3 *lane, size_t base, size_t from, size_t n, size_t W, int contract) {
+    fvalue xv, delta, k, t;
+    int rc = 0;
+    moments_zero(state);
+    for (size_t i = from; !rc && i < n; i++) {
+        if ((rc = welford_read(&xv, p, base + i))) break;
+        fsub(&delta, &p->m, &xv, &state->m1);
+        state->m0++;
+        fcount(&k, &p->m, state->m0);
+        if ((rc = fdiv(&t, &p->m, &delta, &k))) break;
+        femu_add(&state->m1, &p->m.x, &state->m1, &t);
+        fsub(&t, &p->m, &xv, &state->m1);
+        fmadd_as(&state->m2, &p->m, &delta, &t, &state->m2, contract);
+    }
+    for (size_t l = 0; !rc && l < W; l++) rc = merge_scalar(state, &lane[l], &p->m, contract);
+    return rc;
+}
+
+/* r encoded in out (rnd, ovf), with the last rounding's flush (R3) */
+static int welford_store(unsigned char *at, welford_pass *p, fvalue r, const floatfmt *out, size_t size, int rnd, int ovf) {
+    femu_flush(&r, &p->m.x, flush_emin(out, p->m.compute->emin));
+    int rc = big_set_word(&p->m.sig, r.kind == VALUE_FINITE ? r.sig : 0, 0);
+    if (!rc) rc = floatfmt_encode(&p->m.bits, out, r.kind, r.neg, &p->m.sig, r.e, rnd, ovf);
+    if (!rc) bytes_store(at, size, &p->m.bits);
+    return rc;
+}
+
+/* PyTorch's CPU kernel RowwiseMoments (moments_utils.h) on rows o0 .. o1 - 1 of n elements, step by step in the
+   compute format, every step rounded to nearest even, for each build variant (proofs/var.md, PyTorch's CPU kernel,
+   replayed): variant v is variants[4 v .. 4 v + 3] = (lanes, fmadd fused, scalar code contracted, flush: 0 or a
+   FEMU_FLUSH_ rule). The means and
+   the variances (m2 / n) of variant v's rows go to means and vars (either may be NULL) at (v (o1 - o0) + o - o0) size,
+   encoded in out. half: a 16-bit input, read by the kernel's 16-bit pass. Adjacent variants with the same lanes, fmadd
+   and flush share their lanes' pass. */
+int welford_variants_run(unsigned char *means, unsigned char *vars, const partfmt *px, const unsigned char *x, int x_big, size_t n, size_t o0, size_t o1,
+                         const floatfmt *compute, const int *variants, size_t count, int half, const floatfmt *out, size_t size, int rnd, int ovf) {
+    welford_pass p;
+    p.m.compute = compute;
+    p.px = px;
+    p.x = x;
+    p.x_big = x_big;
+    p.half = half;
+    p.read_emin = part_flush_emin(px, compute->emin);
+    bigint *bigs[] = {&p.m.num, &p.m.den, &p.m.bits, &p.m.sig};
+    for (size_t i = 0; i < sizeof bigs / sizeof *bigs; i++) big_init(bigs[i]);
+    dyad_init(&p.v.v);
+    moments3 lane[WELFORD_MAX_LANES], state;
+    int rc = 0;
+    for (size_t v = 0; !rc && v < count; v++) {
+        const int *var = variants + 4 * v;
+        if (var[0] < 1 || var[0] > WELFORD_MAX_LANES) rc = EXACTREF_INTERNAL;
+    }
     for (size_t o = o0; !rc && o < o1; o++) {
         const size_t base = o * n;
-        state.m0 = 0;
-        fzero(&state.m1);
-        fzero(&state.m2);
-        /* the scalar tail first: the lanes are merged into its state */
-        for (size_t i = nvec * W; !rc && i < n; i++) {
-            READ(base + i);
-            if (rc) break;
-            fsub(&delta, &m, &xv, &state.m1);
-            state.m0++;
-            fcount(&k, &m, state.m0);
-            if ((rc = fdiv(&t, &m, &delta, &k))) break;
-            femu_add(&state.m1, &m.x, &state.m1, &t);
-            fsub(&t, &m, &xv, &state.m1);
-            femu_fma(&state.m2, &m.x, &delta, &t, &state.m2);
-        }
-        for (size_t l = 0; !rc && l < W; l++) {
-            for (size_t d = 0; d < DEPTH + 2; d++) {
-                stack[d].m0 = 0;
-                fzero(&stack[d].m1);
-                fzero(&stack[d].m2);
+        for (size_t v = 0; !rc && v < count; v++) {
+            const int *var = variants + 4 * v;
+            const size_t W = (size_t)var[0], V = half ? 2 * W : W;
+            if ((rc = femu_set(&p.m.x, compute, ROUND_NEAREST_EVEN, var[3]))) break;
+            fcount(&p.one, &p.m, 1);
+            const int *prev = v ? variants + 4 * (v - 1) : NULL;
+            if (!prev || prev[0] != var[0] || prev[1] != var[1] || prev[3] != var[3]) rc = welford_lanes(lane, &p, base, n, W, var[1]);
+            if (rc || (rc = welford_finish(&state, &p, lane, base, n / V * V, n, W, var[2]))) break;
+            const size_t at = (v * (o1 - o0) + o - o0) * size;
+            if (means && (rc = welford_store(means + at, &p, state.m1, out, size, rnd, ovf))) break;
+            if (vars) {
+                fvalue r, k;
+                fcount(&k, &p.m, n);
+                if ((rc = fdiv(&r, &p.m, &state.m2, &k)) || (rc = welford_store(vars + at, &p, r, out, size, rnd, ovf))) break;
             }
-            for (size_t i = 0; !rc && i < blocks; i++) {
-                size_t count = nvec - i * BLOCK < BLOCK ? nvec - i * BLOCK : BLOCK;
-                cur.m0 = 0;
-                fzero(&cur.m1);
-                fzero(&cur.m2);
-                for (size_t j = 0; !rc && j < count; j++) {
-                    READ(base + (i * BLOCK + j) * W + l);
-                    if (rc) break;
-                    fsub(&delta, &m, &xv, &cur.m1);
-                    fcount(&k, &m, j + 1);
-                    if ((rc = fdiv(&t, &m, &one, &k))) break;
-                    femu_fma(&cur.m1, &m.x, &t, &delta, &cur.m1);
-                    fsub(&t, &m, &xv, &cur.m1);
-                    femu_fma(&cur.m2, &m.x, &delta, &t, &cur.m2);
-                    cur.m0 = j + 1;
-                }
-                if (rc || (rc = merge_vector(&stack[0], &cur, &m))) break;
-                size_t mask = i + 1;
-                for (size_t d = 1; !rc && d < depth && !(mask & 1); d++) {
-                    rc = merge_vector(&stack[d], &stack[d - 1], &m);
-                    stack[d - 1].m0 = 0;
-                    fzero(&stack[d - 1].m1);
-                    fzero(&stack[d - 1].m2);
-                    mask >>= 1;
-                }
-            }
-            for (size_t d = 1; !rc && d < depth; d++) rc = merge_vector(&stack[0], &stack[d], &m);
-            lane = stack[0];
-            if (!rc) rc = merge_scalar(&state, &lane, &m);
         }
-        if (rc) break;
-        fvalue r = state.m1;
-        if (!of_mean) {
-            fcount(&k, &m, n);
-            if ((rc = fdiv(&r, &m, &state.m2, &k))) break;
-        }
-        femu_flush(&r, &m.x, flush_emin(out, compute->emin)); /* R3: the last rounding's flush */
-        if ((rc = big_set_word(&m.sig, r.kind == VALUE_FINITE ? r.sig : 0, 0)) || (rc = floatfmt_encode(&m.bits, out, r.kind, r.neg, &m.sig, r.e, rnd, ovf))) break;
-        bytes_store(enc + (o - o0) * size, size, &m.bits);
     }
-#undef READ
     for (size_t i = 0; i < sizeof bigs / sizeof *bigs; i++) big_free(bigs[i]);
-    dyad_free(&v.v);
+    dyad_free(&p.v.v);
     return rc;
+}
+
+/* layer_norm's normal answer for the mean (of_mean) or the variance (the correction 0) of rows o0 .. o1 - 1 of n
+   elements (proofs/layer_norm.md, The normal answer): RowwiseMoments as the ARM builds compute it (`lanes` vector
+   lanes, fmadd fused, the scalar code contracted), every step rounded to nearest even. Encoded in out (rnd, ovf). */
+int welford_normal_run(unsigned char *enc, const partfmt *px, const unsigned char *x, int x_big, size_t n, size_t o0, size_t o1, const floatfmt *compute,
+                       int flush, int lanes, int of_mean, int half, const floatfmt *out, size_t size, int rnd, int ovf) {
+    const int variant[4] = {lanes, 1, 1, flush};
+    return welford_variants_run(of_mean ? enc : NULL, of_mean ? NULL : enc, px, x, x_big, n, o0, o1, compute, variant, 1, half, out, size, rnd, ovf);
 }
 
 /* With root, std's gradient (proofs/std.md, The backward), with other the input's other real part or NULL. Else:

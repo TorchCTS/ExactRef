@@ -49,11 +49,13 @@ def any_of(center: Result, *alternatives: Result) -> Result:
 _TILE = 1 << 16  # elements per call into the C, each on a worker
 
 
-def _widest(center: Array, found: list[Bounds], workers: int | None = None, hold: bool = False) -> Bounds:
+def _widest(center: Array, found: list[Bounds], workers: int | None = None, hold: bool = False, meet: bool = False) -> Bounds:
     """``any_of``'s bounds around ``center`` (the center's ``rounded``) from the center's and
     the alternatives' bounds, computed on up to ``workers`` threads. With ``hold`` the range
     also holds a finite center: an operation's own reference is always one of its outputs,
-    though a formula on the forward's stored result may not reach it."""
+    though a formula on the forward's stored result may not reach it. With ``meet``, bounds
+    that each hold every output are met instead: the range common to them, and the flags each
+    has (a bound with an infinite tolerance constrains nothing)."""
     dtype = center.dtype
     component = _part_format(dtype)
     parts = dtype.components
@@ -63,7 +65,7 @@ def _widest(center: Array, found: list[Bounds], workers: int | None = None, hold
 
     arrays = [(*data(b.tolerance), *data(b.low), *data(b.high), bytes(b.flags.buffer)) for b in found]
     centers = data(center)
-    calls = [functools.partial(_native.widest, component._layout, *centers, float64._layout, arrays, parts, i0 * parts, i1 * parts, hold)
+    calls = [functools.partial(_native.widest, component._layout, *centers, float64._layout, arrays, parts, i0 * parts, i1 * parts, hold, meet)
              for i0, i1 in _native.tiles(center.size, _TILE)]
     tolerance, low, high, flags = _native.joined(_native.run(calls, workers), 4) if calls else (b"", b"", b"", b"")
     shape = center.shape

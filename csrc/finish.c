@@ -129,11 +129,35 @@ static int rounding_error(dyad *error, const floatfmt *f, const dyad *magnitude,
 }
 
 /* lo and hi widened by the rounding error at the larger magnitude of their ends, and that error
-   (zero when both ends are). */
-static int widened(dyad *lo, dyad *hi, dyad *error, dyad *magnitude, const floatfmt *f, int rnd, int64_t w) {
+   (zero when both ends are). With each, every end by the error at its own magnitude's binade (a zero end stays), an end
+   of magnitude exactly a power of two by the error of the binade below it, which the rounding of that value of the
+   format (itself) meets: the rounding is monotone, so the rounded value of a point of [lo, hi] lies between the ends',
+   and each end snapped inward rises with it, so that a wider interval never gives a narrower range (foundations.md,
+   Lemma 1, One rounding at each end). magnitude is then the larger widened end's and error zero. */
+static int widened(dyad *lo, dyad *hi, dyad *error, dyad *magnitude, const floatfmt *f, int rnd, int64_t w, int each) {
     dyad a = *lo, b = *hi; /* read-only views of the magnitudes */
     a.m.neg = b.m.neg = 0;
-    int rc = dyad_copy(magnitude, dyad_cmp(&a, &b) >= 0 ? &a : &b);
+    int rc = 0;
+    if (each) {
+        for (int side = 0; !rc && side < 2; side++) {
+            dyad *end = side ? hi : lo;
+            dyad m = *end; /* a read-only view of the end's magnitude */
+            m.m.neg = 0;
+            if (!end->m.n || (rc = rounding_error(error, f, &m, rnd))) continue;
+            if (big_trailing(&m.m) == (int64_t)big_bits(&m.m) - 1 && top_bit(&m) > f->emin) rc = dyad_shift(error, -1);
+            dyad down = *error; /* a read-only view of -error */
+            down.m.neg = 1;
+            if (!rc) rc = side ? dyad_add(hi, hi, error, w, 1) : dyad_add(lo, lo, &down, w, 0);
+        }
+        a = *lo;
+        b = *hi;
+        a.m.neg = b.m.neg = 0;
+        if (!rc) rc = dyad_copy(magnitude, dyad_cmp(&a, &b) >= 0 ? &a : &b);
+        magnitude->m.neg = 0;
+        dyad_set_si(error, 0, 0);
+        return rc;
+    }
+    rc = dyad_copy(magnitude, dyad_cmp(&a, &b) >= 0 ? &a : &b);
     magnitude->m.neg = 0;
     if (rc || !magnitude->m.n) {
         dyad_set_si(error, 0, 0);
@@ -149,7 +173,7 @@ static int widened(dyad *lo, dyad *hi, dyad *error, dyad *magnitude, const float
 /* final_bounds for a finite reference and an x that cannot round past the largest finite value,
    with nothing else reaching the output; *done = 0 in every other case. */
 static int finite_bounds(int *done, bigint *tol, bigint *low, bigint *high, const floatfmt *out, const floatfmt *f64, int rnd,
-                         const dyad *x_lo, const dyad *x_hi, const dyad *ref, int64_t w, const dyad *largest) {
+                         const dyad *x_lo, const dyad *x_hi, const dyad *ref, int64_t w, const dyad *largest, int each) {
     dyad lo, hi, error, magnitude, lo_s, hi_s;
     dyad_init(&lo);
     dyad_init(&hi);
@@ -160,7 +184,7 @@ static int finite_bounds(int *done, bigint *tol, bigint *low, bigint *high, cons
     *done = 0;
     int rc = dyad_copy(&lo, x_lo), finite_lo, finite_hi;
     if (!rc) rc = dyad_copy(&hi, x_hi);
-    if (!rc) rc = widened(&lo, &hi, &error, &magnitude, out, rnd, w);
+    if (!rc) rc = widened(&lo, &hi, &error, &magnitude, out, rnd, w, each);
     if (rc || (magnitude.m.n && ((rc = dyad_add(&magnitude, &magnitude, &error, w, 1)) || dyad_cmp(&magnitude, largest) > 0))) goto done;
     if ((rc = encode_dyad(low, out, &lo, ROUND_TOWARD_POSITIVE, OVERFLOW_IEEE)) || (rc = encode_dyad(high, out, &hi, ROUND_TOWARD_NEGATIVE, OVERFLOW_IEEE)) ||
         (rc = decode_dyad(&lo_s, &finite_lo, out, low)) || (rc = decode_dyad(&hi_s, &finite_hi, out, high)))
@@ -190,6 +214,28 @@ static int snapped(dyad *r, int *finite, const floatfmt *f, const dyad *x, int r
     return rc;
 }
 
+/* x rounded to nearest in f by the tie rule that gives the lower value (lower) or the higher one: its encoding (with
+   OVERFLOW_IEEE) into bits and its value into r, *finite = 0 where it is not finite. The rules differ only at a
+   midpoint of two values of f, whose lowest set bit lies half a unit below its binade's unit (the subnormal spacing
+   below 2**emin). */
+static int nearest_end(bigint *bits, dyad *r, int *finite, const floatfmt *f, const dyad *x, int lower) {
+    int rc = encode_dyad(bits, f, x, ROUND_NEAREST_EVEN, OVERFLOW_IEEE);
+    if (!rc) rc = decode_dyad(r, finite, f, bits);
+    if (rc || !*finite || !x->m.n) return rc;
+    int64_t top = top_bit(x), unit = (top > f->emin ? top : f->emin) - f->man_bits;
+    if (x->e + big_trailing(&x->m) != unit - 1) return 0;
+    bigint other;
+    dyad v;
+    big_init(&other);
+    dyad_init(&v);
+    if (!(rc = encode_dyad(&other, f, x, ROUND_NEAREST_AWAY, OVERFLOW_IEEE)) && !(rc = decode_dyad(&v, finite, f, &other)) && *finite &&
+        (lower ? dyad_cmp(&v, r) < 0 : dyad_cmp(&v, r) > 0) && !(rc = big_copy(bits, &other)))
+        rc = dyad_copy(r, &v);
+    big_free(&other);
+    dyad_free(&v);
+    return rc;
+}
+
 /* Every value one rounding to nearest in f of a point of [lo, hi] can give (Lemma 1): where a
    point reaches f's overflow threshold, *flags holds that side (NaN in a format without infinity)
    and the interval is first held within f's largest finite value, the outputs that did not
@@ -214,7 +260,7 @@ int rounding_interval(dyad *lo, dyad *hi, int *flags, const floatfmt *f, int64_t
     if (!rc && dyad_cmp(lo, &largest) > 0) rc = dyad_copy(lo, &largest);
     if (!rc && dyad_cmp(hi, &largest) > 0) rc = dyad_copy(hi, &largest);
     if (!rc && dyad_cmp(hi, &least) < 0) rc = dyad_copy(hi, &least);
-    if (!rc) rc = widened(lo, hi, &error, &magnitude, f, ROUND_NEAREST_EVEN, w);
+    if (!rc) rc = widened(lo, hi, &error, &magnitude, f, ROUND_NEAREST_EVEN, w, 0);
     if (!rc && magnitude.m.n) {
         if (dyad_cmp(lo, &least) < 0) rc = dyad_copy(lo, &least);
         if (!rc && dyad_cmp(hi, &largest) > 0) rc = dyad_copy(hi, &largest);
@@ -240,16 +286,20 @@ int rounding_interval(dyad *lo, dyad *hi, int *flags, const floatfmt *f, int64_t
    reference that is not finite gives a NaN tolerance and its own flag; no bound gives an
    infinite tolerance, every finite output and every flag. With flush (a flush to zero under a
    compute format whose smallest normal number is 2**compute_emin), a value of x below out's
-   flush threshold may give a zero (foundations.md, Flush to zero between formats, R2). */
-int final_bounds(bigint *tol, bigint *low, bigint *high, int *flags, const floatfmt *out, const floatfmt *f64, int rnd, int ovf, int flush,
-                 int64_t compute_emin, const dyad *x_lo, const dyad *x_hi, const bigint *reference, int64_t w, int possible) {
+   flush threshold may give a zero (foundations.md, Flush to zero between formats, R2). With root, the rounding to out
+   is also a sum's root rounding in the compute format (foundations.md, The root's rounding): to nearest with either
+   tie, the range from x's ends rounded by each tie rule, and with flush a value below out's threshold may give a zero
+   even where that threshold is the compute format's own, as the root's flush. */
+static int bounds_of(bigint *tol, bigint *low, bigint *high, int *flags, const floatfmt *out, const floatfmt *f64, int rnd, int ovf, int flush,
+                     int64_t compute_emin, const dyad *x_lo, const dyad *x_hi, const bigint *reference, int64_t w, int possible, int each,
+                     int root) {
     dyad ref, largest, least, lo, hi, error, magnitude, lo_s, hi_s, t, zero;
     dyad *all[] = {&ref, &largest, &least, &lo, &hi, &error, &magnitude, &lo_s, &hi_s, &t, &zero};
     for (size_t i = 0; i < sizeof all / sizeof *all; i++) dyad_init(all[i]);
     outputs o;
     outputs_init(&o, out, rnd, ovf);
     int finite_ref, finite, rc = decode_dyad(&ref, &finite_ref, out, reference);
-    if (!rc && x_lo && flush && flush_emin(out, compute_emin) > compute_emin) {
+    if (!rc && x_lo && flush && (root || flush_emin(out, compute_emin) > compute_emin)) {
         /* R2: the end nearest zero below the threshold moves to zero */
         int64_t e = flush_emin(out, compute_emin);
         if (dyad_sign(x_lo) > 0 && top_bit(x_lo) < e) x_lo = &zero;
@@ -259,9 +309,18 @@ int final_bounds(bigint *tol, bigint *low, bigint *high, int *flags, const float
     if (!rc && !(rc = dyad_copy(&least, &largest))) least.m.neg = 1;
     *flags = 0;
     if (rc) goto done;
-    if (x_lo && finite_ref && !possible) {
+    if (x_lo && finite_ref && !possible && !root) {
         int found;
-        if ((rc = finite_bounds(&found, tol, low, high, out, f64, rnd, x_lo, x_hi, &ref, w, &largest)) || found) goto done;
+        if ((rc = finite_bounds(&found, tol, low, high, out, f64, rnd, x_lo, x_hi, &ref, w, &largest, each)) || found) goto done;
+    }
+    if (x_lo && finite_ref && !possible && root) {
+        /* each end rounded to nearest by the tie rule that takes it furthest out, both finite: the range's ends */
+        int finite_lo, finite_hi;
+        if ((rc = nearest_end(low, &lo_s, &finite_lo, out, x_lo, 1)) || (rc = nearest_end(high, &hi_s, &finite_hi, out, x_hi, 0))) goto done;
+        if (finite_lo && finite_hi) {
+            rc = distance(tol, f64, &lo_s, &hi_s, &ref);
+            goto done;
+        }
     }
     if ((rc = add_flags(&o, possible))) goto done;
     if (!finite_ref) {
@@ -277,24 +336,32 @@ int final_bounds(bigint *tol, bigint *low, bigint *high, int *flags, const float
         rc = floatfmt_special(tol, f64, finite_ref ? ENCODING_INFINITY : ENCODING_NAN, 0);
         goto finish;
     }
-    /* an end that rounds past the largest finite value, and whether every value of x does */
+    /* an end that rounds past the largest finite value, and whether every value of x does; with root by either tie */
     int past = 0;
-    for (int side = 0; side < 2; side++) {
-        const dyad *end = side ? x_hi : x_lo;
-        int beyond = side ? end->m.neg : !end->m.neg, kind, neg;
-        if (!end->m.n) continue;
-        if ((rc = encode_dyad(&t.m, out, end, rnd, ovf)) || (rc = floatfmt_decode(&kind, &neg, &lo_s.m, &lo_s.e, out, &t.m))) goto done;
+    for (int side = 0; side < 4; side++) {
+        const dyad *end = side & 1 ? x_hi : x_lo;
+        int beyond = side & 1 ? end->m.neg : !end->m.neg, kind, neg, tie = side < 2 ? rnd : rnd == ROUND_NEAREST_EVEN ? ROUND_NEAREST_AWAY : ROUND_NEAREST_EVEN;
+        if (!end->m.n || (side >= 2 && !root)) continue;
+        if ((rc = encode_dyad(&t.m, out, end, tie, ovf)) || (rc = floatfmt_decode(&kind, &neg, &lo_s.m, &lo_s.e, out, &t.m))) goto done;
         if (kind != VALUE_FINITE) {
             if ((rc = add_value(&o, kind, neg))) goto done;
             past = past || beyond;
         }
     }
-    if ((rc = dyad_copy(&lo, x_lo)) || (rc = dyad_copy(&hi, x_hi)) || (rc = widened(&lo, &hi, &error, &magnitude, out, rnd, w))) goto done;
     int finite_lo, finite_hi;
-    if ((rc = snapped(&lo_s, &finite_lo, out, &lo, ROUND_TOWARD_POSITIVE)) || (!finite_lo && (rc = dyad_copy(&lo_s, &lo))) ||
-        (rc = snapped(&hi_s, &finite_hi, out, &hi, ROUND_TOWARD_NEGATIVE)) || (!finite_hi && (rc = dyad_copy(&hi_s, &hi))))
-        goto done;
-    if (dyad_cmp(&lo_s, &hi_s) > 0 && ((rc = dyad_copy(&lo_s, &lo)) || (rc = dyad_copy(&hi_s, &hi)))) goto done;
+    if (root) {
+        /* each end rounded to nearest by either tie rule: every rounding of a point of x lies between the lowest and the
+           highest of these (each rule is monotone); an end past the largest finite value stays, to be clipped */
+        if ((rc = nearest_end(&t.m, &lo_s, &finite_lo, out, x_lo, 1)) || (!finite_lo && (rc = dyad_copy(&lo_s, x_lo))) ||
+            (rc = nearest_end(&t.m, &hi_s, &finite_hi, out, x_hi, 0)) || (!finite_hi && (rc = dyad_copy(&hi_s, x_hi))))
+            goto done;
+    } else {
+        if ((rc = dyad_copy(&lo, x_lo)) || (rc = dyad_copy(&hi, x_hi)) || (rc = widened(&lo, &hi, &error, &magnitude, out, rnd, w, each))) goto done;
+        if ((rc = snapped(&lo_s, &finite_lo, out, &lo, ROUND_TOWARD_POSITIVE)) || (!finite_lo && (rc = dyad_copy(&lo_s, &lo))) ||
+            (rc = snapped(&hi_s, &finite_hi, out, &hi, ROUND_TOWARD_NEGATIVE)) || (!finite_hi && (rc = dyad_copy(&hi_s, &hi))))
+            goto done;
+        if (dyad_cmp(&lo_s, &hi_s) > 0 && ((rc = dyad_copy(&lo_s, &lo)) || (rc = dyad_copy(&hi_s, &hi)))) goto done;
+    }
     if (!past) {
         /* the snapped ends, clipped to the finite values */
         const dyad *a = dyad_cmp(&lo_s, &least) >= 0 ? &lo_s : &least, *b = dyad_cmp(&hi_s, &largest) <= 0 ? &hi_s : &largest;
@@ -317,6 +384,25 @@ done:
     for (size_t i = 0; i < sizeof all / sizeof *all; i++) dyad_free(all[i]);
     outputs_free(&o);
     return rc;
+}
+
+int final_bounds(bigint *tol, bigint *low, bigint *high, int *flags, const floatfmt *out, const floatfmt *f64, int rnd, int ovf, int flush,
+                 int64_t compute_emin, const dyad *x_lo, const dyad *x_hi, const bigint *reference, int64_t w, int possible) {
+    return bounds_of(tol, low, high, flags, out, f64, rnd, ovf, flush, compute_emin, x_lo, x_hi, reference, w, possible, 0, 0);
+}
+
+/* final_bounds with each end of x widened by the final rounding's error at its own binade (widened), for an x that
+   spans many binades (the exponentials' ranges, proofs/exp.md, Uncertain inputs) */
+int final_bounds_each(bigint *tol, bigint *low, bigint *high, int *flags, const floatfmt *out, const floatfmt *f64, int rnd, int ovf, int flush,
+                      int64_t compute_emin, const dyad *x_lo, const dyad *x_hi, const bigint *reference, int64_t w, int possible) {
+    return bounds_of(tol, low, high, flags, out, f64, rnd, ovf, flush, compute_emin, x_lo, x_hi, reference, w, possible, 1, 0);
+}
+
+/* final_bounds for an x before a sum's root rounding in the compute format, where that rounding is the final one: out
+   is the compute format and rnd rounds to nearest (foundations.md, The root's rounding) */
+int final_bounds_root(bigint *tol, bigint *low, bigint *high, int *flags, const floatfmt *out, const floatfmt *f64, int rnd, int ovf, int flush,
+                      int64_t compute_emin, const dyad *x_lo, const dyad *x_hi, const bigint *reference, int64_t w, int possible) {
+    return bounds_of(tol, low, high, flags, out, f64, rnd, ovf, flush, compute_emin, x_lo, x_hi, reference, w, possible, 0, 1);
 }
 
 /* The order of the integers a and b (-1, 0, 1). */
@@ -505,6 +591,60 @@ int widest_part(bigint *tol, value *lo, value *hi, int *empty, int *flags, const
         rc = encode_dyad(tol, f64, &worst, ROUND_TOWARD_POSITIVE, OVERFLOW_IEEE);
     }
 done:
+    dyad_free(&gap);
+    dyad_free(&worst);
+    return rc;
+}
+
+/* The meet of n results' bounds of one part around the center's value c, each holding every output there: the range
+   [lo, hi] lies in every bounded result's range (*empty where one is empty or they do not overlap), the flags are those
+   every bounded result has, and the tolerance (f64's encoding) is the largest distance from c to an end of that range,
+   rounded up: NaN when c is not finite, 0 for an empty range. A result with no bound (an infinite tolerance) constrains
+   nothing; where none has one, widest_part's. */
+int narrowest_part(bigint *tol, value *lo, value *hi, int *empty, int *flags, const floatfmt *f64, const value *c, size_t n,
+                   const value *tols, const value *los, const value *his, const int *part_flags) {
+    int rc = 0, bounded = 0, ranged = 0, infinite = 0;
+    *empty = 0;
+    *flags = 0;
+    for (size_t i = 0; !rc && i < n; i++) {
+        if (tols[i].kind == VALUE_INFINITE && !tols[i].neg) continue;
+        *flags = bounded ? *flags & part_flags[i] : part_flags[i];
+        bounded = 1;
+        if (los[i].kind == VALUE_NAN) {
+            *empty = 1;
+            continue;
+        }
+        if (!ranged || value_cmp(&los[i], lo) > 0) rc = value_copy(lo, &los[i]);
+        if (!rc && (!ranged || value_cmp(&his[i], hi) < 0)) rc = value_copy(hi, &his[i]);
+        ranged = 1;
+    }
+    if (rc) return rc;
+    if (!bounded) return widest_part(tol, lo, hi, empty, flags, f64, c, n, tols, los, his, part_flags, 0);
+    if (!ranged || value_cmp(lo, hi) > 0) *empty = 1;
+    if (c->kind != VALUE_FINITE) return floatfmt_special(tol, f64, ENCODING_NAN, 0);
+    dyad gap, worst;
+    dyad_init(&gap);
+    dyad_init(&worst);
+    for (int side = 0; !rc && !*empty && side < 2; side++) {
+        const value *end = side ? hi : lo;
+        if (end->kind != VALUE_FINITE) {
+            infinite = 1;
+            continue;
+        }
+        if ((rc = difference(&gap, &end->v, &c->v))) break;
+        gap.m.neg = 0;
+        if (dyad_cmp(&gap, &worst) > 0) rc = dyad_copy(&worst, &gap);
+    }
+    if (!rc) {
+        if (infinite) {
+            rc = floatfmt_special(tol, f64, ENCODING_INFINITY, 0);
+        } else if (!worst.m.n) {
+            tol->n = 0;
+            tol->neg = 0;
+        } else {
+            rc = encode_dyad(tol, f64, &worst, ROUND_TOWARD_POSITIVE, OVERFLOW_IEEE);
+        }
+    }
     dyad_free(&gap);
     dyad_free(&worst);
     return rc;

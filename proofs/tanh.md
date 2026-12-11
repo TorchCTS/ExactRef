@@ -56,6 +56,24 @@ The normal answer hold for it as written, with the enclosure above in Lemma
 X's place. Its own points:
 
 - tanh takes both signs, so no value of S(v) is left out.
+- Over a box, tanh's interval may cross 0 and span binades, so each end is
+  widened at its own binade, as the exponentials' are (`exp.md`, Uncertain
+  inputs; `foundations.md`, A library value over a positive range, In a
+  format's range): the lower end to the lowest of v - u ulp_C(|v|) over the
+  interval, the upper end to the highest of v + u ulp_C(|v|); and Lemma 3
+  rounds each end to O at its own binade. Every exact value v lies in
+  (-1, 1), where ulp_C(v) <= ulp_C(1/2), so a library value Q, a value of C,
+  has |Q| <= |v| + u ulp_C(v) < 1 + u ulp_C(1/2): both ends are held inside
+  [-B, B], B the largest value of C below 1 + u ulp_C(1/2), which is 1 for
+  u <= 2 (the value of C after 1 is 1 + 2 ulp_C(1/2)). v itself, the
+  rounding left out, is inside (-1, 1).
+- An enclosure of tanh's value at an end of the box may reach 1 in
+  magnitude, where the value is closer to 1 than its precision resolves
+  (Just inside 1). The values stay below 1 in magnitude, so that end of the
+  range is +-B (the lowest of v - u ulp_C(v) as v nears -1 from above is
+  -1 - u ulp_C(1/2), and the value of C above that is -B), and the other
+  end's widening counts the powers of two the values pass, which are those
+  up to 1/2 (`elementary.c`'s `bounded_values`).
 - A stored value that may be +inf may give 1, and one that may be -inf may
   give -1: the range is widened to hold them, and no infinity flag is set.
   A stored NaN may give NaN.
@@ -91,13 +109,18 @@ forward's stored result. Its builds differ in one step: the Linux CPU build
 and CUDA fuse result * result into the subtraction, and the macOS build
 rounds it first. The model takes 1 - result * result as a two-term sum of
 the product kernel (`gemm.md`, on 1 x 1 matrices), whose bounds hold both
-forms, and then the product with g by `multiply`, each on an earlier
-result. The factor is kept in the default compute format, so that only a
-model rounding rounds it: PyTorch's kernels for the 16-bit formats run the
-formula in float32 and round once, or round each step to the format, which
-`compute=` the format describes. The range is measured from this gradient's
-own reference (Lemma 3) and holds it (`foundations.md`, A chain's range
-holds the reference). The normal answer is the chain's.
+forms, and then the product with g by `multiply`, on the forward's result
+read by its finite range: the factor, a function of result alone that falls
+as |result| rises and is 1 at 0, at the range's ends and at 0 inside it, and
+the product at the corners of its inputs' ranges (`foundations.md`, A step
+at the corners of its inputs' ranges). The factor is kept in the default
+compute format, so that only a model rounding rounds it: PyTorch's kernels
+for the 16-bit formats run the formula in float32 and round once, or round
+each step to the format, which `compute=` the format describes. The range is
+measured from this gradient's own reference (Lemma 3) and holds it, and over
+earlier results' boxes the exact gradient rounded once at each of their
+values (`foundations.md`, A chain's range holds the reference). The normal
+answer is the chain's.
 
 ## Complex inputs
 

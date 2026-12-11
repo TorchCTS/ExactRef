@@ -50,7 +50,8 @@ once.
 
 `rms_norm_algorithm(rsqrt_ulps=c)` replaces the root and the division by
 one library function within c ulps of 1 / sqrt(t) in C (`rsqrt.md`,
-rsqrt_direct): CUDA's and MPS's kernels.
+rsqrt_direct): CUDA's and MPS's kernels (MPS's `precise::rsqrt` is correctly
+rounded by the Metal Shading Language Specification 4.1, so c = 1/2 there).
 
 `normal()` is the chain's normal answer. A named algorithm has none.
 

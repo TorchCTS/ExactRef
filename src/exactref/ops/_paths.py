@@ -1,5 +1,5 @@
-"""The base of the named algorithms of an elementwise operation of one input: each query answered from the results of
-the algorithm's paths (internal)."""
+"""The base of the named algorithms of an elementwise operation of one input, and of two: each query answered from the
+results of the algorithm's paths (internal)."""
 
 from __future__ import annotations
 
@@ -132,3 +132,40 @@ class ElementwiseAlgorithm(Algorithm):
         self._check(standard, ulps, compute)
         return _either([r.covers(output, compute, ulps=ulps, flush_to_zero=flush_to_zero, standard=standard, workers=workers)
                         for r in self._backward_paths(x, grad, dtype, rounding, overflow, workers)])
+
+
+class BinaryAlgorithm(ElementwiseAlgorithm):
+    """A named algorithm of an elementwise operation of two inputs: its queries take them as ``a, x`` (and the backward's
+    the output gradient after them); its paths receive the pair ``(a, x)``."""
+
+    def tolerance(self, a, x, /, **options) -> Array:
+        """``ElementwiseAlgorithm.tolerance`` with the inputs ``a, x``."""
+        return super().tolerance((a, x), **options)
+
+    def finite_range(self, a, x, /, **options) -> tuple[Array, Array]:
+        """``ElementwiseAlgorithm.finite_range`` with the inputs ``a, x``."""
+        return super().finite_range((a, x), **options)
+
+    def may_be(self, kind: str, a, x, /, **options) -> Array:
+        """``ElementwiseAlgorithm.may_be`` with the inputs ``a, x``."""
+        return super().may_be(kind, (a, x), **options)
+
+    def covers(self, output, a, x, /, **options) -> Array:
+        """``ElementwiseAlgorithm.covers`` with the inputs ``a, x``."""
+        return super().covers(output, (a, x), **options)
+
+    def backward_tolerance(self, a, x, /, grad, **options) -> Array:
+        """``ElementwiseAlgorithm.backward_tolerance`` with the inputs ``a, x``."""
+        return super().backward_tolerance((a, x), grad, **options)
+
+    def backward_finite_range(self, a, x, /, grad, **options) -> tuple[Array, Array]:
+        """``ElementwiseAlgorithm.backward_finite_range`` with the inputs ``a, x``."""
+        return super().backward_finite_range((a, x), grad, **options)
+
+    def backward_may_be(self, kind: str, a, x, /, grad, **options) -> Array:
+        """``ElementwiseAlgorithm.backward_may_be`` with the inputs ``a, x``."""
+        return super().backward_may_be(kind, (a, x), grad, **options)
+
+    def backward_covers(self, output, a, x, /, grad, **options) -> Array:
+        """``ElementwiseAlgorithm.backward_covers`` with the inputs ``a, x``."""
+        return super().backward_covers(output, (a, x), grad, **options)

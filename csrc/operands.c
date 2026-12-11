@@ -359,12 +359,137 @@ int radius_parts_run(unsigned char *dst, const partfmt *p, const unsigned char *
     return rc;
 }
 
+/* q 2**s (q nonzero, below 2**64) rounded to nearest even to p significant bits, p below 64: *q and *s updated. */
+static void word_round(uint64_t *q, int64_t *s, int64_t p) {
+    int b = word_bits(*q);
+    if (b <= p) return;
+    int shift = b - (int)p;
+    uint64_t rest = *q & ((UINT64_C(1) << shift) - 1), half = UINT64_C(1) << (shift - 1);
+    *q >>= shift;
+    *s += shift;
+    if (rest > half || (rest == half && (*q & 1))) *q += 1;
+    if (*q >> p) {
+        *q >>= 1;
+        *s += 1;
+    }
+}
+
+/* Whether conversion_gaps_run may take its word path for the float format f: IEEE overflow, every integer from 1 up
+   normal, and at most 63 significant bits. */
+static int gaps_in_words(const partfmt *f) { return !f || (!f->is_int && f->f.special == SPECIAL_IEEE && f->f.emin <= 0 && f->f.man_bits < 63); }
+
+/* The integer gap g as float64 bits (IEEE binary64, float64's format), rounded up. */
+static uint64_t float64_up(uint64_t g) {
+    if (!g) return 0;
+    int b = word_bits(g);
+    uint64_t m = g;
+    int64_t top = b - 1;
+    if (b <= 53) {
+        m <<= 53 - b;
+    } else {
+        int shift = b - 53;
+        int up = (g & ((UINT64_C(1) << shift) - 1)) != 0;
+        m = (g >> shift) + (uint64_t)up;
+        if (m >> 53) {
+            m >>= 1;
+            top++;
+        }
+    }
+    return (uint64_t)(top + 1023) << 52 | (m & ((UINT64_C(1) << 52) - 1));
+}
+
+/* The conversion gaps of integers k0 .. k1 - 1 (integers_read_as, foundations.md, Integers read in a floating-point
+   format): each integer v of the integer format ip at data converted to the float format fp as recode converts it
+   (part_write: to nearest even, with IEEE overflow), directly and, with through, through the float format through
+   first. Per integer, the larger gap |c - v| of a finite conversion c as a float64 rounded up into radii + 8 (k - k0),
+   and in flags[k - k0] an infinity's flag for each conversion past fp's range. *any is set where a gap or a flag is
+   not zero. */
+int conversion_gaps_run(unsigned char *radii, unsigned char *flags, int *any, const partfmt *ip, const unsigned char *data, int big_endian,
+                        const partfmt *fp, const partfmt *through, const partfmt *f64, size_t k0, size_t k1) {
+    value v, c;
+    dyad minus, gap, worst;
+    bigint bits;
+    dyad_init(&v.v);
+    dyad_init(&c.v);
+    dyad_init(&minus);
+    dyad_init(&gap);
+    dyad_init(&worst);
+    big_init(&bits);
+    size_t size = part_size(fp), wide = through ? part_size(through) : 0;
+    unsigned char *scratch = malloc(size + wide);
+    int rc = scratch ? 0 : EXACTREF_NOMEM;
+    size_t k = k0; /* the next integer: the word path takes them all, else the value path */
+    *any = 0;
+    if (!rc && gaps_in_words(fp) && gaps_in_words(through)) {
+        /* integers of at most 64 bits in words: a conversion is (q, s), q 2**s, compared with the integer in 128 bits */
+        for (; k < k1; k++) {
+            int kind, neg, flag = 0;
+            uint64_t m, largest = 0;
+            int64_t e;
+            element_decode(&kind, &neg, &m, &e, ip, part_bits(ip, data, k, big_endian));
+            for (int path = 0; m && path < (through ? 2 : 1); path++) {
+                uint64_t q = m;
+                int64_t s = 0;
+                if (path) word_round(&q, &s, through->f.man_bits + 1);
+                /* past either format's range the conversion is an infinity of the integer's sign */
+                int past = path && s + word_bits(q) - 1 > through->f.emax;
+                word_round(&q, &s, fp->f.man_bits + 1);
+                if (past || s + word_bits(q) - 1 > fp->f.emax) {
+                    flag |= neg ? FLAG_MINUS_INF : FLAG_PLUS_INF;
+                    continue;
+                }
+                /* s + bits(q) is at most 65: the conversion fits 128 bits, and its gap to m is below 2**64 */
+                w128 converted = s >= 64 ? w128_make(0, q << (s - 64)) : w128_make(q << s, s ? q >> (64 - s) : 0);
+                uint64_t g = w128_lo(w128_abs(w128_sub(converted, w128_make(m, 0))));
+                if (g > largest) largest = g;
+            }
+            uint64_t encoded = float64_up(largest);
+            for (int b = 0; b < 8; b++) radii[8 * (k - k0) + (size_t)b] = (unsigned char)(encoded >> (8 * b));
+            flags[k - k0] = (unsigned char)flag;
+            if (flag || largest) *any = 1;
+        }
+    }
+    for (; !rc && k < k1; k++) {
+        int flag = 0;
+        if ((rc = part_read(&v, ip, data, k, big_endian)) || (rc = dyad_set_si(&worst, 0, 0))) break;
+        for (int path = 0; !rc && path < (through ? 2 : 1); path++) {
+            const value *from = &v;
+            if (path && !(rc = part_write(scratch + size, 0, through, &v)) && !(rc = part_read(&c, through, scratch + size, 0, 0))) from = &c;
+            if (rc || (rc = part_write(scratch, 0, fp, from)) || (rc = part_read(&c, fp, scratch, 0, 0))) break;
+            if (c.kind != VALUE_FINITE) {
+                /* an integer's conversion is finite or an infinity of its sign */
+                flag |= c.neg ? FLAG_MINUS_INF : FLAG_PLUS_INF;
+                continue;
+            }
+            if ((rc = dyad_neg(&minus, &v.v)) || (rc = dyad_add_exact(&gap, &minus, &c.v))) break;
+            gap.m.neg = 0;
+            if (dyad_cmp(&gap, &worst) > 0 && (rc = dyad_copy(&worst, &gap))) break;
+        }
+        if (rc) break;
+        /* the gap as a float64 rounded up: exact below 2**53 */
+        bigint a = worst.m;
+        if ((rc = floatfmt_encode(&bits, &f64->f, VALUE_FINITE, 0, &a, worst.e, ROUND_TOWARD_POSITIVE, OVERFLOW_IEEE))) break;
+        bytes_store(radii + 8 * (k - k0), 8, &bits);
+        flags[k - k0] = (unsigned char)flag;
+        if (flag || worst.m.n) *any = 1;
+    }
+    free(scratch);
+    dyad_free(&v.v);
+    dyad_free(&c.v);
+    dyad_free(&minus);
+    dyad_free(&gap);
+    dyad_free(&worst);
+    big_free(&bits);
+    return rc;
+}
+
 /* any_of's widest range for parts k0 .. k1 - 1 (k0 even for complex values): per part, of the n results' bounds in found
    measured from the center (widest_part), the tolerance into tol_out + 8 (k - k0), the range's ends (NaN where it is
    empty) into low_out and high_out at k - k0, and the flags into flag_out at (k - k0) / components; with hold each range
-   also holds a finite center (widest_part). */
+   also holds a finite center (widest_part). With meet, the results' meet in place of their join (narrowest_part), for
+   results that each hold every output. */
 int widest_run(unsigned char *tol_out, unsigned char *low_out, unsigned char *high_out, unsigned char *flag_out, const partfmt *p, const partfmt *f64,
-               const unsigned char *center, int center_big, const bounds_view *found, size_t n, int components, size_t k0, size_t k1, int hold) {
+               const unsigned char *center, int center_big, const bounds_view *found, size_t n, int components, size_t k0, size_t k1, int hold, int meet) {
     value *vals = calloc(3 * n + 3, sizeof *vals);
     int *part_flags = calloc(n + 1, sizeof *part_flags);
     bigint tol;
@@ -381,7 +506,9 @@ int widest_run(unsigned char *tol_out, unsigned char *low_out, unsigned char *hi
                 rc = part_read(&h[i], p, found[i].high, k, found[i].high_big);
         }
         int empty, part;
-        if (rc || (rc = widest_part(&tol, lo, hi, &empty, &part, &f64->f, c, n, t, l, h, part_flags, hold))) break;
+        if (rc || (rc = meet ? narrowest_part(&tol, lo, hi, &empty, &part, &f64->f, c, n, t, l, h, part_flags)
+                             : widest_part(&tol, lo, hi, &empty, &part, &f64->f, c, n, t, l, h, part_flags, hold)))
+            break;
         bytes_store(tol_out + 8 * (k - k0), 8, &tol);
         if (empty) {
             lo->kind = hi->kind = VALUE_NAN; /* an empty range's ends are NaN */

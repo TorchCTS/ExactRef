@@ -269,9 +269,9 @@ static int terms_bounds(dyad *lo, dyad *hi, int *flags, const sum_bounds *sb, in
         if (big_cmp_mag(&nodes[tr], &best) > 0) rc = big_copy(&best, &nodes[tr]);
     }
     if (!rc && normal && !(rc = big_add(&N, &mass, &best)) && !(rc = big_shl(&N, &N, 1)))
-        rc = sum_bounds_normal(lo, hi, &checked, flags, sb, &sum, &mass, &N, &moved, e);
+        rc = sum_bounds_normal(lo, hi, &checked, flags, sb, &sum, &mass, &N, &moved, e, 0);
     else if (!rc && !normal)
-        rc = sum_bounds_any_order(lo, hi, flags, sb, &sum, &mass, &moved, e);
+        rc = sum_bounds_any_order(lo, hi, flags, sb, &sum, &mass, &moved, e, 0);
     if (!rc && !(rc = dyad_rnd(lo, lo, w, 0))) rc = dyad_rnd(hi, hi, w, 1);
     for (size_t i = 0; i < sizeof bigs / sizeof *bigs; i++) big_free(bigs[i]);
     for (int i = 0; i < TREES; i++) big_free(&nodes[i]);

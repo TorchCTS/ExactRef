@@ -75,8 +75,12 @@ gives, and each side is a comparison of |v| with a rational: exact by
 `foundations.md`, Transcendental values (Comparing with a rational), and by
 exact arithmetic at the function's exact cases. The search starts from the
 unit interval's ends shifted by u ulp_C(v), rounded toward the value: where
-both ends give one value of C it is the answer, and where one grid value
-lies between them, the comparison says which side v is on.
+both ends give one value of C it is the answer. Otherwise, going from the
+outer value toward the inner one, the values of C are out of reach up to a
+point and in reach from there on, so halving that run with the comparison
+finds the first in reach, a value on C's grid at its own binade. Where
+u ulp_C(v) reaches a binade or more below v, C's grid there is finer than
+the unit interval, and the run may be many values long.
 
 **A function that is never negative.** No exponential is below zero. Where
 u ulp_C(v) reaches below zero (a v within u of C's smallest steps), the
@@ -93,7 +97,15 @@ smallest steps, is replaced by the point 256 places beyond (`stand_in`).
 u is a ratio of two integers below 2**63, so every rational the bounds
 compare v with (a value of C or O, plus or minus u ulp_C, and the thresholds
 between them) lies within 2**64 of the formats' ranges: v and the point are
-on the same side of each.
+on the same side of each. The point is the middle of a unit interval that
+lies wholly beyond as well: above, 3 2**(H - 1), the middle of
+[2**H, 2**(H + 1)] for H the larger largest exponent plus 256; below, 2**L,
+the middle of [0, 2**(L + 1)] for L the smaller smallest step's exponent
+less 256. Shifted by u ulp_C, 2**(H - (p - 1)) u for C's precision p, the
+interval's ends stay at least 2**(H - (p - 1)), beyond every format, for
+u <= 2**(p - 1) - 1, as v's own do at v's binade, so each end rounds to the one value v's own ends give, and
+the search finds c_lo and c_hi at once. A larger u, a library error of the
+value's own size, is measured at the point's binade.
 
 **Integer inputs.** PyTorch first converts an integer input to float32, to
 nearest even. That conversion is a model rounding, made or left out: x is x
@@ -114,9 +126,41 @@ midpoint: x in [x_lo, x_hi] (`foundations.md`, Results as inputs).
   interval for the library function, and Lemma 3 gives the bounds. No
   exponential is below zero, so a lower end that the widening puts below 0
   is 0.
+- An exponential's interval may span many binades, so for exp and expm1
+  each end is widened at its own binade instead (`foundations.md`, A
+  library value over a positive range, In a format's range): a library
+  value of a v there lies within u ulp_C(v) of v, so the upper end becomes
+  f(x_hi) + u ulp_C(f(x_hi)), clipped to C's largest value L, and the lower
+  end the lowest of v - u ulp_C(|v|) over the interval, f(x_lo)'s or that at
+  a power of two the interval holds (the one above f(x_lo), or the largest
+  at most f(x_hi)). With flush, a lower end that is positive and below C's
+  smallest normal number is 0. Where that lowest value is above C's largest
+  value L, every v of the interval is more than u ulp_C(v) past L, so no
+  library value of it is finite: the finite values are the v themselves
+  (the rounding left out), and the lower end stays f(x_lo). Each end is
+  narrowed to C's grid and joined with the interval, which holds the values
+  with the rounding left out.
+  Lemma 3 then widens each end by the final rounding's error at that end's
+  own binade (`foundations.md`, Lemma 3).
 - An x_hi at or past 2**21 gives exp's upper end as a point beyond every
   format (Far outside the format); an x_lo below -2**40 gives the lower end
   0.
+- v + u ulp_C(v) rises with v, so where f(x_hi) + u ulp_C(f(x_hi)) reaches
+  L + ulp_C(L), the value past L, a library value may be +inf (The model,
+  Overflow of C), and +inf is among the flags (NaN in a C without
+  infinities); where it does not, no v of the interval reaches it.
+- Where f(x_hi) is past what Lemma 1 bounds (L, or C's threshold for
+  u = 1/2), exp and expm1 overflow only to +inf: f(x) is finite and above
+  -1 for every finite x. Each v in [f(x_lo), f(x_hi)] gives +inf, v itself
+  (the rounding left out), or a value c of C with
+  v - u ulp_C(v) <= c <= L. So every value before the final rounding lies
+  in [lower end, f(x_hi)], the lower end as above, or is +inf. Lemma 3
+  gives the bounds, with +inf among the flags and no finite range where the
+  lower end rounds past O's largest value.
+- An upper end past 2**(e_O + 1), O's largest value in
+  [2**e_O, 2**(e_O + 1)), is held there: every value from there up rounds
+  to O alike, so the outputs are unchanged and Lemma 3's error is taken
+  within O's range.
 - A stored value that its flags allow to be +inf may give +inf, and one
   that may be NaN may give NaN. A stored -inf gives exp's +0, so the lower
   end is 0 there.
@@ -159,12 +203,15 @@ zero or an infinity by the value.
 | g NaN | NaN | NaN | NaN | NaN |
 
 **The model.** PyTorch computes grad * result on the forward's stored
-result. The model is that product, by `multiply`, on the forward's result as
-an earlier result (`multiply.md`; `foundations.md`, Results as inputs): the
-library exponential within u units, then the product rounded in C, then the
-rounding to O. Its range is measured from this gradient's own reference
-(Lemma 3) and holds it (`foundations.md`, A chain's range holds the
-reference). The normal answer is the chain's.
+result. The model is that product, by `multiply`, on the forward's result
+read by its finite range: the library exponential within u units, then the
+product rounded in C, then the rounding to O, the product taken at the
+corners of its inputs' ranges (`multiply.md`; `foundations.md`, A step at
+the corners of its inputs' ranges). Its range is measured from this
+gradient's own reference (Lemma 3) and holds it, and over earlier results'
+boxes the exact gradient rounded once at each of their values
+(`foundations.md`, A chain's range holds the reference). The normal answer
+is the chain's.
 
 ## Complex inputs
 

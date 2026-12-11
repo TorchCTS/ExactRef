@@ -115,11 +115,11 @@ class ExactArray:
         return ExactArray._from_storage(shape, self._components, self._flags, self._midpoints)
 
     def take(self, positions: Sequence[int], shape) -> ExactArray:
-        """The elements at row-major ``positions``, as an array of ``shape``; a negative
-        position counts from the end, as in ``torch.take``."""
+        """The elements at row-major ``positions`` (or a ``_native.Tiled``'s), as an array of
+        ``shape``; a negative position counts from the end, as in ``torch.take``."""
         shape = _normalize_shape(shape)
         c = self._components
-        if positions:
+        if positions and not isinstance(positions, _native.Tiled):
             size, low = self.size, min(positions)
             if low < -size or max(positions) >= size:
                 raise IndexError(f"a position is out of range for {size} elements")

@@ -159,9 +159,9 @@ static int score_error(dyad *err, int *none, const att_tol *t, product_sums *ps)
     dyad_init(&s);
     int flags = 0, checked = 1, rc;
     if (t->normal)
-        rc = sum_bounds_normal(&lo, &hi, &checked, &flags, &t->scores, &ps->s, &ps->mass, &ps->N, &ps->moved, ps->e);
+        rc = sum_bounds_normal(&lo, &hi, &checked, &flags, &t->scores, &ps->s, &ps->mass, &ps->N, &ps->moved, ps->e, 0);
     else
-        rc = sum_bounds_any_order(&lo, &hi, &flags, &t->scores, &ps->s, &ps->mass, &ps->moved, ps->e);
+        rc = sum_bounds_any_order(&lo, &hi, &flags, &t->scores, &ps->s, &ps->mass, &ps->moved, ps->e, 0);
     *none = !checked ? flags != 0 : 0;
     if (!t->normal) *none = flags != 0;
     if (!rc && !*none && !(rc = dyad_from_big(&s, &ps->s, ps->e))) {
@@ -2727,7 +2727,7 @@ int att_prog_softmax(ivl *L, ivl *B, ivl *Y, ivl *Wt, ivl *R, unsigned char *V, 
             /* the any-order bound of the score, rounded, times the factor plus the mask's value: not rounded */
             int fl = 0;
             unb = 0;
-            if (!(rc = sum_bounds_any_order(&Y[m].lo, &Y[m].hi, &fl, &g->scores, &ps.s, &ps.mass, &ps.moved, ps.e)) && fl) pad_unb = 1;
+            if (!(rc = sum_bounds_any_order(&Y[m].lo, &Y[m].hi, &fl, &g->scores, &ps.s, &ps.mass, &ps.moved, ps.e, 0)) && fl) pad_unb = 1;
             if (!rc && !pad_unb && !(rc = lean_ivl(&Y[m], &g->lean[ATT_P_SCORES_OUT], p, &unb)) && unb) pad_unb = 1;
             if (!rc && !pad_unb) {
                 ivl f;

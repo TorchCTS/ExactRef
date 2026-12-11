@@ -396,7 +396,7 @@ static int normal_ends(ivl *x, int *unb, const sum_bounds *b, const dyad *s, con
     for (int z = 0; z < 4; z++) big_init(&v[z]);
     int rc = 0, checked = 1, flags = 0;
     for (int z = 0; !rc && z < 4; z++) rc = at_exponent(&v[z], all[z], e);
-    if (!rc) rc = sum_bounds_normal(&x->lo, &x->hi, &checked, &flags, b, &v[0], &v[1], &v[2], &v[3], e);
+    if (!rc) rc = sum_bounds_normal(&x->lo, &x->hi, &checked, &flags, b, &v[0], &v[1], &v[2], &v[3], e, 0);
     if (!rc && !checked && flags) *unb = 1;
     for (int z = 0; z < 4; z++) big_free(&v[z]);
     return rc;
@@ -1393,7 +1393,7 @@ static int sum_interval(ivl *x, int *unb, const att_gtol_call *c, int which, con
         int checked = 1, flags = 0;
         if (!(rc = mw_to_big(&b[0], st + SUM_S * n, n, sc)) && !(rc = mw_to_big(&b[1], o, n, sc)) && !(rc = mw_to_big(&b[2], N, n, sc)) &&
             !(rc = mw_to_big(&b[3], st + SUM_RAD * n, n, sc)))
-            rc = sum_bounds_normal(&x->lo, &x->hi, &checked, &flags, sb, &b[0], &b[1], &b[2], &b[3], e);
+            rc = sum_bounds_normal(&x->lo, &x->hi, &checked, &flags, sb, &b[0], &b[1], &b[2], &b[3], e, 0);
         if (!rc && !checked && flags) *unb = 1;
     } else if (!*unb) {
         uint64_t *sc = tmp;

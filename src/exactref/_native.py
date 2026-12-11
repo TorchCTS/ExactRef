@@ -75,6 +75,7 @@ radius_packed = _c.radius_packed
 radius_packed_next = _c.radius_packed_next
 radius_packed_tile = _c.radius_packed_tile
 radius_packed_result = _c.radius_packed_result
+conversion_gaps = _c.conversion_gaps  # integers' gaps to their float conversions (csrc/operands.c's conversion_gaps_run)
 recode = _c.recode  # parts re-encoded in another format (csrc/reading.c's part_read and part_write)
 holds = _c.holds
 binary_holding = _c.binary_holding
@@ -122,9 +123,24 @@ interleave = _c.interleave
 pair_flags = _c.pair_flags
 
 
-def take_records(data: bytes, width: int, positions: Sequence[int]) -> bytes:
-    """The ``width``-byte records of ``data`` at ``positions``: a ``range``, an ``array("q")``, or any sequence of
-    ints (converted once). A position outside the records raises IndexError."""
+class Tiled:
+    """The positions base[j] + stride r for r < repeats and each j, r-major (``base``: int64 values, native byte order,
+    in bytes): one pattern of positions repeated at a stride, without a list of every position."""
+
+    __slots__ = ("base", "stride", "repeats")
+
+    def __init__(self, base: bytes, stride: int, repeats: int) -> None:
+        self.base, self.stride, self.repeats = base, stride, repeats
+
+    def __len__(self) -> int:
+        return len(self.base) // 8 * self.repeats
+
+
+def take_records(data: bytes, width: int, positions: Sequence[int] | Tiled) -> bytes:
+    """The ``width``-byte records of ``data`` at ``positions``: a ``range``, a ``Tiled``, an ``array("q")``, or any
+    sequence of ints (converted once). A position outside the records raises IndexError."""
+    if isinstance(positions, Tiled):
+        return _c.take_tiled(data, width, positions.base, positions.stride, positions.repeats)
     if isinstance(positions, range):
         return _c.take_records(data, width, None, positions.start, positions.step, len(positions))
     if not isinstance(positions, _pyarray) or positions.typecode != "q":
@@ -132,10 +148,13 @@ def take_records(data: bytes, width: int, positions: Sequence[int]) -> bytes:
     return _c.take_records(data, width, positions.tobytes(), 0, 0, 0)
 
 
-def strided_positions(sizes: Sequence[int], strides: Sequence[int]) -> _pyarray:
-    """``sum(i[a] * strides[a])`` for each index ``i`` of ``sizes``, row-major, as an ``array("q")``."""
+is_permutation = _c.is_permutation
+
+
+def strided_positions(sizes: Sequence[int], strides: Sequence[int], start: int = 0) -> _pyarray:
+    """``start + sum(i[a] * strides[a])`` for each index ``i`` of ``sizes``, row-major, as an ``array("q")``."""
     found = _pyarray("q")
-    found.frombytes(_c.strided_positions(tuple(sizes), tuple(strides)))
+    found.frombytes(_c.strided_positions(tuple(sizes), tuple(strides), start))
     return found
 product_reference = _c.product_reference
 product_bounds = _c.product_bounds
@@ -231,6 +250,30 @@ complex_function_gradient_reference = _c.complex_function_gradient_reference
 function_reference = _c.function_reference
 function_bounds = _c.function_bounds
 function_normal = _c.function_normal
+function_gradient_bounds = _c.function_gradient_bounds
+erf_polynomial_bounds = _c.erf_polynomial_bounds
+erfcx_squared_bounds = _c.erfcx_squared_bounds
+function_gradient_normal = _c.function_gradient_normal
+# the regularized incomplete gamma functions (csrc/elementary.c, csrc/igamma.c)
+binary_reference = _c.binary_reference
+complex_pow_reference = _c.complex_pow_reference
+complex_pow_zero_bounds = _c.complex_pow_zero_bounds
+pow_mask = _c.pow_mask
+select_elements = _c.select_elements
+activation_bounds = _c.activation_bounds
+activation_normal = _c.activation_normal
+above_mask = _c.above_mask
+infinite_split = _c.infinite_split
+ranges_meet = _c.ranges_meet
+box_ends = _c.box_ends
+held_centers = _c.held_centers
+product_ends = _c.product_ends
+fma_ends = _c.fma_ends
+onednn_gelu = _c.onednn_gelu
+binary_bounds = _c.binary_bounds
+binary_normal = _c.binary_normal
+binary_gradient_bounds = _c.binary_gradient_bounds
+binary_gradient_normal = _c.binary_gradient_normal
 # softmax, log_softmax and logsumexp over a range of rows (csrc/softmax.c)
 softmax_reference = _c.softmax_reference
 softmax_backward_bounds = _c.softmax_backward_bounds
@@ -263,6 +306,7 @@ running_normal = _c.running_normal
 var_reference = _c.var_reference
 var_welford = _c.var_welford
 welford_normal = _c.welford_normal
+welford_variants = _c.welford_variants
 var_backward_reference = _c.var_backward_reference
 fft_reference = _c.fft_reference
 fft_tolerance = _c.fft_tolerance

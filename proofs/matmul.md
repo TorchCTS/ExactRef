@@ -77,6 +77,13 @@ too.
   of Lemma O (f) (`csrc/sums.c`).
 - Any order: Lemma A's interval, with the flags of the sides on which the
   final value may overflow and of a term's own overflow (Lemma A).
+- Where F is the output format, `rounding` is to nearest, and no step
+  follows the sum (no gemm epilogue, mean's divisor, or tensor cores), the
+  sum's last rounding is the output's own: both intervals are taken before
+  it, without the root's rounding, Lemma O's check and the flags staying
+  those of the rounded sum, and Lemma 3 rounds them with either tie and,
+  with flush, R2 at F's smallest normal number (`foundations.md`, Lemma 3,
+  The root's rounding).
 
 Lemma 3 then turns the interval into the tolerance, the finite range and the
 flags (`foundations.md`, Finite outputs and overflow). []
@@ -113,7 +120,12 @@ rule with NaN for the missing infinity). Exact accumulation that may round
 past F's largest finite value holds the sum no further out than that value for
 its finite outputs, with the flags of the sides that may overflow, NaN in an F
 without infinity. Lemma 3 then gives the distance from the definition's
-rounded output. `error_model(k)` reports Lemma 2's coefficient gamma(D) and
+rounded output. For sequential, blocked, and pairwise trees whose F is the
+output format, with `rounding` to nearest, the tree's root is the output's
+rounding, and the interval is Lemma S's before it, the overflow flags
+staying those of the rounded root (`foundations.md`, Lemma 3, The root's
+rounding); exact accumulation has no root rounding in its bound, and the
+16-slot algorithm and tensor cores keep theirs. `error_model(k)` reports Lemma 2's coefficient gamma(D) and
 its absolute term R * eta * (1 + gamma(D)) for k products, as exact rationals:
 D is the method's depth, which counts each term's own rounding (the product
 rounded first, or the fused 0 + t_1), so it is the same with or without fused

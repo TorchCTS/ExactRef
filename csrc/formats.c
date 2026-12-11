@@ -47,6 +47,12 @@ int floatfmt_copy(floatfmt *f, bigint own[2], const floatfmt *g) {
     return 0;
 }
 
+/* Whether f and g have the same values and encodings, so that a rounding to one is a rounding to the other. */
+int floatfmt_same(const floatfmt *f, const floatfmt *g) {
+    return f->exp_bits == g->exp_bits && f->man_bits == g->man_bits && f->bias == g->bias && f->emin == g->emin && f->emax == g->emax &&
+           f->max_exp_field == g->max_exp_field && f->special == g->special;
+}
+
 /* bits = sign * 2**(e + m) + exp_field * 2**m + man, for man < 2**m (man may be NULL for 0). */
 static int assemble(bigint *bits, const floatfmt *f, int neg, int64_t exp_field, const bigint *man) {
     int rc = big_set_word(bits, (uint64_t)(neg != 0) << f->exp_bits | (uint64_t)exp_field, 0);

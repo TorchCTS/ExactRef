@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import functools
 import math
+import operator
 from fractions import Fraction
 
 from .. import _native
@@ -42,7 +43,8 @@ from .gemm import gemm
 # and less than 2**-100 more. The operations that call these functions inside their models read their defaults here.
 _ONE_STEP = Fraction(10001, 10000)
 # tanh: SLEEF's documented bound; its results one step from x next to zero are 1.00000002 units off.
-DEFAULT_ULPS = {"exp": Fraction(1), "expm1": Fraction(1), "log": Fraction(1), "log1p": _ONE_STEP, "tanh": _ONE_STEP}
+DEFAULT_ULPS = {"exp": Fraction(1), "expm1": Fraction(1), "log": Fraction(1), "log1p": _ONE_STEP, "tanh": _ONE_STEP, "erf": Fraction(1),
+                "erfc": Fraction(1), "erfcx": Fraction(1), "log_gamma": Fraction(1), "digamma": Fraction(1), "polygamma": Fraction(1)}
 DEFAULT_ULPS["sigmoid"] = DEFAULT_ULPS["exp"]  # its library function is the exponential
 # the real functions inside the complex kernels, and a correctly rounded square root
 DEFAULT_ULPS.update({name: Fraction(1) for name in ("cos", "sin", "tan", "sinh", "cosh", "hypot", "atan2")})
@@ -50,7 +52,9 @@ DEFAULT_ULPS["sqrt"] = Fraction(1, 2)
 # the complex models' library functions, in the order the C numbers them
 _LIBRARY = ("exp", "expm1", "log", "log1p", "cos", "sin", "tan", "sinh", "cosh", "tanh", "hypot", "atan2", "sqrt")
 
-_CODES = {"exp": 0, "log": 1, "expm1": 2, "log1p": 3, "tanh": 4, "sigmoid": 5}  # the function, as the C numbers it
+_CODES = {"exp": 0, "log": 1, "expm1": 2, "log1p": 3, "tanh": 4, "sigmoid": 5, "erf": 6, "erfc": 7, "erfcx": 8, "log_gamma": 9,
+          "digamma": 10, "sin": 11, "cos": 12}  # the function, as the C numbers it; polygamma(n) for n >= 1 is _PSI_BASE + n
+_PSI_BASE = 200
 _TILE = 1 << 14  # elements per call into the C, each on a worker
 
 register(
@@ -205,43 +209,64 @@ def _decided(found: list, op: str, shape: tuple) -> list:
     return found
 
 
-def _reference(op: str, function: str, G: Operand | None, X: Operand, out: Format, rounding, overflow, workers) -> tuple:
+def _reference(op: str, function: str, G: Operand | None, X: Operand, out: Format, rounding, overflow, workers, code: int | None = None) -> tuple:
     """The rounded array, its bytes and the exact entries of ``function`` of ``X``, or with ``G``
-    of the gradient ``G * function(X)``."""
+    of the gradient ``G * function(X)``; ``code`` the function's C number where ``function`` has none of its own."""
     options = encode_options(out, rounding, overflow)
     codes = _float_codes(out, options["rounding"], options["overflow"])
     shape = X.array.shape
     gd = (None, None, False) if G is None else _data(G.array)
-    calls = [functools.partial(_native.function_reference, _CODES[function], *gd, *_data(X.array), out._layout, *codes, MAX_PRECISION, i0, i1)
+    calls = [functools.partial(_native.function_reference, _CODES[function] if code is None else code, *gd, *_data(X.array), out._layout, *codes, MAX_PRECISION, i0, i1)
              for i0, i1 in _native.tiles(math.prod(shape), _TILE)]
     encodings, flags, midpoints = _native.joined(_decided(_native.run(calls, workers), op, shape), 3)
     return Array(out, shape, encodings), encodings, ExactArray._from_storage(shape, 1, flags, midpoints), codes
 
 
-def _result(op: str, X: Operand, base: Format, held, out: Format, rounding, overflow, workers, backward) -> Result:
-    """The result of the function ``op`` for the input ``X``."""
-    rounded, encodings, exact, codes = _reference(op, op, None, X, out, rounding, overflow, workers)
+def _function_bounds(op: str, code: int, X: Operand, base: Format, held_layout, out: Format, codes: tuple, encodings: bytes, arguments: tuple,
+                     given_ulps=None) -> Bounds:
+    """The bounds of the function ``op`` (C number ``code``) of ``X`` for one query's arguments (compute, ulps, flush,
+    standard, workers), measured from the reference ``encodings`` (out's, with the rounding and overflow ``codes``)."""
+    compute, ulps, flush, standard, workers = arguments
+    shape = X.array.shape
+    C = compute_format(compute, base)
+    u = tolerance_ulps(given_ulps if ulps is None else ulps, DEFAULT_ULPS[op])
+    radius, marks = X.radius(*arguments), X.marks(*arguments)
+    stored = (None, False) if radius is None else (bytes(radius.buffer), radius.byteorder == "big")
+    w = bound_precision(C, out)
+    calls = [functools.partial(_native.function_bounds, code, *_data(X.array), *stored, None if marks is None else bytes(marks), C._layout, held_layout, flush,
+                               u.numerator, u.denominator, out._layout, float64._layout, *codes, encodings, w, MAX_PRECISION, i0, i1)
+             for i0, i1 in _native.tiles(math.prod(shape), _TILE)]
+    tols, lows, highs, set_flags = _native.joined(_decided(_native.run(calls, workers), op, shape), 4)
+    return Bounds(Array(float64, shape, tols), Array(out, shape, lows), Array(out, shape, highs), Array(uint8, shape, set_flags))
+
+
+def _bounds_from(op: str, X: Operand, out: Format, reference: Array, arguments: tuple, given_ulps=None) -> Bounds:
+    """The bounds of ``op`` (exp or tanh) of a float operand ``X`` in ``out`` (rounding to nearest even, IEEE overflow)
+    for one query's arguments, measured from ``reference`` (out's values) in place of op's own reference at X. Where
+    both references are finite the ends and the flags are the same either way: only the tolerance is measured from the
+    reference."""
+    options = encode_options(out, Rounding.NEAREST_EVEN, None)
+    codes = _float_codes(out, options["rounding"], options["overflow"])
+    return _function_bounds(op, _CODES[op], X, X.array.dtype, None, out, codes, bytes(reference.buffer), arguments, given_ulps)
+
+
+def _result(op: str, X: Operand, base: Format, held, out: Format, rounding, overflow, workers, backward, code: int | None = None,
+            given_ulps=None) -> Result:
+    """The result of the function ``op`` (C number ``code`` where ``op`` has none of its own) for the input ``X``, its library
+    function within the query's ``ulps`` or, where the query gives none, an algorithm's ``given_ulps``."""
+    code = _CODES[op] if code is None else code
+    rounded, encodings, exact, codes = _reference(op, op, None, X, out, rounding, overflow, workers, code)
     shape = X.array.shape
     tiles = _native.tiles(math.prod(shape), _TILE)
-    xd = _data(X.array)
     held_layout = None if held is None else held._layout
 
     def tolerance(compute, ulps, flush, standard, workers=None) -> dict[str, Bounds]:
-        C = compute_format(compute, base)
-        u = tolerance_ulps(ulps, DEFAULT_ULPS[op])
-        arguments = (compute, ulps, flush, standard, workers)
-        radius, marks = X.radius(*arguments), X.marks(*arguments)
-        stored = (None, False) if radius is None else (bytes(radius.buffer), radius.byteorder == "big")
-        w = bound_precision(C, out)
-        calls = [functools.partial(_native.function_bounds, _CODES[op], *xd, *stored, None if marks is None else bytes(marks), C._layout, held_layout, flush,
-                                   u.numerator, u.denominator, out._layout, float64._layout, *codes, encodings, w, MAX_PRECISION, i0, i1) for i0, i1 in tiles]
-        tols, lows, highs, set_flags = _native.joined(_decided(_native.run(calls, workers), op, shape), 4)
-        return {"y": Bounds(Array(float64, shape, tols), Array(out, shape, lows), Array(out, shape, highs), Array(uint8, shape, set_flags))}
+        return {"y": _function_bounds(op, code, X, base, held_layout, out, codes, encodings, (compute, ulps, flush, standard, workers), given_ulps)}
 
     def normal(compute, flush, workers=None) -> dict[str, Array]:
         C = compute_format(compute, base)
         xn = _data(X.normal(compute, flush, workers))
-        calls = [functools.partial(_native.function_normal, _CODES[op], *xn, C._layout, held_layout, flush, out._layout, *codes, MAX_PRECISION, i0, i1)
+        calls = [functools.partial(_native.function_normal, code, *xn, C._layout, held_layout, flush, out._layout, *codes, MAX_PRECISION, i0, i1)
                  for i0, i1 in tiles]
         return {"y": Array(out, shape, b"".join(_decided(_native.run(calls, workers), op, shape)))}
 
@@ -298,34 +323,37 @@ def _complex_result(op: str, Z: Operand, out: Format, rounding, overflow, worker
     return Result(op, "correctly_rounded", {"y": rounded}, {"y": ExactArray._from_storage(shape, 2, flags, midpoints)}, tolerance, backward, normal)
 
 
-def _forward(op: str, x, dtype, rounding, overflow, workers, backward) -> Result:
+def _forward(op: str, x, dtype, rounding, overflow, workers, backward, code: int | None = None, given_ulps=None) -> Result:
     X, base, held = _input(op, x)
     if base.kind == "complex":
         out = get_format(dtype) if dtype is not None else base
         if out.kind != "complex":
             raise TypeError(f"{op}'s output dtype must be a complex format for a complex input, got {out.name}")
-        return _complex_result(op, X, out, rounding, overflow, workers, backward)
+        return _complex_result(op, X, out, rounding, overflow, workers, backward, 0, given_ulps)
     out = get_format(dtype) if dtype is not None else base
     if out.kind != "float":
         raise TypeError(f"{op}'s output dtype must be a floating-point format, got {out.name}")
-    return _result(op, X, base, held, out, rounding, overflow, workers, backward)
+    return _result(op, X, base, held, out, rounding, overflow, workers, backward, code, given_ulps)
 
 
-def _gradient(op: str, x, grad, dtype, rounding, overflow, workers, formula) -> Result:
+def _gradient(op: str, x, grad, dtype, rounding, overflow, workers, formula, code: int | None = None, peak: bool | None = None) -> Result:
     """The gradient of the function ``op`` at ``x`` for the output gradient ``grad``: its own
     reference, with the bounds and the normal answer of PyTorch's formula computed step by step,
     each step an operation of this library. ``formula(G, X, fmt, wide, last)`` builds that chain, whose
     last step takes the options ``last``. A step before the last keeps its value in ``wide``, the
     default compute format, so that only a model rounding rounds it: PyTorch's kernels for the
     16-bit formats run a formula in float32 and round once, or round every step to the format,
-    which ``compute=`` the format describes."""
+    which ``compute=`` the format describes. With ``peak`` the formula reads the forward's stored
+    result, and op's derivative is positive and monotone (``peak`` False) or even and largest at 0
+    (True): the range also holds the exact gradient rounded once at every stored x and grad of
+    their boxes (``_exact_over_boxes``)."""
     X = operand(x)
     fmt = X.array.dtype
     if fmt.kind == "complex":
         return _complex_gradient(op, x, grad, dtype, rounding, overflow, workers)
     G = grad_operand(op, grad, X.array.shape, fmt)
     out = output_format(dtype, fmt)
-    rounded, _, exact, _ = _reference(f"{op}.backward", op, G, X, out, rounding, overflow, workers)
+    rounded, _, exact, _ = _reference(f"{op}.backward", op, G, X, out, rounding, overflow, workers, code)
     steps = []
 
     def chain() -> Result:
@@ -336,13 +364,68 @@ def _gradient(op: str, x, grad, dtype, rounding, overflow, workers, formula) -> 
 
     def tolerance(compute, ulps, flush, standard, workers=None) -> dict[str, Bounds]:
         # the chain's range, measured from this gradient's own reference (Lemma 3)
-        return {"g": _widest(rounded, [chain()._bounds_of(compute, ulps, flush, standard, workers)], workers, hold=True)}
+        arguments = (compute, ulps, flush, standard, workers)
+        found = [chain()._bounds_of(*arguments)]
+        if peak is not None:
+            found += _exact_over_boxes(op, G, X, peak, rounded, out, rounding, overflow, code, arguments)
+        return {"g": _widest(rounded, found, workers, hold=True)}
 
     def normal(compute, flush, workers=None) -> dict[str, Array]:
         return {"g": chain().normal(compute, flush_to_zero=flush, workers=workers)}
 
     inner = Result(f"{op}.backward", "correctly_rounded", {"g": rounded}, {"g": exact}, tolerance, None, normal)
     return combined(f"{op}.backward", {"grad_x": inner})
+
+
+def _exact_over_boxes(op: str, G: Operand, X: Operand, peak: bool, rounded: Array, out: Format, rounding, overflow, code, arguments: tuple) -> list:
+    """The exact gradient g f'(x) rounded once at every stored x and g of their boxes, where either is an earlier result
+    and neither has the flag ANY, f' positive and monotone, or with ``peak`` even and largest at 0:
+    linear in g and monotone in x on each side of 0, so its extremes lie at the boxes' ends (and at x = 0 inside x's
+    box with ``peak``), and the rounding is monotone, so every such output lies in the hull of the references there,
+    taken past an overflow to the format's largest value (``foundations.md``, A chain's range holds the reference). An
+    infinity a flag names is one more corner, with the exact gradient there by IEEE rules (``_infinite_corners``), and
+    no reach past the overflow from it; a NaN one gives NaN, which the chain's bounds flag. A list of those bounds,
+    measured from ``rounded``, or none where both are exact values."""
+    from .activation import _MINUS_FLAG, _PLUS_FLAG, _ends_of, _infinite_corners, _nonempty, _past_overflow, _picked, _sign_mask
+
+    workers = arguments[-1]
+    (x0, x1, _, usable_x, flags_x), (g0, g1, _, usable_g, flags_g) = _ends_of(X, arguments, infinities=True), _ends_of(G, arguments, infinities=True)
+    if x0 is x1 and g0 is g1:
+        return []
+    n = len(usable_x)
+    usable = int.from_bytes(usable_x, "little") & int.from_bytes(usable_g, "little")
+    if not usable:
+        return []
+    plus = [int.from_bytes(f.translate(_PLUS_FLAG), "little") & usable for f in (flags_g, flags_x)]
+    minus = [int.from_bytes(f.translate(_MINUS_FLAG), "little") & usable for f in (flags_g, flags_x)]
+    found = []
+    if any(plus) or any(minus):
+        # an element with ANY, or an input with no value but NaN, takes its centre, whose reference is this gradient's own
+        nonempty = _nonempty([(g0, g1), (x0, x1)], n)
+        void = functools.reduce(operator.or_, (~m & ~(p | q) for m, p, q in zip(nonempty, plus, minus)))
+        kept = (usable & ~void).to_bytes(n, "little")
+        corners = _infinite_corners([(g0, g1), (x0, x1)], plus, minus, X.array.shape)
+        found = [_reference(f"{op}.backward", op, Operand(_picked(kept, G.array, g)), Operand(_picked(kept, X.array, v)), out, rounding, overflow,
+                            workers, code)[0] for g, v in corners]
+        found = [_widest(c, [], workers, hold=True) for c in found]
+    # 1 where both have a finite range (a NaN end: none, an exact value its own) and no flag but infinities
+    finite = [bytes([1]) * n if low is high else _sign_mask(low, -math.inf) for low, high in ((x0, x1), (g0, g1))]
+    clean = (usable & int.from_bytes(finite[0], "little") & int.from_bytes(finite[1], "little")).to_bytes(n, "little")
+    if not clean.count(1):
+        return [_widest(rounded, found, workers)] if found else []
+    # an element with a flag takes its centre, whose reference is this gradient's own
+    xs = [_picked(clean, X.array, e) for e in ([x0] if x0 is x1 else [x0, x1])]
+    gs = [_picked(clean, G.array, e) for e in ([g0] if g0 is g1 else [g0, g1])]
+    if peak:
+        # 1 where x's box holds 0 strictly inside (2 from above_mask: below and above it)
+        crossing = _native.above_mask(bytes(x0.buffer), bytes(x1.buffer), bytes(n), x0.dtype._layout, x0.byteorder == "big",
+                                      bytes(asarray([0.0], x0.dtype).buffer), n).translate(bytes([0, 0, 1] + [0] * 253))
+        inside = (int.from_bytes(crossing, "little") & int.from_bytes(clean, "little")).to_bytes(n, "little")
+        if inside.count(1):
+            xs.append(_picked(inside, X.array, Array.zeros(X.array.dtype, X.array.shape, byteorder=X.array.byteorder)))
+    corners = [_reference(f"{op}.backward", op, Operand(g), Operand(v), out, rounding, overflow, workers, code)[0] for g in gs for v in xs]
+    joined = _widest(rounded, [_widest(c, [], workers, hold=True) for c in corners], workers)
+    return [_widest(rounded, [_past_overflow(rounded, joined, workers)] + found, workers)]
 
 
 def _complex_gradient(op: str, x, grad, dtype, rounding, overflow, workers, method: int = 0, given_ulps=None) -> Result:
@@ -385,6 +468,15 @@ def _complex_gradient(op: str, x, grad, dtype, rounding, overflow, workers, meth
         result = _complex_result(op, X, fmt, Rounding.NEAREST_EVEN, None, workers, None, method, given_ulps)
         if op == "exp":
             steps.append(multiply(G, conj(result), **last))
+        elif op in ("sin", "cos"):
+            # grad * conj(cos(z)), grad * conj(-sin(z)): the other function's result as its forward gives it
+            other = _complex_result("cos" if op == "sin" else "sin", X, fmt, Rounding.NEAREST_EVEN, None, workers, None, method, given_ulps)
+            if op == "cos":
+                from .divide import _negated  # -sin(z), both parts' signs flipped exactly, as PyTorch's -self.sin()
+
+                other = _negated(operand(other))
+            factor = conj(other)
+            steps.append(multiply(G, factor, **last))
         elif op == "expm1":
             steps.append(multiply(G, add(conj(result), 1.0, workers=workers), **last))
         elif op == "sigmoid":
@@ -405,9 +497,29 @@ def _complex_gradient(op: str, x, grad, dtype, rounding, overflow, workers, meth
     return combined(f"{op}.backward", {"grad_x": inner})
 
 
-def _forward_result(op: str, X: Operand, fmt: Format, workers) -> Result:
+def _forward_result(op: str, X: Operand, fmt: Format, workers, code: int | None = None) -> Result:
     """The forward in the input's own format, as a gradient's formula reads it."""
-    return _result(op, X, fmt, None, fmt, Rounding.NEAREST_EVEN, None, workers, None)
+    return _result(op, X, fmt, None, fmt, Rounding.NEAREST_EVEN, None, workers, None, code)
+
+
+def _exp_formula(G: Operand, X: Operand, fmt: Format, wide: Format, last: dict) -> Result:
+    """grad * result, the stored forward result read by its finite range: the product at the corners of the two
+    ranges (``activation.py``'s ``_at_ends``; result is never below 0)."""
+    from .activation import _at_ends
+
+    result = _forward_result("exp", X, fmt, last["workers"])
+    return _at_ends((result, G), lambda r, g: multiply(g, r, **last), product=True)
+
+
+def _expm1_formula(G: Operand, X: Operand, fmt: Format, wide: Format, last: dict) -> Result:
+    """grad * (result + 1), the stored forward result read by its finite range: the sum at its ends, then the product
+    at the corners of the two ranges (``activation.py``'s ``_at_ends``)."""
+    from .activation import _at_ends
+
+    workers = last["workers"]
+    result = _forward_result("expm1", X, fmt, workers)
+    plus_one = _at_ends((result,), lambda r: add(r, 1.0, dtype=wide, workers=workers), rising=True)
+    return _at_ends((plus_one, G), lambda s, g: multiply(g, s, **last), product=True)
 
 
 @ieee
@@ -425,8 +537,7 @@ def _exp_backward(x, grad, *, dtype: Format | str | None = None, rounding: Round
     zero or an infinity for a finite ``x``, however far it lies outside the format. Integer
     inputs have no gradient. ``grad`` must have ``x``'s shape.
     """
-    return _gradient("exp", x, grad, dtype, rounding, overflow, workers,
-                     lambda G, X, fmt, wide, last: multiply(G, _forward_result("exp", X, fmt, last["workers"]), **last))
+    return _gradient("exp", x, grad, dtype, rounding, overflow, workers, _exp_formula, peak=False)
 
 
 @ieee
@@ -441,9 +552,7 @@ def _expm1_backward(x, grad, *, dtype: Format | str | None = None, rounding: Rou
     or ``grad`` is not finite, the value is ``grad * exp(x)`` by IEEE rules on exact values.
     Integer inputs have no gradient. ``grad`` must have ``x``'s shape.
     """
-    return _gradient("expm1", x, grad, dtype, rounding, overflow, workers,
-                     lambda G, X, fmt, wide, last: multiply(G, add(_forward_result("expm1", X, fmt, last["workers"]), 1.0, dtype=wide,
-                                                                    workers=last["workers"]), **last))
+    return _gradient("expm1", x, grad, dtype, rounding, overflow, workers, _expm1_formula, peak=False)
 
 
 @ieee
@@ -644,17 +753,107 @@ def log1p(x, *, dtype: Format | str | None = None, rounding: Rounding = Rounding
 log1p.backward = _log1p_backward
 
 
+for _name, _other in (("sin", "cos"), ("cos", "sin")):
+    register(OpSpec(_name, boundaries={"function": Boundary("function", f"{_name}(x): one library function per element; for complex values, each "
+                                                                        "real function and product of glibc's sequence")},
+                    guarantee="correctly_rounded"))
+    register(OpSpec(f"{_name}.backward",
+                    boundaries={"grad_x": {"derivative": Uses(_other, "the derivative, " + ("cos(x)" if _name == "sin" else "-sin(x)") + ", as its forward"),
+                                           "product": Uses("multiply", "grad * derivative (conj(derivative) for complex values)")}},
+                    guarantee="correctly_rounded", limitations=(NO_INTEGER_GRADIENT,)))
+
+
+def _sin_formula(G: Operand, X: Operand, fmt: Format, wide: Format, last: dict) -> Result:
+    """grad * cos(x), cos as its forward's model gives it, then the product rounded."""
+    return multiply(G, _forward_result("cos", X, fmt, last["workers"]), **last)
+
+
+def _cos_formula(G: Operand, X: Operand, fmt: Format, wide: Format, last: dict) -> Result:
+    """grad * -sin(x): sin as its forward's model gives it, its negation exact, then the product rounded."""
+    return multiply(G, multiply(_forward_result("sin", X, fmt, last["workers"]), -1.0, dtype=fmt, workers=last["workers"]), **last)
+
+
+@ieee
+def _sin_backward(x, grad, *, dtype: Format | str | None = None, rounding: Rounding = Rounding.NEAREST_EVEN, overflow: str | None = None,
+                  workers: int | None = None) -> Result:
+    """The gradient of ``sin(x)`` for the output gradient ``grad``: ``grad * cos(x)`` (``grad * conj(cos(z))`` for a
+    complex ``z``), in ``x``'s shape and dtype, each element (each part) the exact value rounded once. ``tolerance()``
+    bounds PyTorch's formula: cos as its forward's model gives it (a library function within ``ulps``, rounded to the
+    dtype; glibc's sequence for a complex ``z``), then the product rounded. Where ``x`` or ``grad`` is not finite the value
+    is that formula's by IEEE rules on exact values. Integer inputs have no gradient. Proof: ``proofs/sin.md``."""
+    return _gradient("sin", x, grad, dtype, rounding, overflow, workers, _sin_formula)
+
+
+@ieee
+def _cos_backward(x, grad, *, dtype: Format | str | None = None, rounding: Rounding = Rounding.NEAREST_EVEN, overflow: str | None = None,
+                  workers: int | None = None) -> Result:
+    """The gradient of ``cos(x)``: ``grad * -sin(x)`` (``grad * conj(-sin(z))`` for a complex ``z``), as ``sin.backward``
+    describes. Proof: ``proofs/cos.md``."""
+    return _gradient("cos", x, grad, dtype, rounding, overflow, workers, _cos_formula)
+
+
+@ieee
+def sin(x, *, dtype: Format | str | None = None, rounding: Rounding = Rounding.NEAREST_EVEN, overflow: str | None = None,
+        workers: int | None = None) -> Result:
+    """The sine, elementwise: the exact ``sin(x)`` rounded once.
+
+    Each output element is the exact value rounded once to ``dtype`` (default: the input's format); integer and bool
+    inputs give float32 unless ``dtype`` says otherwise, as PyTorch gives. A zero gives that zero, with its sign; +-inf
+    and NaN give NaN. Every other value is transcendental (Lindemann), rounded from Lemma Z's enclosure, at any
+    magnitude of ``x`` (the argument is reduced by pi to the precision its size needs).
+
+    ``tolerance()`` bounds an implementation whose sine is within ``ulps`` units in the last place of the exact value in
+    the compute format (default 1), then rounded to the output. ``x`` may also be an earlier result. A complex ``x``
+    gives each part of ``sin(x) = sin(re) cosh(im) + i cos(re) sinh(im)`` as the exact value rounded once, with
+    ``tolerance()`` bounding glibc's sequence (PyTorch's Linux CPU kernel); the macOS CPU's, CUDA's, and MPS's plain
+    products are ``sin_algorithm(products=True)``. Proof: ``proofs/sin.md``.
+    """
+    source = operand(x)
+
+    def backward(grad, **options):
+        return _sin_backward(source, grad, **options)
+
+    return _forward("sin", x, dtype, rounding, overflow, workers, backward)
+
+
+@ieee
+def cos(x, *, dtype: Format | str | None = None, rounding: Rounding = Rounding.NEAREST_EVEN, overflow: str | None = None,
+        workers: int | None = None) -> Result:
+    """The cosine, elementwise: the exact ``cos(x)`` rounded once.
+
+    As ``sin``: ``cos(+-0)`` is 1, +-inf and NaN give NaN. A complex ``x`` gives
+    ``cos(re) cosh(im) - i sin(re) sinh(im)``, glibc's sequence in ``tolerance()``, the plain products
+    ``cos_algorithm(products=True)``. Proof: ``proofs/cos.md``.
+    """
+    source = operand(x)
+
+    def backward(grad, **options):
+        return _cos_backward(source, grad, **options)
+
+    return _forward("cos", x, dtype, rounding, overflow, workers, backward)
+
+
+sin.backward = _sin_backward
+cos.backward = _cos_backward
+
+
 def _tanh_formula(G: Operand, X: Operand, fmt: Format, wide: Format, last: dict) -> Result:
     """grad * (1 - result * result), the difference a two-term sum of the product kernel: an
-    implementation may fuse the product into it or round the product first."""
+    implementation may fuse the product into it or round the product first. The stored forward
+    result is read by its finite range: the factor, a function of result alone that falls as
+    |result| rises and is 1 at 0, at the range's ends and at 0 inside it, then the product at the
+    corners of the two ranges (``activation.py``'s ``_at_ends``)."""
+    from .activation import _at_ends, _cells, _exact_fma, _held
+
     workers = last["workers"]
     shape = X.array.shape
     size = math.prod(shape)
-    cells = shape + (1, 1)  # each element a 1 x 1 matrix
-    result = operand(_forward_result("tanh", X, fmt, workers)).take(range(size), cells)
-    ones = asarray([1.0] * size, fmt).reshape(cells)
-    factor = operand(gemm(result, result, ones, alpha=-1.0, dtype=wide, workers=workers)).take(range(size), shape)
-    return multiply(G, factor, **last)
+    result = _forward_result("tanh", X, fmt, workers)
+    ones = _cells(asarray([1.0] * size, fmt).reshape(shape), size, shape)
+    factor = _at_ends((result,), lambda t: operand(gemm(_cells(t, size, shape), _cells(t, size, shape), ones, alpha=-1.0, dtype=wide,
+                                                         workers=workers)).take(range(size), shape),
+                      zero=True, peak=1.0, fast=_exact_fma(wide, lambda corner: (corner[0], corner[0], _held(1.0, wide)), negate=True))
+    return _at_ends((factor, G), lambda f, g: multiply(g, f, **last), product=True)
 
 
 @ieee
@@ -670,7 +869,7 @@ def _tanh_backward(x, grad, *, dtype: Format | str | None = None, rounding: Roun
     formula's by IEEE rules on exact values: the factor is +0 at an infinite ``x``. Integer
     inputs have no gradient. ``grad`` must have ``x``'s shape.
     """
-    return _gradient("tanh", x, grad, dtype, rounding, overflow, workers, _tanh_formula)
+    return _gradient("tanh", x, grad, dtype, rounding, overflow, workers, _tanh_formula, peak=True)
 
 
 @ieee
@@ -727,11 +926,17 @@ def _sigmoid_backward(x, grad, *, dtype: Format | str | None = None, rounding: R
     """
 
     def formula(G, X, fmt, wide, last):
+        # the stored forward result read by its finite range: each step at the corners of its inputs' ranges
+        # (``activation.py``'s ``_at_ends``; result and 1 - result are never below 0)
+        from .activation import _at_ends, _exact_products
+
         workers = last["workers"]
         result = _forward_result("sigmoid", X, fmt, workers)
-        return multiply(multiply(G, subtract(1.0, result, dtype=wide, workers=workers), dtype=wide, workers=workers), result, **last)
+        rest = _at_ends((result,), lambda r: subtract(1.0, r, dtype=wide, workers=workers))
+        scaled = _at_ends((rest, G), lambda d, g: multiply(g, d, dtype=wide, workers=workers), product=True, fast=_exact_products(wide))
+        return _at_ends((result, scaled), lambda r, q: multiply(q, r, **last), product=True)
 
-    return _gradient("sigmoid", x, grad, dtype, rounding, overflow, workers, formula)
+    return _gradient("sigmoid", x, grad, dtype, rounding, overflow, workers, formula, peak=True)
 
 
 @ieee
@@ -791,6 +996,8 @@ _METHODS = {
     "tanh": {"double_angle": "(sinh 2x, sin 2y) / (cosh 2x + cos 2y)", "kahan": "Kahan's form with tan y and sinh x",
              "quotient": "(tanh x, tan y) / (1, tanh x tan y)",
              "sinh_beta": "Kahan's form as (sqrt(1 + s s) b / (1 + b s), t / (1 + b s)), b = s (1 + t t), t = tan y, s = sinh x"},
+    "sin": {"products": "(sin x cosh y, cos x sinh y), each product of library values rounded, with no scaling past glibc's threshold"},
+    "cos": {"products": "(cos x cosh y, -sin x sinh y), each product of library values rounded, with no scaling past glibc's threshold"},
 }
 
 
@@ -937,3 +1144,15 @@ def tanh_algorithm(*, double_angle: bool = False, kahan: bool = False, quotient:
     CPU's, ``kahan``, CUDA's, ``quotient``, MPS's, or ``sinh_beta``, the Windows CPU's (MSVC's,
     Kahan's form in another order, its sinh one library routine)."""
     return _one_method("tanh", {"double_angle": double_angle, "kahan": kahan, "quotient": quotient, "sinh_beta": sinh_beta}, ulps)
+
+
+def sin_algorithm(*, products: bool = False, ulps=None) -> FunctionAlgorithm:
+    """A complex ``sin`` by another sequence (``FunctionAlgorithm``): ``products``, the macOS CPU's (libc++), CUDA's
+    (thrust), and MPS's: ``(sin x cosh y, cos x sinh y)``, each real function a library value and each product rounded,
+    with no scaling where cosh and sinh pass the format. Proof: ``proofs/sin.md``."""
+    return _one_method("sin", {"products": products}, ulps)
+
+
+def cos_algorithm(*, products: bool = False, ulps=None) -> FunctionAlgorithm:
+    """A complex ``cos`` by another sequence: ``products``, as ``sin_algorithm``'s. Proof: ``proofs/cos.md``."""
+    return _one_method("cos", {"products": products}, ulps)

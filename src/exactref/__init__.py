@@ -19,7 +19,7 @@ array, and ``any_of`` covers an implementation that computes one of several
 expressions.
 """
 
-from . import arithmetic, array, elementary, fft, foundations, linalg, nn, reduction, scan, statistics
+from . import arithmetic, array, elementary, fft, foundations, linalg, nn, reduction, scan, special, statistics
 from .accumulation import MMAStep
 from .algorithm import Algorithm, ErrorModel
 from ._array import Array, MutableArray
@@ -67,16 +67,21 @@ from .foundations.conversion import convert_float_format
 from .elementary.exp_log import exp, expm1, log, log1p
 from .elementary.hyperbolic import tanh
 from .elementary.logistic import sigmoid
-from .elementary.power import rsqrt, sqrt
+from .elementary.power import pow, rsqrt, sqrt
+from .elementary.trig import cos, sin
 from .linalg.matrix_function import matrix_exp, matrix_exp_frechet
 from .linalg.products import gemm, matmul
+from .nn.activation import gelu, silu, softplus
 from .nn.attention import scaled_dot_product_attention
 from .nn.conv import convolution
-from .nn.normalization import batch_norm, layer_norm, rms_norm
+from .nn.normalization import batch_norm, group_norm, instance_norm, layer_norm, rms_norm
 from .nn.softmax import log_softmax, softmax
 from .ops.any_of import any_of
 from .reduction.arithmetic import logsumexp, sum
 from .scan.cumulative import cumulative_sum
+from .special.error_function import erf, erfc, erfcx
+from .special.gamma import digamma, log_gamma, polygamma
+from .special.incomplete_gamma import regularized_gamma_p, regularized_gamma_q
 from .statistics.descriptive.dispersion import std, var
 from .statistics.descriptive.location import mean
 from .result import Outputs, Result
@@ -116,6 +121,7 @@ __all__ = [
     "nn",
     "reduction",
     "scan",
+    "special",
     "statistics",
     "add",
     "divide",
@@ -132,15 +138,31 @@ __all__ = [
     "log1p",
     "rsqrt",
     "sigmoid",
+    "pow",
     "sqrt",
     "tanh",
+    "sin",
+    "cos",
+    "erf",
+    "erfc",
+    "erfcx",
+    "log_gamma",
+    "digamma",
+    "polygamma",
+    "regularized_gamma_p",
+    "regularized_gamma_q",
     "sum",
     "logsumexp",
     "softmax",
     "log_softmax",
+    "gelu",
+    "silu",
+    "softplus",
     "rms_norm",
     "layer_norm",
     "batch_norm",
+    "group_norm",
+    "instance_norm",
     "mean",
     "var",
     "std",

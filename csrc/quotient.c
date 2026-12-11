@@ -209,6 +209,58 @@ static int uncertain_range(ivl *q, int *none, const value *x, const value *rx, c
     return rc;
 }
 
+/* v[*count] = a value of the given kind and sign (finite: m), *count advanced. */
+static int add_reading(value *v, int *count, int kind, int neg, int64_t m) {
+    value *t = &v[(*count)++];
+    t->kind = kind;
+    t->neg = neg;
+    return dyad_set_si(&t->v, m, 0);
+}
+
+/* The infinities an operand's marks (infinities only) add to its readings. */
+static int mark_readings(value *v, int *count, int marks) {
+    int rc = 0;
+    if (marks & FLAG_PLUS_INF) rc = add_reading(v, count, VALUE_INFINITE, 0, 0);
+    if (!rc && (marks & FLAG_MINUS_INF)) rc = add_reading(v, count, VALUE_INFINITE, 1, 0);
+    return rc;
+}
+
+/* The readings of an operand x within its radius r where the other operand is exactly 0, an infinity, or NaN
+   (proofs/divide.md, Uncertain operands): such a quotient depends on x's sign and on whether x is 0 or an infinity
+   only, so one value stands for each class: 1 where the box [x - r, x + r] reaches above 0, -1 below 0, zeros of
+   both signs where it holds 0 (its radius covers a flushed read), and with held (an integer converted first) the
+   infinities of the signs whose values the conversion may overflow. */
+static int sign_readings(value *v, int *count, const value *x, const value *r, const round_bound *held, int64_t w) {
+    ivl b;
+    ivl_init(&b);
+    int n = 0, unb = 0, rc = around_value(&b, &x->v, &r->v);
+    int above = !rc && dyad_sign(&b.hi) > 0, below = !rc && dyad_sign(&b.lo) < 0, zero = !rc && !(dyad_sign(&b.lo) > 0) && !(dyad_sign(&b.hi) < 0);
+    if (!rc && held) rc = lean_ivl(&b, held, w, &unb);
+    if (!rc && above) rc = add_reading(v, &n, VALUE_FINITE, 0, 1);
+    if (!rc && below) rc = add_reading(v, &n, VALUE_FINITE, 1, -1);
+    if (!rc && zero && !(rc = add_reading(v, &n, VALUE_FINITE, 0, 0))) rc = add_reading(v, &n, VALUE_FINITE, 1, 0);
+    if (!rc && unb && above) rc = add_reading(v, &n, VALUE_INFINITE, 0, 0);
+    if (!rc && unb && below) rc = add_reading(v, &n, VALUE_INFINITE, 1, 0);
+    *count = n;
+    ivl_free(&b);
+    return rc;
+}
+
+/* The special values a quotient gives where an operand may also be stored as an infinity (its marks, inf_x and
+   inf_y, are infinities only) beside its finite value, the other operand's value being x or y: an infinity over a
+   finite y (or a zero) is an infinity of the signs' product, over an infinity or NaN it is NaN; a finite x over an
+   infinity is a zero (*zero), and an infinity or NaN over one NaN. The flags. */
+static int infinite_marks(int inf_x, int inf_y, const value *x, const value *y, int *zero) {
+    int flags = 0;
+    if (inf_x && y->kind != VALUE_FINITE) flags |= FLAG_NAN;
+    else if (inf_x) flags |= ((inf_x & FLAG_PLUS_INF) ? (y->neg ? FLAG_MINUS_INF : FLAG_PLUS_INF) : 0) |
+                             ((inf_x & FLAG_MINUS_INF) ? (y->neg ? FLAG_PLUS_INF : FLAG_MINUS_INF) : 0);
+    if (inf_y && x->kind != VALUE_FINITE) flags |= FLAG_NAN;
+    if (inf_x && inf_y) flags |= FLAG_NAN;
+    *zero = inf_y && x->kind == VALUE_FINITE;
+    return flags;
+}
+
 /* The bounds of elements i0 .. i1 - 1 (proofs/divide.md, The model): per element the tolerance
    (f64's encoding, 8 bytes), the lowest and highest finite output (size bytes each) and the flags.
    rx and ry are the operands' radii (f64 parts) or NULL for an exact operand, mx and my their
@@ -222,9 +274,14 @@ int quotient_bounds(unsigned char *tols, unsigned char *lows, unsigned char *hig
                     const int64_t *read_emin) {
     /* the read thresholds: the caller's (operands promoted from narrower formats), or the operands' formats' */
     const int64_t emin_x = read_emin ? read_emin[0] : part_flush_emin(px, compute->emin), emin_y = read_emin ? read_emin[1] : part_flush_emin(py, compute->emin);
-    value vx, vy, radx, rady, readx[3], ready[3], ref_value;
-    value *vals[] = {&vx, &vy, &radx, &rady, &readx[0], &readx[1], &readx[2], &ready[0], &ready[1], &ready[2], &ref_value};
+    /* readings: at most 6 of an uncertain operand's signs (sign_readings) and 2 of its marks */
+    value vx, vy, radx, rady, readx[8], ready[8], ref_value;
+    value *vals[] = {&vx, &vy, &radx, &rady, &ref_value};
     for (size_t k = 0; k < sizeof vals / sizeof *vals; k++) dyad_init(&vals[k]->v);
+    for (int k = 0; k < 8; k++) {
+        dyad_init(&readx[k].v);
+        dyad_init(&ready[k].v);
+    }
     bigint num, den, ref, tol, low, high, zero_ref;
     bigint *bigs[] = {&num, &den, &ref, &tol, &low, &high, &zero_ref};
     for (size_t k = 0; k < sizeof bigs / sizeof *bigs; k++) big_init(bigs[k]);
@@ -258,10 +315,21 @@ int quotient_bounds(unsigned char *tols, unsigned char *lows, unsigned char *hig
     const floatfmt *held_x = px->is_int ? held : NULL, *held_y = py->is_int ? held : NULL;
     for (size_t i = i0; !rc && i < i1; i++) {
         size_t k = i - i0;
-        int found = 0, marked = (mx && mx[i]) || (my && my[i]);
+        int found = 0;
         if ((rc = part_read(&vx, px, x, i, x_big)) || (rc = part_read(&vy, py, y, i, y_big)) || (rc = bytes_load(&ref, refs + i * size, size, 0)) ||
             (rc = quotient_decode_value(&ref_value, out, &ref)))
             break;
+        /* an operand with a finite value whose marks are infinities only (an integer converted past the format's range)
+           is its finite values or those infinities: the quotient's own special values beside the finite bounds */
+        const int infinities = FLAG_PLUS_INF | FLAG_MINUS_INF;
+        int inf_x = mx && vx.kind == VALUE_FINITE && !(mx[i] & ~infinities) ? mx[i] : 0;
+        int inf_y = my && vy.kind == VALUE_FINITE && !(my[i] & ~infinities) ? my[i] : 0;
+        int marked = (mx && mx[i] && !inf_x) || (my && my[i] && !inf_y), zero_too = 0;
+        int specials = infinite_marks(inf_x, inf_y, &vx, &vy, &zero_too);
+        /* an operand stored as NaN whose marks allow NaN alone (no infinity, no value at all): the quotient is NaN
+           alone; a mark of NaN on a finite stored value (sqrt over a box reaching below 0) leaves its finite values */
+        const int nan_mark = FLAG_PLUS_INF | FLAG_MINUS_INF | FLAG_ANY;
+        int nan_only = (mx && mx[i] && !(mx[i] & nan_mark) && vx.kind == VALUE_NAN) || (my && my[i] && !(my[i] & nan_mark) && vy.kind == VALUE_NAN);
         radx.kind = rady.kind = VALUE_FINITE;
         radx.neg = rady.neg = 0;
         if ((rc = dyad_set_si(&radx.v, 0, 0)) || (rc = dyad_set_si(&rady.v, 0, 0))) break;
@@ -269,18 +337,41 @@ int quotient_bounds(unsigned char *tols, unsigned char *lows, unsigned char *hig
         if (ry && ((rc = part_read(&rady, &f64p, ry, i, ry_big)) || (rc = part_radius(&rady, &vy, flush ? &emin_y : NULL)))) break;
         int unbounded = marked || radx.kind != VALUE_FINITE || rady.kind != VALUE_FINITE;
         int uncertain = !unbounded && (radx.v.m.n || rady.v.m.n);
-        if (unbounded || (uncertain && (vx.kind != VALUE_FINITE || vy.kind != VALUE_FINITE))) {
+        /* one operand exactly 0, an infinity, or NaN and the other finite within its radius: the quotient is a zero, an
+           infinity, or NaN by the uncertain operand's sign alone */
+        int special_x = vx.kind != VALUE_FINITE || !vx.v.m.n, special_y = vy.kind != VALUE_FINITE || !vy.v.m.n;
+        int one_sided = uncertain && ((!radx.v.m.n && special_x && vy.kind == VALUE_FINITE) || (!rady.v.m.n && special_y && vx.kind == VALUE_FINITE));
+        if (nan_only) {
+            rc = final_bounds(&tol, &low, &high, &found, out, f64, rnd, ovf, flush, compute->emin, NULL, NULL, &ref, w, FLAG_NAN);
+        } else if (unbounded || (uncertain && !one_sided && (vx.kind != VALUE_FINITE || vy.kind != VALUE_FINITE))) {
             /* a stored value that may be anything, or not finite: a division can make it finite again, so no bound */
             rc = final_bounds(&tol, &low, &high, &found, out, f64, rnd, ovf, flush, compute->emin, NULL, NULL, &ref, w, FLAG_ANY);
-        } else if (uncertain) {
+        } else if (uncertain && !one_sided) {
             int none;
             if ((rc = uncertain_range(&q, &none, &vx, &radx, &vy, &rady, held_x || held_y ? &hb : NULL, &cb, w))) break;
+            /* the divisor's interval is of vy's sign where it gives bounds; a zero quotient widens the range to 0 */
+            if (!none && zero_too && dyad_sign(&q.lo) > 0) rc = dyad_set_si(&q.lo, 0, 0);
+            if (!rc && !none && zero_too && dyad_sign(&q.hi) < 0) rc = dyad_set_si(&q.hi, 0, 0);
+            if (rc) break;
             rc = none ? final_bounds(&tol, &low, &high, &found, out, f64, rnd, ovf, flush, compute->emin, NULL, NULL, &ref, w, FLAG_ANY)
-                      : final_bounds(&tol, &low, &high, &found, out, f64, rnd, ovf, flush, compute->emin, &q.lo, &q.hi, &ref, w, 0);
+                      : final_bounds(&tol, &low, &high, &found, out, f64, rnd, ovf, flush, compute->emin, &q.lo, &q.hi, &ref, w, specials);
         } else {
             int nx, ny;
             c->n = 0;
-            if ((rc = quotient_operand_readings(readx, &nx, &vx, held_x, emin_x, flush)) || (rc = quotient_operand_readings(ready, &ny, &vy, held_y, emin_y, flush))) break;
+            if (one_sided) {
+                /* each operand's readings and its marks' infinities, which take the place of infinite_marks's values */
+                rc = radx.v.m.n ? sign_readings(readx, &nx, &vx, &radx, held_x ? &hb : NULL, w)
+                                : quotient_operand_readings(readx, &nx, &vx, held_x, emin_x, flush);
+                if (!rc)
+                    rc = rady.v.m.n ? sign_readings(ready, &ny, &vy, &rady, held_y ? &hb : NULL, w)
+                                    : quotient_operand_readings(ready, &ny, &vy, held_y, emin_y, flush);
+                if (!rc && !(rc = mark_readings(readx, &nx, inf_x))) rc = mark_readings(ready, &ny, inf_y);
+                zero_too = specials = 0;
+            } else {
+                rc = quotient_operand_readings(readx, &nx, &vx, held_x, emin_x, flush);
+                if (!rc) rc = quotient_operand_readings(ready, &ny, &vy, held_y, emin_y, flush);
+            }
+            if (rc) break;
             for (int a = 0; !rc && a < nx; a++) {
                 for (int b = 0; !rc && b < ny; b++) {
                     int kind, neg;
@@ -288,6 +379,8 @@ int quotient_bounds(unsigned char *tols, unsigned char *lows, unsigned char *hig
                     if (kind == VALUE_FINITE && num.n) rc = quotient_add_rounded(c, compute, neg, &num, &den, flush);
                 }
             }
+            if (!rc && zero_too && !(rc = big_set_word(&num, 0, 0)) && !(rc = big_set_word(&den, 1, 0)))
+                rc = quotient_add_candidate(c, VALUE_FINITE, 0, &num, &den); /* a finite x over an infinite y */
             if (rc) break;
             int finite_ref = ref_value.kind == VALUE_FINITE;
             rc = candidate_bounds(&tol, &low, &high, &found, out, f64, rnd, ovf, flush, compute->emin, c->n, c->kinds, c->negs, c->nums, c->dens, finite_ref ? &ref : &zero_ref);
@@ -296,6 +389,7 @@ int quotient_bounds(unsigned char *tols, unsigned char *lows, unsigned char *hig
                 found |= ref_value.kind == VALUE_NAN ? FLAG_NAN : ref_value.neg ? FLAG_MINUS_INF : FLAG_PLUS_INF;
                 rc = floatfmt_special(&tol, f64, ENCODING_NAN, 0);
             }
+            found |= specials;
         }
         if (rc) break;
         bytes_store(tols + k * 8, 8, &tol);
@@ -304,6 +398,10 @@ int quotient_bounds(unsigned char *tols, unsigned char *lows, unsigned char *hig
         flags[k] = (unsigned char)found;
     }
     for (size_t k = 0; k < sizeof vals / sizeof *vals; k++) dyad_free(&vals[k]->v);
+    for (int k = 0; k < 8; k++) {
+        dyad_free(&readx[k].v);
+        dyad_free(&ready[k].v);
+    }
     for (size_t k = 0; k < sizeof bigs / sizeof *bigs; k++) big_free(bigs[k]);
     for (int k = 0; k < QUOTIENT_CANDIDATES; k++) {
         big_free(&c->nums[k]);
@@ -1038,9 +1136,9 @@ static int dyad_complex_product(dyad *r, const dyad *a, const dyad *b, dyad *t) 
    and w = y y: which 0, the sum of g y over |y|^2; which 1, the sum of -g conj(x) w over |y|^4;
    which 2, the sum of -g w over |y|^4. *direct is 0 where a copy is not finite, the copies' y
    differ, y is zero, or a numerator is zero (its sign is Smith's formulas'). */
-static int complex_direct(int *direct, dyad *d, int which, const partfmt *pg, const unsigned char *g, int g_big, const partfmt *pf,
-                          const unsigned char *x, int x_big, const unsigned char *y, int y_big, size_t first, size_t width, value *gv, value *xv,
-                          value *yv) {
+static int complex_direct(int *direct, dyad *d, int which, const partfmt *pg, const unsigned char *g, int g_big, const partfmt *px,
+                          const unsigned char *x, int x_big, const partfmt *pf, const unsigned char *y, int y_big, size_t first, size_t width,
+                          value *gv, value *xv, value *yv) {
     dyad *num = &d[CD_NUM], *y0 = &d[CD_Y0], *w = &d[CD_W], *p = &d[CD_P], *t = &d[CD_T];
     int rc = 0;
     *direct = 0;
@@ -1048,7 +1146,7 @@ static int complex_direct(int *direct, dyad *d, int which, const partfmt *pg, co
     for (size_t c = 0; c < width; c++) {
         for (size_t s = 0; s < 2; s++) {
             size_t at = 2 * (first + c) + s;
-            if ((rc = part_read(&gv[s], pg, g, at, g_big)) || (rc = part_read(&yv[s], pf, y, at, y_big)) || (x && (rc = part_read(&xv[s], pf, x, at, x_big))))
+            if ((rc = part_read(&gv[s], pg, g, at, g_big)) || (rc = part_read(&yv[s], pf, y, at, y_big)) || (x && (rc = part_read(&xv[s], px, x, at, x_big))))
                 return rc;
             if (gv[s].kind != VALUE_FINITE || yv[s].kind != VALUE_FINITE || (x && xv[s].kind != VALUE_FINITE)) return 0;
         }
@@ -1108,14 +1206,341 @@ static int store_part(unsigned char *enc, unsigned char *flags, unsigned char *m
     return rc;
 }
 
+/* The sum over an element's copies (proofs/divide.md, Summing the copies): bounds at a rising
+   precision decide its rounding, and past the cap the exact fractions are added: those that share a
+   denominator's odd part first, then the groups in a balanced tree. */
+
+#define COPIES_CAP ((int64_t)1 << 14) /* the bounds' precision cap */
+
+enum { ROUTE_REAL, ROUTE_COMPLEX, ROUTE_TERMS };
+
+typedef struct { /* one element's copies, and the room for their terms */
+    int which, parts, reduction;
+    const partfmt *pg, *px, *pf;
+    const unsigned char *g, *x, *y;
+    int g_big, x_big, y_big;
+    size_t first, width;
+    value *gv, *xv, *yv;
+    xval *k;
+    dyad n[2], d[2]; /* the term's parts n[p] / d[p]: views of own or of k */
+    dyad own[3], t[2];
+} copies;
+
+/* Copy c's term, n[p] / d[p] per part, and *finite the mask of the parts it gives: ROUTE_REAL g / y,
+   and ROUTE_COMPLEX g y / (c c + d d) for y = c + d i, the term of grad_x where every part is finite
+   and y is not zero (none otherwise); ROUTE_TERMS backward_term's exact fractions, its finite parts. */
+static int copy_term(copies *s, int route, size_t c, int *finite) {
+    size_t n = (size_t)s->parts, at = (s->first + c) * n;
+    int rc = 0;
+    *finite = 0;
+    for (size_t p = 0; !rc && p < n; p++) {
+        if (!(rc = part_read(&s->gv[p], s->pg, s->g, at + p, s->g_big)) && !(rc = part_read(&s->yv[p], s->pf, s->y, at + p, s->y_big)) && s->x)
+            rc = part_read(&s->xv[p], s->px, s->x, at + p, s->x_big);
+    }
+    if (rc) return rc;
+    if (route == ROUTE_TERMS) {
+        if ((rc = backward_term(s->k, s->which, s->parts, s->gv, s->xv, s->yv))) return rc;
+        for (size_t p = 0; p < n; p++) {
+            const xval *T = &s->k[BW_T + p];
+            if (T->kind != VALUE_FINITE) continue;
+            *finite |= 1 << p;
+            dyad_view(&s->n[p], &T->q.num, 0);
+            dyad_view(&s->d[p], &T->q.den, 0);
+        }
+        return 0;
+    }
+    for (size_t p = 0; p < n; p++)
+        if (s->gv[p].kind != VALUE_FINITE || s->yv[p].kind != VALUE_FINITE) return 0;
+    if (route == ROUTE_REAL) {
+        if (!s->yv[0].v.m.n) return 0;
+        dyad_view(&s->n[0], &s->gv[0].v.m, s->gv[0].v.e);
+        dyad_view(&s->d[0], &s->yv[0].v.m, s->yv[0].v.e);
+        *finite = 1;
+        return 0;
+    }
+    if (!s->yv[0].v.m.n && !s->yv[1].v.m.n) return 0;
+    dyad gd[2], yd[2];
+    for (size_t p = 0; p < 2; p++) {
+        dyad_view(&gd[p], &s->gv[p].v.m, s->gv[p].v.e);
+        dyad_view(&yd[p], &s->yv[p].v.m, s->yv[p].v.e);
+    }
+    if ((rc = dyad_complex_product(s->own, gd, yd, s->t)) || (rc = dyad_mul_exact(&s->t[0], &yd[0], &yd[0])) ||
+        (rc = dyad_mul_exact(&s->t[1], &yd[1], &yd[1])) || (rc = dyad_add_exact(&s->own[2], &s->t[0], &s->t[1])))
+        return rc;
+    for (size_t p = 0; p < 2; p++) {
+        dyad_view(&s->n[p], &s->own[p].m, s->own[p].e);
+        dyad_view(&s->d[p], &s->own[2].m, s->own[2].e);
+    }
+    *finite = 3;
+    return 0;
+}
+
+/* Part p of element `at` stored from lo <= v <= hi, its exact value v, where they decide it: then *done. Equal
+   ends are v. Else ends of one sign whose encodings agree give v's (foundations.md, Deciding a rounding by a
+   sign, claim 1), and ends inside one open cell of the 129-bit values give v's entry, which is lo's. An exact
+   zero is decided only in a sum (reduction), where it is +0 (-0 when rounding toward -inf). */
+static int store_decided(int *done, unsigned char *enc, unsigned char *flags, unsigned char *mids, size_t at, const dyad *lo, const dyad *hi, int reduction,
+                         const floatfmt *out, size_t size, int rnd, int ovf, bigint *bits, bigint *other, dyad *t) {
+    *done = 0;
+    int rc;
+    if (!dyad_cmp(lo, hi) && !lo->m.n) {
+        if (!reduction) return 0;
+        bigint zero, one;
+        big_init(&zero);
+        big_init(&one);
+        if (!(rc = big_set_word(&one, 1, 0)))
+            rc = store_part(enc, flags, mids, at, out, size, rnd, ovf, VALUE_FINITE, rnd == ROUND_TOWARD_NEGATIVE, &zero, &one, bits);
+        big_free(&one);
+        *done = !rc;
+        return rc;
+    }
+    if (dyad_cmp(lo, hi)) {
+        if (!lo->m.n || !hi->m.n || lo->m.neg != hi->m.neg) return 0;
+        if ((rc = encode_dyad(bits, out, lo, rnd, ovf)) || (rc = encode_dyad(other, out, hi, rnd, ovf))) return rc;
+        if (big_cmp_mag(bits, other)) return 0;
+        if ((rc = dyad_rnd(&t[0], lo, ENTRY_BITS + 1, 0)) || (rc = dyad_rnd(&t[1], hi, ENTRY_BITS + 1, 0))) return rc;
+        if (dyad_cmp(&t[0], &t[1]) || !dyad_cmp(&t[0], lo)) return 0;
+    } else if ((rc = encode_dyad(bits, out, lo, rnd, ovf))) {
+        return rc;
+    }
+    entry e;
+    bigint mag = big_magnitude(&lo->m);
+    if ((rc = entry_value(&e, VALUE_FINITE, lo->m.neg, &mag, lo->e))) return rc;
+    bytes_store(enc + at * size, size, bits);
+    flags[at] = e.flag;
+    for (int b = 0; b < ENTRY_WIDTH; b++) mids[at * ENTRY_WIDTH + b] = e.mid[b];
+    *done = 1;
+    return 0;
+}
+
+/* The pending parts (a mask) of element `at` that bounds decide, stored and cleared: each copy's term
+   bounded at a precision that grows to COPIES_CAP and the ends added exactly. *applies is 0 where a
+   copy's term is not one the route gives for every pending part. */
+static int refine(copies *s, int route, int *pending, int *applies, unsigned char *enc, unsigned char *flags, unsigned char *mids, size_t at,
+                  const floatfmt *out, size_t size, int rnd, int ovf, bigint *bits, bigint *other) {
+    dyad lo[2], hi[2], q, t[2];
+    for (int p = 0; p < 2; p++) {
+        dyad_init(&lo[p]);
+        dyad_init(&hi[p]);
+        dyad_init(&t[p]);
+    }
+    dyad_init(&q);
+    int64_t prec = ENTRY_BITS + 64;
+    for (size_t w = s->width; w; w >>= 1) prec++;
+    int rc = 0;
+    *applies = 1;
+    for (; !rc && *applies && *pending && prec <= COPIES_CAP; prec *= 4) {
+        for (int p = 0; !rc && p < s->parts; p++)
+            if (!(rc = dyad_set_si(&lo[p], 0, 0))) rc = dyad_set_si(&hi[p], 0, 0);
+        for (size_t c = 0; !rc && *applies && c < s->width; c++) {
+            int finite;
+            if ((rc = copy_term(s, route, c, &finite))) break;
+            *applies = (finite & *pending) == *pending;
+            for (int p = 0; !rc && *applies && p < s->parts; p++) {
+                if (!(*pending >> p & 1)) continue;
+                if (!(rc = dyad_div(&q, &s->n[p], &s->d[p], prec, 0)) && !(rc = dyad_add_exact(&lo[p], &lo[p], &q)) &&
+                    !(rc = dyad_div(&q, &s->n[p], &s->d[p], prec, 1)))
+                    rc = dyad_add_exact(&hi[p], &hi[p], &q);
+            }
+        }
+        for (int p = 0; !rc && *applies && p < s->parts; p++) {
+            int done = 0;
+            if (*pending >> p & 1 &&
+                !(rc = store_decided(&done, enc, flags, mids, at + (size_t)p, &lo[p], &hi[p], s->reduction, out, size, rnd, ovf, bits, other, t)) && done)
+                *pending &= ~(1 << p);
+        }
+    }
+    for (int p = 0; p < 2; p++) {
+        dyad_free(&lo[p]);
+        dyad_free(&hi[p]);
+        dyad_free(&t[p]);
+    }
+    dyad_free(&q);
+    return rc;
+}
+
+/* A copy's term n / d, d > 0, written as N / K with K the odd part of d and N = n 2**-t for d = K 2**t: K's
+   words, then |N|'s, from w (an offset into the words until they stop moving), N's exponent and sign. */
+typedef struct {
+    size_t off;
+    const uint64_t *w;
+    size_t kn, nn;
+    int64_t e;
+    int neg;
+} qterm;
+
+static int qterm_cmp(const void *a, const void *b) {
+    const qterm *p = a, *q = b;
+    if (p->kn != q->kn) return p->kn < q->kn ? -1 : 1;
+    for (size_t j = p->kn; j--;)
+        if (p->w[j] != q->w[j]) return p->w[j] < q->w[j] ? -1 : 1;
+    return 0;
+}
+
+typedef struct { /* one part's terms, and their words */
+    qterm *r;
+    uint64_t *w;
+    size_t count, used, cap;
+} qterm_list;
+
+static int qterm_words(qterm_list *l, const bigint *b) {
+    if (l->used + b->n > l->cap) {
+        size_t cap = 2 * l->cap + b->n + 64;
+        uint64_t *w = realloc(l->w, cap * sizeof *w);
+        if (!w) return EXACTREF_NOMEM;
+        l->w = w;
+        l->cap = cap;
+    }
+    for (size_t j = 0; j < b->n; j++) l->w[l->used + j] = b->w[j];
+    l->used += b->n;
+    return 0;
+}
+
+/* The term q added to l, K's words from the scratch k */
+static int qterm_add(qterm_list *l, const rat *q, bigint *k) {
+    qterm *r = &l->r[l->count];
+    int64_t t = big_trailing(&q->den);
+    int rc = big_shr(k, &q->den, t, 0);
+    r->off = l->used;
+    r->kn = k->n;
+    r->nn = q->num.n;
+    r->e = -t;
+    r->neg = q->num.neg;
+    if (rc || (rc = qterm_words(l, k)) || (rc = qterm_words(l, &q->num))) return rc;
+    l->count++;
+    return 0;
+}
+
+/* The pending parts (a mask) of element `at` from the exact sum of their copies' terms (proofs/divide.md, Summing
+   the copies). Terms that share the odd part K of their denominators are added first, their numerators as dyadics,
+   so that copies with one |y| (|y|^2 for complex values) cancel there whatever their signs; the groups, in the order
+   of K, are then added in a balanced tree so that the fractions grow evenly: group j joins the partial sums as a
+   binary counter's carry does. Every term of a pending part is finite. */
+static int exact_tree(copies *s, int pending, unsigned char *enc, unsigned char *flags, unsigned char *mids, size_t at, const floatfmt *out, size_t size,
+                      int rnd, int ovf, bigint *bits) {
+    enum { LEVELS = 8 * sizeof(size_t) + 1 };
+    qterm_list lists[2];
+    rat st[LEVELS + 1]; /* the levels, then the carry */
+    dyad acc, term;
+    bigint num, den;
+    for (int p = 0; p < 2; p++) {
+        lists[p].r = NULL;
+        lists[p].w = NULL;
+        lists[p].count = lists[p].used = lists[p].cap = 0;
+    }
+    for (int l = 0; l <= LEVELS; l++) rat_init(&st[l]);
+    dyad_init(&acc);
+    dyad_init(&term);
+    big_init(&num);
+    big_init(&den);
+    int rc = 0, last_neg[2] = {0, 0};
+    for (int p = 0; !rc && p < s->parts; p++)
+        if (pending >> p & 1 && !(lists[p].r = malloc((s->width ? s->width : 1) * sizeof *lists[p].r))) rc = EXACTREF_NOMEM;
+    for (size_t c = 0; !rc && c < s->width; c++) {
+        int finite;
+        if ((rc = copy_term(s, ROUTE_TERMS, c, &finite))) break;
+        for (int p = 0; !rc && p < s->parts; p++) {
+            if (!(pending >> p & 1)) continue;
+            last_neg[p] = s->k[BW_T + p].neg;
+            rc = qterm_add(&lists[p], &s->k[BW_T + p].q, &num);
+        }
+    }
+    for (int p = 0; !rc && p < s->parts; p++) {
+        if (!(pending >> p & 1)) continue;
+        qterm_list *l = &lists[p];
+        for (size_t j = 0; j < l->count; j++) l->r[j].w = l->w + l->r[j].off;
+        qsort(l->r, l->count, sizeof *l->r, qterm_cmp);
+        size_t groups = 0;
+        for (size_t j = 0; !rc && j < l->count;) {
+            /* the group of terms over K = l->r[j]'s, its numerators summed exactly */
+            size_t end = j;
+            if ((rc = dyad_set_si(&acc, 0, 0))) break;
+            for (; !rc && end < l->count && !qterm_cmp(&l->r[j], &l->r[end]); end++) {
+                const qterm *r = &l->r[end];
+                if (!(rc = dyad_words(&term, r->w + r->kn, r->nn, r->e))) {
+                    term.m.neg = r->neg && term.m.n;
+                    rc = dyad_add_exact(&acc, &acc, &term);
+                }
+            }
+            if (rc || !acc.m.n) {
+                j = end;
+                continue;
+            }
+            /* N / K into the carry, then up the levels */
+            if ((rc = dyad_words(&term, l->r[j].w, l->r[j].kn, 0)) || (rc = big_copy(&den, &term.m)) || (rc = big_copy(&num, &acc.m))) break;
+            if (acc.e > 0) rc = big_shl(&num, &num, acc.e);
+            else if (acc.e < 0) rc = big_shl(&den, &den, -acc.e);
+            if (rc || (rc = rat_set(&st[LEVELS], &num, &den))) break;
+            int lv = 0;
+            for (; !rc && groups >> lv & 1; lv++) rc = rat_add(&st[LEVELS], &st[lv], &st[LEVELS]);
+            if (!rc) rc = rat_copy(&st[lv], &st[LEVELS]);
+            groups++;
+            j = end;
+        }
+        rat *sum = &st[LEVELS];
+        if (rc || (rc = rat_set_si(sum, 0))) break;
+        for (int lv = 0; !rc && lv < LEVELS - 1; lv++)
+            if (groups >> lv & 1) rc = rat_add(sum, sum, &st[lv]);
+        if (rc) break;
+        /* an exact zero is a sum's (reduction), or the one term's */
+        int neg = sum->num.n ? sum->num.neg : s->reduction ? rnd == ROUND_TOWARD_NEGATIVE : last_neg[p];
+        bigint mag = big_magnitude(&sum->num);
+        rc = store_part(enc, flags, mids, at + (size_t)p, out, size, rnd, ovf, VALUE_FINITE, neg, &mag, &sum->den, bits);
+    }
+    for (int p = 0; p < 2; p++) {
+        free(lists[p].r);
+        free(lists[p].w);
+    }
+    for (int l = 0; l <= LEVELS; l++) rat_free(&st[l]);
+    dyad_free(&acc);
+    dyad_free(&term);
+    big_free(&num);
+    big_free(&den);
+    return rc;
+}
+
+/* Element `at`'s parts from the sum over its copies of backward_term's terms: a part with a term that is
+   not finite is the sum of those terms by IEEE 754's rules (the finite ones do not change it); the others
+   are decided by bounds (refine), else summed exactly (exact_tree). grad_x's terms are bounded from g and
+   y directly while every copy is finite with y not zero. */
+static int sum_copies(copies *s, size_t first, unsigned char *enc, unsigned char *flags, unsigned char *mids, size_t at, const floatfmt *out, size_t size,
+                      int rnd, int ovf, bigint *bits, bigint *other) {
+    s->first = first;
+    int pending = (1 << s->parts) - 1, applies = 0, rc = 0;
+    if (!s->which && (rc = refine(s, s->parts == 1 ? ROUTE_REAL : ROUTE_COMPLEX, &pending, &applies, enc, flags, mids, at, out, size, rnd, ovf, bits, other)))
+        return rc;
+    if (!pending) return 0;
+    if (!applies) {
+        xval *acc = &s->k[BW_ACC];
+        int seen = 0;
+        for (size_t c = 0; !rc && c < s->width; c++) {
+            int finite;
+            if ((rc = copy_term(s, ROUTE_TERMS, c, &finite))) break;
+            for (int p = 0; !rc && p < s->parts; p++) {
+                if (finite >> p & 1) continue;
+                rc = seen >> p & 1 ? x_op(&acc[p], '+', &acc[p], &s->k[BW_T + p]) : x_copy(&acc[p], &s->k[BW_T + p]);
+                seen |= 1 << p;
+            }
+        }
+        bigint none;
+        big_init(&none);
+        for (int p = 0; !rc && p < s->parts; p++)
+            if (seen >> p & 1) rc = store_part(enc, flags, mids, at + (size_t)p, out, size, rnd, ovf, acc[p].kind, acc[p].neg, &none, &none, bits);
+        pending &= ~seen;
+        if (rc || !pending || (rc = refine(s, ROUTE_TERMS, &pending, &applies, enc, flags, mids, at, out, size, rnd, ovf, bits, other)) || !pending)
+            return rc;
+    }
+    return exact_tree(s, pending, enc, flags, mids, at, out, size, rnd, ovf, bits);
+}
+
 /* The reference of a backward's gradient, elements i0 .. i1 - 1: each the exact sum over its
    `width` copies (the consecutive elements from i * width of g, x and y) of the term `which`
-   names (backward_term), rounded once; per part the encoding and the exact entry. x is NULL where
-   the term has none. With reduction the element is a sum, whose exact zero is +0 (-0 when rounding
-   toward -inf); else it is its one term, with that term's sign. */
+   names (backward_term), rounded once; per part the encoding and the exact entry. x, in the
+   layout px, is NULL where the term has none. With reduction the element is a sum, whose exact
+   zero is +0 (-0 when rounding toward -inf); else it is its one term, with that term's sign. */
 int quotient_backward_reference(unsigned char *enc, unsigned char *flags, unsigned char *mids, int which, int parts, const partfmt *pg,
-                                const unsigned char *g, int g_big, const partfmt *pf, const unsigned char *x, int x_big, const unsigned char *y,
-                                int y_big, size_t width, int reduction, size_t i0, size_t i1, const floatfmt *out, size_t size, int rnd, int ovf) {
+                                const unsigned char *g, int g_big, const partfmt *px, const unsigned char *x, int x_big, const partfmt *pf,
+                                const unsigned char *y, int y_big, size_t width, int reduction, size_t i0, size_t i1, const floatfmt *out, size_t size, int rnd, int ovf) {
     value gv[2], xv[2], yv[2], y0;
     value *vals[] = {&gv[0], &gv[1], &xv[0], &xv[1], &yv[0], &yv[1], &y0};
     for (size_t s = 0; s < sizeof vals / sizeof *vals; s++) dyad_init(&vals[s]->v);
@@ -1131,6 +1556,26 @@ int quotient_backward_reference(unsigned char *enc, unsigned char *flags, unsign
     big_init(&den);
     big_init(&bits);
     size_t n = (size_t)parts;
+    copies cs;
+    cs.which = which;
+    cs.parts = parts;
+    cs.reduction = reduction;
+    cs.pg = pg;
+    cs.px = px;
+    cs.pf = pf;
+    cs.g = g;
+    cs.x = x;
+    cs.y = y;
+    cs.g_big = g_big;
+    cs.x_big = x_big;
+    cs.y_big = y_big;
+    cs.width = width;
+    cs.gv = gv;
+    cs.xv = xv;
+    cs.yv = yv;
+    cs.k = k;
+    for (int j = 0; j < 3; j++) dyad_init(&cs.own[j]);
+    for (int j = 0; j < 2; j++) dyad_init(&cs.t[j]);
     int rc = 0;
     for (size_t i = i0; !rc && i < i1; i++) {
         size_t first = i * width;
@@ -1141,52 +1586,42 @@ int quotient_backward_reference(unsigned char *enc, unsigned char *flags, unsign
                 (rc = exact_quotient(&kind, &neg, &num, &den, &gv[0], &yv[0])))
                 break;
             direct = 1;
-        } else if (parts == 1 && which && width) {
-            /* -(sum of g x) / y^2, or -(sum of g) / y^2, where every copy is finite and has one nonzero y */
+        } else if (parts == 1 && width) {
+            /* -(sum of g x) / y^2, -(sum of g) / y^2, or (sum of g) / y, where every copy is finite and has one nonzero y */
             direct = !(rc = part_read(&y0, pf, y, first, y_big)) && y0.kind == VALUE_FINITE && y0.v.m.n && !(rc = dyad_set_si(&sum, 0, 0));
             for (size_t c = 0; !rc && direct && c < width; c++) {
                 if ((rc = part_read(&gv[0], pg, g, first + c, g_big)) || (rc = part_read(&yv[0], pf, y, first + c, y_big))) break;
                 direct = gv[0].kind == VALUE_FINITE && yv[0].kind == VALUE_FINITE && !dyad_cmp(&yv[0].v, &y0.v);
                 if (direct && which == 1) {
-                    if ((rc = part_read(&xv[0], pf, x, first + c, x_big))) break;
+                    if ((rc = part_read(&xv[0], px, x, first + c, x_big))) break;
                     direct = xv[0].kind == VALUE_FINITE;
                     if (direct && !(rc = dyad_mul_exact(&t, &gv[0].v, &xv[0].v))) rc = dyad_add_exact(&sum, &sum, &t);
                 } else if (direct) {
                     rc = dyad_add_exact(&sum, &sum, &gv[0].v);
                 }
             }
-            direct = direct && !rc && sum.m.n;
-            if (direct) {
+            /* an exact zero takes a sum's sign (reduction); the fractions need not be in lowest terms (entry_ratio) */
+            direct = direct && !rc && (sum.m.n || reduction);
+            if (direct && which) {
                 neg = !sum.m.neg;
                 if (!(rc = dyad_mul_exact(&den_d, &y0.v, &y0.v))) rc = dyad_fraction(&num, &den, &sum, &den_d);
+            } else if (direct) {
+                neg = sum.m.neg != y0.v.m.neg;
+                rc = dyad_fraction(&num, &den, &sum, &y0.v);
             }
         }
         if (rc) break;
         if (parts == 2 && width) {
-            if ((rc = complex_direct(&direct, cd, which, pg, g, g_big, pf, x, x_big, y, y_big, first, width, gv, xv, yv))) break;
+            if ((rc = complex_direct(&direct, cd, which, pg, g, g_big, px, x, x_big, pf, y, y_big, first, width, gv, xv, yv))) break;
         }
         if (!direct) {
-            if ((rc = x_special(&k[BW_ACC], VALUE_FINITE, 0)) || (rc = x_special(&k[BW_ACC + 1], VALUE_FINITE, 0))) break;
-            for (size_t c = 0; !rc && c < width; c++) {
-                for (size_t p = 0; !rc && p < n; p++) {
-                    if ((rc = part_read(&gv[p], pg, g, (first + c) * n + p, g_big)) || (rc = part_read(&yv[p], pf, y, (first + c) * n + p, y_big))) break;
-                    if (x) rc = part_read(&xv[p], pf, x, (first + c) * n + p, x_big);
-                }
-                if (rc || (rc = backward_term(k, which, parts, gv, xv, yv))) break;
-                for (size_t p = 0; !rc && p < n; p++) rc = c ? x_op(&k[BW_ACC + p], '+', &k[BW_ACC + p], &k[BW_T + p]) : x_copy(&k[BW_ACC + p], &k[BW_T + p]);
-            }
+            rc = sum_copies(&cs, first, enc, flags, mids, (i - i0) * n, out, size, rnd, ovf, &bits, &num);
+            continue;
         }
         for (size_t p = 0; !rc && p < n; p++) {
-            if (direct && parts == 2) {
+            if (parts == 2) {
                 neg = cd[CD_NUM + p].m.neg;
                 if ((rc = dyad_fraction(&num, &den, &cd[CD_NUM + p], &cd[CD_DEN]))) break;
-            }
-            if (!direct) {
-                const xval *v = &k[BW_ACC + p];
-                bigint mag = big_magnitude(&v->q.num);
-                kind = v->kind;
-                neg = v->neg;
-                if ((rc = big_copy(&num, &mag)) || (rc = big_copy(&den, &v->q.den))) break;
             }
             if (reduction && kind == VALUE_FINITE && !num.n) neg = rnd == ROUND_TOWARD_NEGATIVE;
             rc = store_part(enc, flags, mids, (i - i0) * n + p, out, size, rnd, ovf, kind, neg, &num, &den, &bits);
@@ -1194,7 +1629,9 @@ int quotient_backward_reference(unsigned char *enc, unsigned char *flags, unsign
     }
     for (size_t s = 0; s < sizeof vals / sizeof *vals; s++) dyad_free(&vals[s]->v);
     for (int s = 0; s < BW_COUNT; s++) rat_free(&k[s].q);
-    for (int s = 0; s < CD_COUNT; s++) dyad_free(&cd[s]);
+    for (int j = 0; j < CD_COUNT; j++) dyad_free(&cd[j]);
+    for (int j = 0; j < 3; j++) dyad_free(&cs.own[j]);
+    for (int j = 0; j < 2; j++) dyad_free(&cs.t[j]);
     dyad_free(&sum);
     dyad_free(&t);
     dyad_free(&den_d);
