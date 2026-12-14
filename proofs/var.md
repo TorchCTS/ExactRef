@@ -533,10 +533,9 @@ gamma_(L+3)) + gamma_(L+3) M of M: a thread's first term fma(d, d, 0) carries
 d = fl(x - m^) twice (two factors), its own fma, the k - 1 further fmas, and
 the 9 levels, k + 11 = L + 3 roundings.
 
-These constants are checked against `inorm_bounds.py` (Step 0's prototype)
-on a 65,536-element float32 channel: the mean's bound 4.687e-4 and the
-variance's 0.01386 for PyTorch's kernel, 4.542e-4 and 0.007255 for cuDNN's,
-equal to the prototype's to the precision of the float32 widths.
+On a 65,536-element float32 channel these constants give the mean's bound
+4.687e-4 and the variance's 0.01386 for PyTorch's kernel, and 4.542e-4 and
+0.007255 for cuDNN's.
 
 ## Counts past the format's exact integers
 

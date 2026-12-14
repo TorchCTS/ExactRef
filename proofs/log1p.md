@@ -6,13 +6,14 @@ bounds every correct implementation, for real, integer, bool, and complex inputs
 
 Every statement below is about one element, whose input is written x. The
 compute format is C and the output format is O. `ulps` is u, in units of C's
-last place (`exp.md`). Its default is 1.0001. For |x| below 2**-125 the exact
-value is x less about x**2 / 2, within 2**-100 of a unit of x itself, and
-the function PyTorch's CPU kernels call returns x or a value one step from
-it on either side there: on the far side that is 1 unit and less than
-2**-100 of a unit more (measured on every float32 input: 8,388,608 of them,
-and no other input is past 1 unit). The default admits a full step from an
-exact value that lies beside a value of the format, and no second step.
+last place (`foundations.md`, Elementwise library functions). Its default is
+1.0001. For |x| below 2**-125 the exact value is x less about x**2 / 2, within
+2**-100 of a unit of x itself, and the function PyTorch's CPU kernels call
+returns x or a value one step from it on either side there: on the far side
+that is 1 unit and less than 2**-100 of a unit more (measured on every float32
+input: 8,388,608 of them, and no other input is past 1 unit). The default
+admits a full step from an exact value that lies beside a value of the format,
+and no second step.
 
 ## The reference output
 
@@ -35,12 +36,12 @@ otherwise, and the reference is the function of the integer itself.
 
 ## The model, uncertain inputs, and the normal answer
 
-log1p increases on (-1, inf), and `exp.md`'s sections The model, Uncertain
-inputs, and The normal answer hold for it as written, with Lemma Y on the
-exact 1 + x in Lemma X's place, and with `log.md`'s three points, the
-domain's edge at -1 in place of 0: an uncertain input below -1 throughout
-gives NaN alone, and one whose range holds -1 or a value below it has no
-bound.
+log1p increases on (-1, inf), and the sections of `foundations.md`, Elementwise
+library functions (The model, Uncertain inputs, and The normal answer), hold
+for it as written, with Lemma Y on the exact 1 + x in Lemma X's place, and with
+`log.md`'s three points, the domain's edge at -1 in place of 0: an uncertain
+input below -1 throughout gives NaN alone, and one whose range holds -1 or a
+value below it has no bound.
 
 ## The backward
 
@@ -64,7 +65,8 @@ range holds the reference). The normal answer is the chain's.
 
 ## Complex inputs
 
-`exp.md`, Complex inputs, states what the six functions share.
+`foundations.md`, Elementwise library functions, Complex inputs, states what
+the six functions share.
 
 **The two parts.** log1p(z) = log(u) with u = (1 + x) + i y, the sum 1 + x
 exact: `log.md`'s two parts at u. At a zero z PyTorch returns z, both zeros
@@ -81,14 +83,13 @@ round differently); the complex product L q; and
 z itself where u is 1, L where fl(u - 1) is x. For an exact input the two
 tests are decided from the rounding of 1 + x in C, and the model also holds
 the sum left unrounded where it is a value of C (log takes a value of C:
-`exp.md`, The library rule); for a box every outcome is taken, u a value of
+`foundations.md`, Elementwise library functions, Complex inputs, The library rule); for a box every outcome is taken, u a value of
 C. For an exact input each rounding of 1 + x (ties to even or away: one value
 unless 1 + x is a midpoint of C) is its own branch at its own u, with log and
 atan2 there: z where u is 1 and y is 0; log(u) where fl(u - 1), with either
 tie rule, is x; else log(u) times the quotient by fl(u - 1) + i y, a point.
 A sum left unrounded gives u - 1 = x and takes no quotient. So where
-fl(1 + x) is 1 the divisor is 0 + i y, not an interval that holds 0. The normal answer
-(`exp.md`, Complex inputs) takes u = fl(z + 1) and its two tests, log's normal
+fl(1 + x) is 1 the divisor is 0 + i y, not an interval that holds 0. The normal answer (`foundations.md`, Elementwise library functions, Complex inputs, The normal answer) takes u = fl(z + 1) and its two tests, log's normal
 sequence at u, and c10's quotient and product with every step rounded: for
 |c| >= |d|, rat = fl(d / c), scl = fl(1 / fl(c + fl(d rat))), and the parts
 fl(fl(a + fl(b rat)) scl) and fl(fl(b - fl(a rat)) scl), the parts' roles

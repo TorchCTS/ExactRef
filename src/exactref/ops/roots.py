@@ -39,7 +39,7 @@ _HYPOT_ULPS = Fraction(3, 2)  # the modulus inside a complex square root: one st
 register(
     OpSpec(
         "sqrt",
-        boundaries={"root": Boundary("function", "sqrt(z): one library square root per element; for a complex z a hypot, a sum, a square root "
+        boundaries={"root": Boundary("function", "sqrt(x): one library square root per element; for a complex x a hypot, a sum, a square root "
                                                  "and a division")},
         guarantee="correctly_rounded",
     )
@@ -48,7 +48,7 @@ register(
     OpSpec(
         "sqrt.backward",
         boundaries={
-            "grad_z": {
+            "grad_x": {
                 "root": Uses("sqrt", "the forward's square root"),
                 "quotient": Uses("divide", "grad / (2 * root)"),
             },
@@ -104,36 +104,36 @@ def _stored(*operands: Operand, arguments: tuple) -> list:
     return packed
 
 
-def _input(op: str, z) -> tuple:
+def _input(op: str, x) -> tuple:
     """The input as an operand (a bool array as the integers 0 and 1), its format, and the format
     an integer input is converted to first in the model, or None."""
-    Z = operand(z)
-    fmt = Z.array.dtype
+    X = operand(x)
+    fmt = X.array.dtype
     if fmt.kind == "complex":
-        return Z, fmt, None
+        return X, fmt, None
     if fmt.kind == "bool":
-        Z = Operand(asarray(Z.array, uint8))
+        X = Operand(asarray(X.array, uint8))
     integer = fmt.kind in ("int", "bool")
-    return Z, (float32 if integer else fmt), (float32 if integer else None)
+    return X, (float32 if integer else fmt), (float32 if integer else None)
 
 
-def _result(op: str, name: str, G: Operand | None, Z: Operand, base: Format, held, out: Format, rounding, overflow, workers, backward,
+def _result(op: str, name: str, G: Operand | None, X: Operand, base: Format, held, out: Format, rounding, overflow, workers, backward,
             model: int = _SQRT, default_ulps=None) -> Result:
     """The result of sqrt, or of rsqrt (``model`` ``_RSQRT``, or ``_RSQRT_DIRECT`` for the one-step
-    algorithm's bounds), for the input ``Z`` (``G`` None), or its backward's for the gradient
+    algorithm's bounds), for the input ``X`` (``G`` None), or its backward's for the gradient
     ``G``. ``default_ulps`` gives the library function's default ``ulps`` for a compute format."""
     function = _SQRT if model == _SQRT else _RSQRT  # the value: the bounds' model does not change the reference
     options = encode_options(out, rounding, overflow)
     codes = _float_codes(out, options["rounding"], options["overflow"])
-    shape = Z.array.shape
+    shape = X.array.shape
     tiles = _native.tiles(math.prod(shape), _TILE)
-    zd = _data(Z.array)
+    xd = _data(X.array)
     gd = (None, None, False) if G is None else _data(G.array)
     held_layout = None if held is None else held._layout
-    found = _native.run([functools.partial(_native.root_reference, function, *gd, *zd, out._layout, *codes, i0, i1) for i0, i1 in tiles], workers)
+    found = _native.run([functools.partial(_native.root_reference, function, *gd, *xd, out._layout, *codes, i0, i1) for i0, i1 in tiles], workers)
     encodings, flags, midpoints = _native.joined(found, 3)
     rounded = Array(out, shape, encodings)
-    operands = (Z,) if G is None else (G, Z)
+    operands = (X,) if G is None else (G, X)
 
     def tolerance(compute, ulps, flush, standard, workers=None) -> dict[str, Bounds]:
         C = compute_format(compute, base)
@@ -142,7 +142,7 @@ def _result(op: str, name: str, G: Operand | None, Z: Operand, base: Format, hel
         if G is None:
             stored = [None, False, *stored[:2], None, stored[2]]
         w = bound_precision(C, out)
-        calls = [functools.partial(_native.root_bounds, model, *gd, *zd, *stored, C._layout, held_layout, flush, u.numerator, u.denominator, out._layout,
+        calls = [functools.partial(_native.root_bounds, model, *gd, *xd, *stored, C._layout, held_layout, flush, u.numerator, u.denominator, out._layout,
                                    float64._layout, *codes, encodings, w, i0, i1) for i0, i1 in tiles]
         tols, lows, highs, set_flags = _native.joined(_native.run(calls, workers), 4)
         return {name: Bounds(Array(float64, shape, tols), Array(out, shape, lows), Array(out, shape, highs), Array(uint8, shape, set_flags))}
@@ -151,9 +151,9 @@ def _result(op: str, name: str, G: Operand | None, Z: Operand, base: Format, hel
         if model == _RSQRT_DIRECT:
             raise NotImplementedError("rsqrt_direct has no normal answer: a one-step function fixes no rounding sequence")
         C = compute_format(compute, base)
-        zn = _data(Z.normal(compute, flush, workers))
+        xn = _data(X.normal(compute, flush, workers))
         gn = gd if G is None else _data(G.normal(compute, flush, workers))
-        calls = [functools.partial(_native.root_normal, model, *gn, *zn, C._layout, held_layout, flush, out._layout, *codes, i0, i1) for i0, i1 in tiles]
+        calls = [functools.partial(_native.root_normal, model, *gn, *xn, C._layout, held_layout, flush, out._layout, *codes, i0, i1) for i0, i1 in tiles]
         return {name: Array(out, shape, b"".join(_native.run(calls, workers)))}
 
     return Result(op, "correctly_rounded", {name: rounded}, {name: ExactArray._from_storage(shape, 1, flags, midpoints)}, tolerance, backward, normal)
@@ -180,34 +180,34 @@ def _complex_output(op: str, dtype, fmt: Format) -> Format:
     return out
 
 
-def _complex_result(op: str, Z: Operand, out: Format, rounding, overflow, workers, backward, model: int, given_ulps=None) -> Result:
-    """The result of sqrt or rsqrt for a complex input ``Z`` (``proofs/sqrt.md`` and
+def _complex_result(op: str, X: Operand, out: Format, rounding, overflow, workers, backward, model: int, given_ulps=None) -> Result:
+    """The result of sqrt or rsqrt for a complex input ``X`` (``proofs/sqrt.md`` and
     ``proofs/rsqrt.md``, Complex inputs); ``model`` ``_SQRT_POLAR`` gives the polar method's
     bounds around sqrt's reference, with an algorithm's own ``given_ulps`` for every function."""
     function = _RSQRT if model == _RSQRT else _SQRT
     part = _part_format(out)
     options = encode_options(out, rounding, overflow)
     codes = _float_codes(part, options["rounding"], options["overflow"])
-    shape = Z.array.shape
+    shape = X.array.shape
     count = math.prod(shape)
     tiles = _native.tiles(count, _TILE)
-    zd = _complex_data(Z.array)
-    found = _native.run([functools.partial(_native.complex_root_reference, function, None, None, False, *zd, part._layout, *codes, i0, i1)
+    xd = _complex_data(X.array)
+    found = _native.run([functools.partial(_native.complex_root_reference, function, None, None, False, *xd, part._layout, *codes, i0, i1)
                          for i0, i1 in tiles], workers)
     encodings, flags, midpoints = _native.joined(found, 3)
     rounded = Array(out, shape, encodings)
 
     def tolerance(compute, ulps, flush, standard, workers=None) -> dict[str, Bounds]:
-        C = compute_format(compute, Z.array.dtype)
+        C = compute_format(compute, X.array.dtype)
         chosen = given_ulps if ulps is None else ulps
         units = _complex_ulps(model, C) if chosen is None else (check_ulps(chosen),) * 4
-        radii, marks = _stored(Z, arguments=(compute, ulps, flush, standard, workers))[:2], Z.marks(compute, ulps, flush, standard, workers)
-        if Z._bounds is not None and radii[0] is None:
+        radii, marks = _stored(X, arguments=(compute, ulps, flush, standard, workers))[:2], X.marks(compute, ulps, flush, standard, workers)
+        if X._bounds is not None and radii[0] is None:
             # an earlier result whose values are all exact: zero radii, which tell the C that a zero's sign bit is not known
             radii = [bytes(16 * count), False]
         w = bound_precision(C, part)
         fractions = tuple(n for u in units for n in (u.numerator, u.denominator))
-        calls = [functools.partial(_native.complex_root_bounds, model, *zd, *radii, None if marks is None else bytes(marks), C._layout, flush, fractions,
+        calls = [functools.partial(_native.complex_root_bounds, model, *xd, *radii, None if marks is None else bytes(marks), C._layout, flush, fractions,
                                    part._layout, float64._layout, *codes, encodings, w, i0, i1) for i0, i1 in tiles]
         tols, lows, highs, set_flags = _native.joined(_native.run(calls, workers), 4)
         n = (2 * count,)
@@ -216,29 +216,29 @@ def _complex_result(op: str, Z: Operand, out: Format, rounding, overflow, worker
     def normal(compute, flush, workers=None) -> dict[str, Array]:
         if model == _SQRT_POLAR:
             raise NotImplementedError("sqrt_polar has no normal answer: its library functions fix no rounding sequence")
-        C = compute_format(compute, Z.array.dtype)
-        zn = _complex_data(Z.normal(compute, flush, workers))
-        calls = [functools.partial(_native.complex_root_normal, function, *zn, C._layout, flush, part._layout, *codes, i0, i1) for i0, i1 in tiles]
+        C = compute_format(compute, X.array.dtype)
+        xn = _complex_data(X.normal(compute, flush, workers))
+        calls = [functools.partial(_native.complex_root_normal, function, *xn, C._layout, flush, part._layout, *codes, i0, i1) for i0, i1 in tiles]
         return {"y": Array(out, shape, b"".join(_native.run(calls, workers)))}
 
     return Result(op, "correctly_rounded", {"y": rounded}, {"y": ExactArray._from_storage(shape, 2, flags, midpoints)}, tolerance, backward, normal)
 
 
-def _complex_gradient(op: str, name: str, z, grad, dtype, rounding, overflow, workers, model: int, given_ulps=None) -> Result:
+def _complex_gradient(op: str, name: str, x, grad, dtype, rounding, overflow, workers, model: int, given_ulps=None) -> Result:
     """The gradient of sqrt or rsqrt for a complex input: each part the exact value rounded once,
     with the bounds of PyTorch's formula computed step by step on the forward's result, each step
     an operation of this library (``proofs/sqrt.md`` and ``proofs/rsqrt.md``, The backward)."""
-    Z = operand(z)
-    fmt = Z.array.dtype
+    X = operand(x)
+    fmt = X.array.dtype
     function = _RSQRT if model == _RSQRT else _SQRT
-    G = grad_operand(op, grad, Z.array.shape, fmt)
+    G = grad_operand(op, grad, X.array.shape, fmt)
     out = output_format(dtype, fmt)
     part = _part_format(out)
     options = encode_options(out, rounding, overflow)
     codes = _float_codes(part, options["rounding"], options["overflow"])
-    shape = Z.array.shape
+    shape = X.array.shape
     size = math.prod(shape)
-    found = _native.run([functools.partial(_native.complex_root_reference, function, *_complex_data(G.array), *_complex_data(Z.array), part._layout,
+    found = _native.run([functools.partial(_native.complex_root_reference, function, *_complex_data(G.array), *_complex_data(X.array), part._layout,
                                            *codes, i0, i1) for i0, i1 in _native.tiles(size, _TILE)], workers)
     encodings, flags, midpoints = _native.joined(found, 3)
     rounded = Array(out, shape, encodings)
@@ -248,7 +248,7 @@ def _complex_gradient(op: str, name: str, z, grad, dtype, rounding, overflow, wo
         """PyTorch's formula, step by step; built when a tolerance or the normal answer is first asked for."""
         if steps:
             return steps[0]
-        forward = _complex_result(op, Z, fmt, Rounding.NEAREST_EVEN, None, workers, None, model, given_ulps)
+        forward = _complex_result(op, X, fmt, Rounding.NEAREST_EVEN, None, workers, None, model, given_ulps)
         last = dict(dtype=out, rounding=rounding, overflow=overflow, workers=workers)
 
         def conj(r):
@@ -275,43 +275,43 @@ def _complex_gradient(op: str, name: str, z, grad, dtype, rounding, overflow, wo
     return combined(f"{op}.backward", {name: inner})
 
 
-def _is_complex(z) -> bool:
-    return operand(z).array.dtype.kind == "complex"
+def _is_complex(x) -> bool:
+    return operand(x).array.dtype.kind == "complex"
 
 
 @ieee
-def _sqrt_backward(z, grad, *, dtype: Format | str | None = None, rounding: Rounding = Rounding.NEAREST_EVEN, overflow: str | None = None,
+def _sqrt_backward(x, grad, *, dtype: Format | str | None = None, rounding: Rounding = Rounding.NEAREST_EVEN, overflow: str | None = None,
                    workers: int | None = None) -> Result:
-    """The gradient of ``sqrt(z)`` for the output gradient ``grad``.
+    """The gradient of ``sqrt(x)`` for the output gradient ``grad``.
 
-    ``grad_z = grad / (2 * sqrt(z))``, in ``z``'s shape and dtype: each element is the exact
+    ``grad_x = grad / (2 * sqrt(x))``, in ``x``'s shape and dtype: each element is the exact
     value rounded once. ``tolerance()`` bounds PyTorch's formula computed in the compute
     format, ``grad / (2 * result)`` with ``result`` the square root as the forward's model
     gives it: the root rounded, doubled (exact), and the division rounded. PyTorch divides by
     the forward's stored output, which is rounded to the dtype: for a dtype narrower than the
-    compute format, check it with ``tolerance(compute=dtype)``. Where ``z`` is zero the
+    compute format, check it with ``tolerance(compute=dtype)``. Where ``x`` is zero the
     derivative does not exist, and the value is that formula's by IEEE rules on exact values,
     with ``sqrt(-0) = -0``: an infinity of ``grad``'s sign at +0 and of the other sign at -0,
     and NaN where ``grad`` is zero. Integer inputs have no gradient. ``grad`` must have
-    ``z``'s shape.
+    ``x``'s shape.
 
-    For a complex ``z`` the gradient is ``grad / (2 * conj(sqrt(z)))``, each part the exact
+    For a complex ``x`` the gradient is ``grad / (2 * conj(sqrt(x)))``, each part the exact
     value rounded once, and ``tolerance()`` bounds that division by Smith's method on the
     forward's result, as ``divide`` bounds a quotient whose divisor is an earlier result.
-    Where ``z`` is zero or a part is not finite, the value is that formula's by IEEE rules on
+    Where ``x`` is zero or a part is not finite, the value is that formula's by IEEE rules on
     exact values.
     """
-    if _is_complex(z):
-        return _complex_gradient("sqrt", "grad_z", z, grad, dtype, rounding, overflow, workers, _SQRT)
-    Z, base, _ = _input("sqrt", z)
-    G = grad_operand("sqrt", grad, Z.array.shape, Z.array.dtype)
-    out = output_format(dtype, Z.array.dtype)
-    inner = _result("sqrt.backward", "g", G, Z, base, None, out, rounding, overflow, workers, None)
-    return combined("sqrt.backward", {"grad_z": inner})
+    if _is_complex(x):
+        return _complex_gradient("sqrt", "grad_x", x, grad, dtype, rounding, overflow, workers, _SQRT)
+    X, base, _ = _input("sqrt", x)
+    G = grad_operand("sqrt", grad, X.array.shape, X.array.dtype)
+    out = output_format(dtype, X.array.dtype)
+    inner = _result("sqrt.backward", "g", G, X, base, None, out, rounding, overflow, workers, None)
+    return combined("sqrt.backward", {"grad_x": inner})
 
 
 @ieee
-def sqrt(z, *, dtype: Format | str | None = None, rounding: Rounding = Rounding.NEAREST_EVEN, overflow: str | None = None,
+def sqrt(x, *, dtype: Format | str | None = None, rounding: Rounding = Rounding.NEAREST_EVEN, overflow: str | None = None,
          workers: int | None = None) -> Result:
     """The square root, elementwise: the exact root rounded once.
 
@@ -326,30 +326,30 @@ def sqrt(z, *, dtype: Format | str | None = None, rounding: Rounding = Rounding.
     last place of the exact root in the compute format (default 1/2: correctly rounded, as
     IEEE 754 requires), then rounded to the output. It is the exact worst case, and 0 where
     the compute format is the output format: a correctly rounding square root has no
-    freedom. ``tolerance(ulps=1)`` accepts either value next to the exact root. ``z`` may
+    freedom. ``tolerance(ulps=1)`` accepts either value next to the exact root. ``x`` may
     also be an earlier result, as ``Result`` describes. Proof: ``proofs/sqrt.md``.
 
-    A complex ``z`` gives the principal square root, each part the exact value rounded once:
+    A complex ``x`` gives the principal square root, each part the exact value rounded once:
     the real part is never negative, and on the negative real axis the imaginary part has the
-    sign of ``z``'s (``sqrt(-4+0j)`` is ``2j`` and ``sqrt(-4-0j)`` is ``-2j``). Special values
+    sign of ``x``'s (``sqrt(-4+0j)`` is ``2j`` and ``sqrt(-4-0j)`` is ``-2j``). Special values
     are C99's. ``tolerance()`` bounds the method the C libraries share: a hypot within 3/2
     ``ulps``, a sum, a square root and a division, each rounded in the compute format. Each
     part is bounded in units of its own last place, however small it is beside the other. An
     implementation by the polar method, as CUDA's is, is ``sqrt_polar``.
     """
-    Z, base, held = _input("sqrt", z)
-    source = operand(z)
+    X, base, held = _input("sqrt", x)
+    source = operand(x)
 
     def backward(grad, **options):
         return _sqrt_backward(source, grad, **options)
 
     if base.kind == "complex":
-        return _complex_result("sqrt", Z, _complex_output("sqrt", dtype, base), rounding, overflow, workers, backward, _SQRT)
+        return _complex_result("sqrt", X, _complex_output("sqrt", dtype, base), rounding, overflow, workers, backward, _SQRT)
     out = get_format(dtype) if dtype is not None else base
     if out.kind != "float":
         raise TypeError(f"sqrt's output dtype must be a floating-point format, got {out.name}")
 
-    return _result("sqrt", "y", None, Z, base, held, out, rounding, overflow, workers, backward)
+    return _result("sqrt", "y", None, X, base, held, out, rounding, overflow, workers, backward)
 
 
 sqrt.backward = _sqrt_backward
@@ -495,7 +495,7 @@ class SqrtPolar(ElementwiseAlgorithm):
     rounded square root; ``ulps``, here or in a query, replaces all of them. The bounds are
     measured from ``sqrt``'s reference. The smaller part is only as accurate as the larger:
     beside the negative real axis the real part can be off by many units of its own last
-    place, and can be negative. Where a part of ``z`` is not finite the value is ``sqrt``'s
+    place, and can be negative. Where a part of ``x`` is not finite the value is ``sqrt``'s
     own. The backward forms bound PyTorch's formula ``grad / (2 * conj(result))`` on this
     algorithm's result. Complex inputs only. No ``run()``, no normal answer and no error
     model: the library functions fix no rounding sequence, and the error depends on the
@@ -509,17 +509,17 @@ class SqrtPolar(ElementwiseAlgorithm):
         within = "its documented ulps" if self.ulps is None else f"{self.ulps} ulps"
         self.description = f"complex sqrt as sqrt(hypot) times cos and sin of half of atan2, each function within {within} in the compute format"
 
-    def _forward(self, z, dtype, rounding, overflow, workers) -> Result:
-        Z = operand(z)
-        fmt = Z.array.dtype
+    def _forward(self, x, dtype, rounding, overflow, workers) -> Result:
+        X = operand(x)
+        fmt = X.array.dtype
         if fmt.kind != "complex":
             raise TypeError(f"sqrt_polar supports complex inputs, not {fmt.name}")
-        return _complex_result("sqrt", Z, _complex_output("sqrt", dtype, fmt), rounding, overflow, workers, None, _SQRT_POLAR, self.ulps)
+        return _complex_result("sqrt", X, _complex_output("sqrt", dtype, fmt), rounding, overflow, workers, None, _SQRT_POLAR, self.ulps)
 
-    def _backward(self, z, grad, dtype, rounding, overflow, workers) -> Result:
-        if not _is_complex(z):
-            raise TypeError(f"sqrt_polar supports complex inputs, not {operand(z).array.dtype.name}")
-        return _complex_gradient("sqrt", "grad_z", z, grad, dtype, rounding, overflow, workers, _SQRT_POLAR, self.ulps)["grad_z"]
+    def _backward(self, x, grad, dtype, rounding, overflow, workers) -> Result:
+        if not _is_complex(x):
+            raise TypeError(f"sqrt_polar supports complex inputs, not {operand(x).array.dtype.name}")
+        return _complex_gradient("sqrt", "grad_x", x, grad, dtype, rounding, overflow, workers, _SQRT_POLAR, self.ulps)["grad_x"]
 
 def sqrt_polar(ulps=None) -> SqrtPolar:
     """The algorithm ``SqrtPolar``: a complex ``sqrt`` by the polar method, each library function within its ``ulps``."""

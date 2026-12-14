@@ -9,7 +9,7 @@ their model, for real, integer, and bool inputs.
 
 Every statement below is about one element, whose inputs are written a and
 x. The compute format is C and the output format is O. `ulps` is c, in units
-of C's last place (`exp.md`), default 1.
+of C's last place (`foundations.md`, Elementwise library functions), default 1.
 
 ## The reference output
 
@@ -19,33 +19,31 @@ is real for every real a when x > 0, and for an integer a when x < 0
 x < 0; those outputs are reported as off where the value is real.
 
 **The value.** For finite a and x off the special cases below, Lemma I
-(`foundations.md`) encloses P or Q strictly: Q by Legendre's continued
-fraction and the upward recurrence for x >= max(49, a + 1), P by its series
-elsewhere, the other as 1 minus it, and where either would cost more than
-Temme's expansion or pass the work cap (large a with x near or above a), the smaller
-of them by Temme's expansion (below);
-for a negative non-integer a with
-x < 49, the head and tail of the series after the far bounds; for x < 0 and
-an integer a >= 1, the positive series of the integral form after its far
-bounds, or for t = -x >= 2 a the finite form Q(a, -t) = e**t e_(a-1)(-t)
-below. Q by the fraction, P by the series, Temme's expansion, the finite
-form, and P's derivative are decided far from their logarithm where it lies beyond +-IG_FAR (Lemma I, 5), so no
-exponential of a huge argument is formed. A value beyond 2**LIMIT or below
-2**-LIMIT in magnitude is stored
-with its out-of-range mark (`foundations.md`, The exact output), and rounds
-by its sign and the rounding direction alone. Every other value is rounded
-once from strict enclosures, as erf's is (`erf.md`, Rounding it once): no
-appeal to transcendence, and an element left undecided at the precision cap
-raises `ReferenceUnavailableError`. Q(2, -1) = 0 (Q(2, x) = e**(-x) (1 + x)),
-so P(2, -1) = 1: it is returned as such (below, Special values). For an
-integer a >= 1 it is the one exact value off the special cases:
-Q(a, x) = e**(-x) e_(a-1)(x) with e_n(x) = sum over k <= n of x**k / k!,
-and at a dyadic x != 0, e**(-x) is transcendental (Lindemann), so Q is
-not a dyadic unless e_(a-1)(x) = 0; e_0 = 1, e_1 has the one root -1, and
-e_n for n >= 2 is irreducible over the rationals (Schur), so it has no
-rational root. For a non-integer a no such statement is proved; an exact
-value there is never misrounded, as the enclosures are strict, but would
-raise at the precision cap.
+(`foundations.md`) encloses P or Q strictly: Q by Legendre's continued fraction
+and the upward recurrence for x >= max(49, a + 1), P by its series elsewhere,
+the other as 1 minus it, and where either would cost more than Temme's
+expansion or pass the work cap (large a with x near or above a), the smaller of
+them by Temme's expansion (below); for a negative non-integer a with x < 49,
+the head and tail of the series after the far bounds; for x < 0 and an integer
+a >= 1, the positive series of the integral form after its far bounds, or for t
+= -x >= 2 a the finite form Q(a, -t) = e**t e_(a-1)(-t) below. Q by the
+fraction, P by the series, Temme's expansion, the finite form, and P's
+derivative are decided far from their logarithm where it lies beyond +-IG_FAR
+(Lemma I, 5), so no exponential of a huge argument is formed. A value beyond
+2**LIMIT or below 2**-LIMIT in magnitude is stored with its out-of-range mark
+(`foundations.md`, The exact output), and rounds by its sign and the rounding
+direction alone. Every other value is rounded once from strict enclosures, as
+erf's is (`erf.md`, Rounding it once): no appeal to transcendence, and an
+element left undecided at the precision cap raises `ReferenceUnavailableError`.
+Q(2, -1) = 0 (Q(2, x) = e**(-x) (1 + x)), so P(2, -1) = 1: it is returned as
+such (below, Special values). For an integer a >= 1 it is the one exact value
+off the special cases: Q(a, x) = e**(-x) e_(a-1)(x) with e_n(x) = sum over k <=
+n of x**k / k!, and at a dyadic x != 0, e**(-x) is transcendental (Lindemann),
+so Q is not a dyadic unless e_(a-1)(x) = 0; e_0 = 1, e_1 has the one root -1,
+and e_n for n >= 2 is irreducible over the rationals (Schur), so it has no
+rational root. For a non-integer a no such statement is proved; an exact value
+there is never misrounded, as the enclosures are strict, but would raise at the
+precision cap.
 
 **Its sign.** For a > 0 and x > 0, 0 < P, Q < 1. Elsewhere the kernel finds
 the sign from the signed enclosure, refined from 64 bits until it excludes
@@ -224,23 +222,23 @@ with + for V = Q and - for V = P, and the constants B_N of step 2.
 ## The model, uncertain inputs, and the normal answer
 
 The model is one library function of the pair, P (or Q) within c ulps of its
-exact value in C, then the rounding to O: `exp.md`'s sections The model and
-The normal answer hold for it as written, with Lemma I's enclosure in Lemma
-X's place, and each operand's readings (an integer operand converted to the
-promoted format F first or not, `foundations.md`, Integers read in a
-floating-point format, with flush a subnormal one read as zero) taken in
-every combination. The functions take both signs in the extended domain, so
-no library value is clipped at zero.
+exact value in C, then the rounding to O: the sections of `foundations.md`,
+Elementwise library functions (The model and The normal answer), hold for it as
+written, with Lemma I's enclosure in Lemma X's place, and each operand's
+readings (an integer operand converted to the promoted format F first or not,
+`foundations.md`, Integers read in a floating-point format, with flush a
+subnormal one read as zero) taken in every combination. The functions take both
+signs in the extended domain, so no library value is clipped at zero.
 
-**Uncertain inputs.** Earlier results' boxes [a] and [x] (an integer
-operand's box first widened by its conversion) are bounded where both lie
-in a > 0, x > 0. There P rises in x (its derivative x**(a - 1) e**(-x) /
-Gamma(a) is positive) and falls in a (a Gamma(a + d) variable is a Gamma(a)
-variable plus an independent Gamma(d) one, so it is stochastically larger),
-so P over the boxes lies in [P(a_hi, x_lo), P(a_lo, x_hi)] and Q in
-[Q(a_lo, x_hi), Q(a_hi, x_lo)], each end enclosed and widened by c ulps at
-its own binade, as `pow.md`'s Uncertain inputs widens its hull. Elsewhere, and where a stored value may not be finite, there is
-no bound.
+**Uncertain inputs.** Earlier results' boxes [a] and [x] (an integer operand's
+box first widened by its conversion) are bounded where both lie in a > 0, x >
+0. There P rises in x (its derivative x**(a - 1) e**(-x) / Gamma(a) is
+positive) and falls in a (a Gamma(a + d) variable is a Gamma(a) variable plus
+an independent Gamma(d) one, so it is stochastically larger), so P over the
+boxes lies in [P(a_hi, x_lo), P(a_lo, x_hi)] and Q in [Q(a_lo, x_hi), Q(a_hi,
+x_lo)], each end enclosed and widened by c ulps at its own binade, as
+`pow.md`'s Uncertain inputs widens its hull. Elsewhere, and where a stored
+value may not be finite, there is no bound.
 
 ## The backward
 

@@ -1008,13 +1008,13 @@ per-batch gradients afterwards, and that sum is not a carried chain. Grouped
 or broadcast key and value heads are allowed: the kernel treats them as
 groups, in the order above.
 
-## The exponentials from Lemma D's tables
+## The exponentials from Lemma Dt's tables
 
 The step-by-step program's exponentials (each key's weight exp(d), d the
 interval of its computed shift l'_j - m') and the fused backward's (P'_j's
 ends, exp(l_j - lse_g -+ R'_j) in the closed form above and exp of the
 program's interval of l'_j - lse_g) take an end y of such an interval to
-exp(y) rounded outward. Where the call has Lemma D's tables (`table_exp`,
+exp(y) rounded outward. Where the call has Lemma Dt's tables (`table_exp`,
 `csrc/attention_tol.c`), the logits are sigma times exact scores (no float
 mask, no input an earlier result, no flush) and sigma is not 0, each end is
 
@@ -1023,7 +1023,7 @@ mask, no input an earlier result, no flush) and sigma is not 0, each end is
 an identity for any exact c: delta_j = -|sigma| D_j 2**u is key j's exact logit
 shift from the top key's (D_j its score's distance from the top key's at the
 tables' unit), whose exponential the tables enclose in
-[p_j, p_j + h_j] 2**-F as for the closed form's weights (Lemma D); c is 0 for the
+[p_j, p_j + h_j] 2**-F as for the closed form's weights (Lemma Dt); c is 0 for the
 program's weights and, for the given logsumexp, sigma's lower end times the
 top key's score less lse_g, an exact dyadic, whose exponential is taken once
 per row by Lemma X; y - delta_j - c is bounded outward with |sigma|'s ends at

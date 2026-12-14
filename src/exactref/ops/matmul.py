@@ -1,4 +1,4 @@
-"""Matrix product ``C = A @ B``, and matmul algorithms."""
+"""Matrix product ``C = A @ B``, and matmul algorithms (``proofs/matmul.md``)."""
 
 from __future__ import annotations
 

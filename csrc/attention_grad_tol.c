@@ -66,7 +66,7 @@ int att_gtol_build(att_gtol *gr, int *bad, const att_settings *s, const att_call
                   (s->query_block ? ATT_GM_BLOCKED : 0) | (s->has_mma ? ATT_GM_MMA : 0);
     if (closed && (rc = att_tol_build(&gr->t, &applicable, bad, s, normal))) return rc;
     gr->closed = closed && applicable;
-    /* Lemma D's tables hold the weights to 2**-ATT_F absolutely: where the probabilities' format has values below
+    /* Lemma Dt's tables hold the weights to 2**-ATT_F absolutely: where the probabilities' format has values below
        2**-(ATT_F - 16), the closed form takes each weight from Lemma X instead, to its relative precision */
     gr->tables = s->r[ATT_SR_PROBS].active && s->r[ATT_SR_PROBS].f.emin - (int64_t)s->r[ATT_SR_PROBS].f.man_bits >= -(ATT_F - 16);
     if (gr->closed && (rc = att_tol_prepare(&gr->t, a, &s->a[ATT_SC_SCORES].f, w))) return rc;
@@ -238,7 +238,7 @@ static int closed_given(ivl *P, int *ok, const att_soft *sf, const att_tol *t, c
                         const att_call *a, const w128 *scores) {
     int64_t p = t->p;
     int exp2 = t->methods & ATT_T_EXP2, rc = 0, fail = 0;
-    /* exp's ends from Lemma D's tables (table_exp) where the logits are sigma times exact scores */
+    /* exp's ends from Lemma Dt's tables (table_exp) where the logits are sigma times exact scores */
     int tabled = a->tables && !a->mask_float && !a->uncertain && !t->flush && a->sign && n;
     *ok = 0;
     ivl xg, d, R, ec;
@@ -537,7 +537,7 @@ int att_gtol_row(att_gtol_out *o, att_row *w, const att_gtol_call *c, size_t qr,
                 l2e.hi = gr->g.log2e_hi;
                 if ((rc = ivl_mul(&y, &y, &l2e, wp)) || (rc = lean_ivl(&y, &gr->g.lean[ATT_P_EXP2_LSE], wp, &unb))) goto done;
             }
-            /* exp's ends from Lemma D's tables (table_exp) where att_prog_softmax kept the exact scores */
+            /* exp's ends from Lemma Dt's tables (table_exp) where att_prog_softmax kept the exact scores */
             int tabled = a->tables && !a->mask_float && !a->uncertain && !gr->g.flush && a->sign;
             w128 topv = tabled ? table_top(w->scores, n, a->sign) : w128_zero();
             dyad sl, sh, c;
@@ -809,7 +809,7 @@ done:
 }
 
 /* ---------------------------------------------------------------- the gradient sums
-   (The tolerance, step 12; kernels.md, Lemma J): per element the terms w x, w in [lo, hi] (P' or dS', integers at their
+   (The tolerance, step 12; kernels.md, Lemma Kj): per element the terms w x, w in [lo, hi] (P' or dS', integers at their
    format's least value 2**up or 2**ud) and x exact (the output gradient's, Q's or K's value, an integer at its operand's
    finest set bit 2**ux), in the model's order. Normal: twice the midpoints' products with every node exact (index
    order, lanes 2 and 4), the radius sum R; any order: the ends' products' sums, the magnitudes and the count of terms
@@ -870,7 +870,7 @@ void operand_extent(int64_t *top, int64_t *low, int *any, const operand *x) {
 }
 
 /* The call's exact factors (the output gradient's, Q's and K's values) and their radii as earlier results as integers at
-   their finest set bit, and their words; the units and words of P' and dS' ends, and of each gradient's sums (kernels.md, Lemma J's
+   their finest set bit, and their words; the units and words of P' and dS' ends, and of each gradient's sums (kernels.md, Lemma Kj's
    bounds: P' below 4, dS' below 32 Ev max|g| max|v| (times |scale| with scale_ds), the factors' |x| + r, the gradients'
    term counts nq and nkv), and the most bits an end may take for those sums (plim, dlim). c->gr, c->a, the operands, their
    radii and c->Ev are set. */
@@ -940,7 +940,7 @@ int att_gtol_call_prepare(att_gtol_call *c) {
         if (dbits < c->dmin) dbits = c->dmin;
         c->wd = mw_words(dbits);
     }
-    /* each gradient's words (kernels.md, Lemma J): its ends' bits and its exact factors', 2 ceil(log2 n) + 6, and a sign bit */
+    /* each gradient's words (kernels.md, Lemma Kj): its ends' bits and its exact factors', 2 ceil(log2 n) + 6, and a sign bit */
     int64_t ends[3] = {pbits, dbits, dbits}, counts[3] = {gr->nkv, gr->nkv, gr->nq};
     int na[3] = {c->wp, c->wd, c->wd};
     int64_t room[3]; /* the most bits an end may take for each gradient's sums to fit four words */
@@ -1061,7 +1061,7 @@ int att_gtol_group_start(att_gtol_group *g, const att_gtol_call *c, size_t kr0, 
 
 /* Rows r0 to r1 of the group's tile (their info in g->rinfo, T of them): P' and dS' as integers at their units, and the
    rows' flags; *closed the rows whose P' the closed form gave. A row whose ends take more bits than the call's sums are
-   sized for (plim, dlim) records the bits they need in g->need (the call is then made again with them, kernels.md, Lemma J). */
+   sized for (plim, dlim) records the bits they need in g->need (the call is then made again with them, kernels.md, Lemma Kj). */
 int att_gtol_tile_rows(size_t *closed, att_gtol_group *g, const att_gtol_call *c, size_t r0, size_t r1) {
     size_t S = c->a.S;
     int wp = c->wp, wd = c->wd, rc = 0;

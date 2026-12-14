@@ -2066,6 +2066,39 @@ static PyObject *py_is_permutation(PyObject *self, PyObject *args) {
     return PyBool_FromLong(ok);
 }
 
+/* inverse_positions(positions): the inverse of a permutation of int64 positions (native byte order): bytes, the slot of
+   each position; a list that is not a permutation raises ValueError. */
+static PyObject *py_inverse_positions(PyObject *self, PyObject *args) {
+    PyObject *positions;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "S", &positions)) return NULL;
+    const unsigned char *p;
+    Py_ssize_t plen;
+    if (data_load(positions, &p, &plen)) return NULL;
+    Py_ssize_t n = plen / 8;
+    unsigned char *out = PyMem_Malloc((size_t)plen + 1), *seen = PyMem_Calloc((size_t)n + 1, 1);
+    if (!out || !seen) {
+        PyMem_Free(out);
+        PyMem_Free(seen);
+        return PyErr_NoMemory();
+    }
+    int ok = plen % 8 == 0;
+    for (Py_ssize_t j = 0; j < n && ok; j++) {
+        int64_t q, slot = (int64_t)j;
+        memcpy(&q, p + 8 * j, 8);
+        ok = q >= 0 && q < (int64_t)n && !seen[(size_t)q];
+        if (ok) {
+            seen[(size_t)q] = 1;
+            memcpy(out + 8 * q, &slot, 8);
+        }
+    }
+    PyMem_Free(seen);
+    PyObject *obj = ok ? PyBytes_FromStringAndSize((const char *)out, plen) : NULL;
+    PyMem_Free(out);
+    if (!ok) PyErr_SetString(PyExc_ValueError, "inverse_positions: not a permutation");
+    return obj;
+}
+
 /* start + sum(i[a] * strides[a]) for each index i of sizes, row-major, as int64 values (native byte order): bytes. */
 static PyObject *py_strided_positions(PyObject *self, PyObject *args) {
     PyObject *sizes, *strides;
@@ -3669,6 +3702,1770 @@ static PyObject *py_matrix_exp_reference_result(PyObject *self, PyObject *args) 
         memcpy(md + s * ENTRY_WIDTH, x->entries[s].mid, ENTRY_WIDTH);
     }
     return Py_BuildValue("(NNNN)", enc, flags, mids, status);
+}
+
+#define TREF_CAPSULE "exactref.tref"
+
+static void tref_destroy(PyObject *capsule) {
+    tref *x = PyCapsule_GetPointer(capsule, TREF_CAPSULE);
+    if (x) {
+        tref_free(x);
+        free(x);
+    }
+}
+
+/* triangular_reference(t, t_big, b, b_big, layout, count, n, k, parts, unit, out_layout, rounding, overflow): solve_triangular's
+   reference for count lower-triangular systems T x = b (T count x n x n, B count x n x k, row-major, a complex element's parts
+   in turn), as a capsule run in phases: triangular_reference_next gives a phase's tile count, triangular_reference_tile
+   runs one */
+static PyObject *py_triangular_reference(PyObject *self, PyObject *args) {
+    PyObject *t_data, *b_data, *layout, *out_layout;
+    int t_big, b_big, parts, unit, rnd, ovf;
+    Py_ssize_t count, n, k;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "SpSpOnnnipOii", &t_data, &t_big, &b_data, &b_big, &layout, &count, &n, &k, &parts, &unit, &out_layout, &rnd, &ovf))
+        return NULL;
+    partfmt f, out;
+    bigint nan[2], onan[2];
+    big_init(&nan[0]);
+    big_init(&nan[1]);
+    big_init(&onan[0]);
+    big_init(&onan[1]);
+    const unsigned char *ts, *bs;
+    Py_ssize_t tlen, blen;
+    PyObject *obj = NULL;
+    tref *x = calloc(1, sizeof *x);
+    if (!x) {
+        PyErr_NoMemory();
+        goto done;
+    }
+    if (partfmt_load(layout, &f, nan) || partfmt_load(out_layout, &out, onan) || data_load(t_data, &ts, &tlen) || data_load(b_data, &bs, &blen)) goto done;
+    if ((parts != 1 && parts != 2) || count < 0 || n < 0 || k < 0 || (size_t)tlen < (size_t)(count * n * n * parts) * part_size(&f) ||
+        (size_t)blen < (size_t)(count * n * k * parts) * part_size(&f)) {
+        PyErr_SetString(PyExc_ValueError, "triangular_reference: the data");
+        goto done;
+    }
+    int rc = tref_init(x, (size_t)count, (size_t)n, (size_t)k, parts, unit, &f, &out, rnd, ovf, ts, t_big, bs, b_big);
+    if (rc) {
+        free(x);
+        x = NULL;
+        error(rc);
+        goto done;
+    }
+    if ((obj = PyCapsule_New(x, TREF_CAPSULE, tref_destroy))) x = NULL;
+done:
+    if (x) {
+        tref_free(x);
+        free(x);
+    }
+    big_free(&nan[0]);
+    big_free(&nan[1]);
+    big_free(&onan[0]);
+    big_free(&onan[1]);
+    return obj;
+}
+
+/* triangular_reference_next(reference): the next phase's tile count, 0 when done */
+static PyObject *py_triangular_reference_next(PyObject *self, PyObject *args) {
+    PyObject *capsule;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "O", &capsule)) return NULL;
+    tref *x = PyCapsule_GetPointer(capsule, TREF_CAPSULE);
+    if (!x) return NULL;
+    return PyLong_FromSize_t(tref_next(x));
+}
+
+/* triangular_reference_tile(reference, t): tile t of the current phase */
+static PyObject *py_triangular_reference_tile(PyObject *self, PyObject *args) {
+    PyObject *capsule;
+    Py_ssize_t t;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "On", &capsule, &t)) return NULL;
+    tref *x = PyCapsule_GetPointer(capsule, TREF_CAPSULE);
+    if (!x) return NULL;
+    if (t < 0 || (size_t)t >= x->listn) {
+        PyErr_SetString(PyExc_IndexError, "triangular_reference_tile: no such tile");
+        return NULL;
+    }
+    int rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = tref_tile(x, (size_t)t);
+    Py_END_ALLOW_THREADS
+    if (rc) return error(rc);
+    return Py_NewRef(Py_None);
+}
+
+/* triangular_reference_result(reference): (encodings, entry flags, entry midpoints) as bytes, count x n x k x parts */
+static PyObject *py_triangular_reference_result(PyObject *self, PyObject *args) {
+    PyObject *capsule;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "O", &capsule)) return NULL;
+    tref *x = PyCapsule_GetPointer(capsule, TREF_CAPSULE);
+    if (!x) return NULL;
+    size_t slots = x->count * x->n * x->k * (size_t)x->parts;
+    PyObject *enc = PyBytes_FromStringAndSize((const char *)x->enc, (Py_ssize_t)(slots * x->size));
+    PyObject *flags = enc ? PyBytes_FromStringAndSize(NULL, (Py_ssize_t)slots) : NULL;
+    PyObject *mids = flags ? PyBytes_FromStringAndSize(NULL, (Py_ssize_t)(slots * ENTRY_WIDTH)) : NULL;
+    if (!mids) {
+        Py_XDECREF(enc);
+        Py_XDECREF(flags);
+        return NULL;
+    }
+    unsigned char *fl = (unsigned char *)PyBytes_AsString(flags), *md = (unsigned char *)PyBytes_AsString(mids);
+    for (size_t s = 0; s < slots; s++) {
+        fl[s] = x->entries[s].flag;
+        memcpy(md + s * ENTRY_WIDTH, x->entries[s].mid, ENTRY_WIDTH);
+    }
+    return Py_BuildValue("(NNN)", enc, flags, mids);
+}
+
+/* the bytes of an optional argument: None gives NULL */
+static int maybe_data(PyObject *obj, const unsigned char **data, Py_ssize_t *len) {
+    if (obj == Py_None) {
+        *data = NULL;
+        *len = 0;
+        return 0;
+    }
+    return data_load(obj, data, len);
+}
+
+#define TCHECK_CAPSULE "exactref.tcheck"
+
+static void tcheck_destroy(PyObject *capsule) {
+    tcheck *x = PyCapsule_GetPointer(capsule, TCHECK_CAPSULE);
+    if (x) {
+        tcheck_free(x);
+        free(x);
+    }
+}
+
+/* triangular_check(t, t_big, b, b_big, x, x_big, layout, out_layout, compute_layout, count, n, k, parts, unit, flush, standard):
+   the residual check of an output x of count lower systems (proofs/solve_triangular.md, The check), as a capsule whose
+   tiles (count * k columns) triangular_check_tile runs */
+static PyObject *py_triangular_check(PyObject *self, PyObject *args) {
+    PyObject *t_data, *b_data, *x_data, *layout, *out_layout, *c_layout, *f64_layout, *rt_data, *rb_data;
+    int t_big, b_big, x_big, parts, unit, flush, standard, rt_big, rb_big;
+    Py_ssize_t count, n, k;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "SpSpSpOOOnnnippiOOpOp", &t_data, &t_big, &b_data, &b_big, &x_data, &x_big, &layout, &out_layout, &c_layout, &count, &n,
+                          &k, &parts, &unit, &flush, &standard, &f64_layout, &rt_data, &rt_big, &rb_data, &rb_big))
+        return NULL;
+    partfmt f, out, cf, f64;
+    bigint nan[2], onan[2], cnan[2], fnan[2];
+    for (int i = 0; i < 2; i++) {
+        big_init(&nan[i]);
+        big_init(&onan[i]);
+        big_init(&cnan[i]);
+        big_init(&fnan[i]);
+    }
+    const unsigned char *ts, *bs, *xs, *rts, *rbs;
+    Py_ssize_t tlen, blen, xlen, rtlen, rblen;
+    PyObject *obj = NULL;
+    tcheck *x = calloc(1, sizeof *x);
+    if (!x) {
+        PyErr_NoMemory();
+        goto done;
+    }
+    if (partfmt_load(layout, &f, nan) || partfmt_load(out_layout, &out, onan) || partfmt_load(c_layout, &cf, cnan) || partfmt_load(f64_layout, &f64, fnan) ||
+        data_load(t_data, &ts, &tlen) || data_load(b_data, &bs, &blen) || data_load(x_data, &xs, &xlen) || maybe_data(rt_data, &rts, &rtlen) ||
+        maybe_data(rb_data, &rbs, &rblen))
+        goto done;
+    if ((parts != 1 && parts != 2) || count < 0 || n < 0 || k < 0 || (size_t)tlen < (size_t)(count * n * n * parts) * part_size(&f) ||
+        (size_t)blen < (size_t)(count * n * k * parts) * part_size(&f) || (size_t)xlen < (size_t)(count * n * k * parts) * part_size(&out) || cf.is_int) {
+        PyErr_SetString(PyExc_ValueError, "triangular_check: the data");
+        goto done;
+    }
+    int rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = tcheck_init(x, (size_t)count, (size_t)n, (size_t)k, parts, unit, &f, &out, &cf.f, flush, standard, ts, t_big, bs, b_big, xs, x_big, &f64, rts,
+                     rt_big, rbs, rb_big);
+    Py_END_ALLOW_THREADS
+    if (rc) {
+        free(x);
+        x = NULL;
+        error(rc);
+        goto done;
+    }
+    if ((obj = PyCapsule_New(x, TCHECK_CAPSULE, tcheck_destroy))) x = NULL;
+done:
+    if (x) {
+        tcheck_free(x);
+        free(x);
+    }
+    for (int i = 0; i < 2; i++) {
+        big_free(&nan[i]);
+        big_free(&onan[i]);
+        big_free(&cnan[i]);
+        big_free(&fnan[i]);
+    }
+    return obj;
+}
+
+/* triangular_check_tile(check, t): column t */
+static PyObject *py_triangular_check_tile(PyObject *self, PyObject *args) {
+    PyObject *capsule;
+    Py_ssize_t t;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "On", &capsule, &t)) return NULL;
+    tcheck *x = PyCapsule_GetPointer(capsule, TCHECK_CAPSULE);
+    if (!x) return NULL;
+    if (t < 0 || (size_t)t >= x->count * x->k) {
+        PyErr_SetString(PyExc_IndexError, "triangular_check_tile: no such tile");
+        return NULL;
+    }
+    int rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = tcheck_tile(x, (size_t)t);
+    Py_END_ALLOW_THREADS
+    if (rc) return error(rc);
+    return Py_NewRef(Py_None);
+}
+
+/* triangular_check_result(check): a STEP_ status byte per element, count x n x k */
+static PyObject *py_triangular_check_result(PyObject *self, PyObject *args) {
+    PyObject *capsule;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "O", &capsule)) return NULL;
+    tcheck *x = PyCapsule_GetPointer(capsule, TCHECK_CAPSULE);
+    if (!x) return NULL;
+    return PyBytes_FromStringAndSize((const char *)x->status, (Py_ssize_t)(x->count * x->n * x->k));
+}
+
+#define TTOL_CAPSULE "exactref.ttol"
+
+static void ttol_destroy(PyObject *capsule) {
+    ttol *x = PyCapsule_GetPointer(capsule, TTOL_CAPSULE);
+    if (x) {
+        ttol_free(x);
+        free(x);
+    }
+}
+
+/* triangular_bounds(t, t_big, b, b_big, ref, ref_big, rt, rt_big, rb, rb_big, layout, out_layout, f64_layout, compute_layout,
+   count, n, k, parts, unit, flush, rounding, overflow): solve_triangular's forward bound (Lemma Fb) for count lower systems
+   with the reference's encodings ref and the inputs' radii (float64 parts, or None), as a capsule of column tiles */
+static PyObject *py_triangular_bounds(PyObject *self, PyObject *args) {
+    PyObject *t_data, *b_data, *r_data, *rt_data, *rb_data, *layout, *out_layout, *f64_layout, *c_layout;
+    int t_big, b_big, r_big, rt_big, rb_big, parts, unit, flush, rnd, ovf;
+    Py_ssize_t count, n, k;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "SpSpSpOpOpOOOOnnnippii", &t_data, &t_big, &b_data, &b_big, &r_data, &r_big, &rt_data, &rt_big, &rb_data, &rb_big,
+                          &layout, &out_layout, &f64_layout, &c_layout, &count, &n, &k, &parts, &unit, &flush, &rnd, &ovf))
+        return NULL;
+    partfmt f, out, f64, cf;
+    bigint nan[2], onan[2], fnan[2], cnan[2];
+    for (int i = 0; i < 2; i++) {
+        big_init(&nan[i]);
+        big_init(&onan[i]);
+        big_init(&fnan[i]);
+        big_init(&cnan[i]);
+    }
+    const unsigned char *ts, *bs, *rs, *rts, *rbs;
+    Py_ssize_t tlen, blen, rlen, rtlen, rblen;
+    PyObject *obj = NULL;
+    ttol *x = calloc(1, sizeof *x);
+    if (!x) {
+        PyErr_NoMemory();
+        goto done;
+    }
+    if (partfmt_load(layout, &f, nan) || partfmt_load(out_layout, &out, onan) || partfmt_load(f64_layout, &f64, fnan) || partfmt_load(c_layout, &cf, cnan) ||
+        data_load(t_data, &ts, &tlen) || data_load(b_data, &bs, &blen) || data_load(r_data, &rs, &rlen) || maybe_data(rt_data, &rts, &rtlen) ||
+        maybe_data(rb_data, &rbs, &rblen))
+        goto done;
+    size_t tn = (size_t)(count * n * n * parts), bn = (size_t)(count * n * k * parts);
+    if ((parts != 1 && parts != 2) || count < 0 || n < 0 || k < 0 || (size_t)tlen < tn * part_size(&f) || (size_t)blen < bn * part_size(&f) ||
+        (size_t)rlen < bn * part_size(&out) || (rts && (size_t)rtlen < tn * part_size(&f64)) || (rbs && (size_t)rblen < bn * part_size(&f64)) || cf.is_int) {
+        PyErr_SetString(PyExc_ValueError, "triangular_bounds: the data");
+        goto done;
+    }
+    int rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = ttol_init(x, (size_t)count, (size_t)n, (size_t)k, parts, unit, &f, &out, &f64, &cf.f, flush, rnd, ovf, ts, t_big, bs, b_big, rs, r_big, rts, rt_big,
+                   rbs, rb_big);
+    Py_END_ALLOW_THREADS
+    if (rc) {
+        free(x);
+        x = NULL;
+        error(rc);
+        goto done;
+    }
+    if ((obj = PyCapsule_New(x, TTOL_CAPSULE, ttol_destroy))) x = NULL;
+done:
+    if (x) {
+        ttol_free(x);
+        free(x);
+    }
+    for (int i = 0; i < 2; i++) {
+        big_free(&nan[i]);
+        big_free(&onan[i]);
+        big_free(&fnan[i]);
+        big_free(&cnan[i]);
+    }
+    return obj;
+}
+
+static PyObject *py_triangular_bounds_tile(PyObject *self, PyObject *args) {
+    PyObject *capsule;
+    Py_ssize_t t;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "On", &capsule, &t)) return NULL;
+    ttol *x = PyCapsule_GetPointer(capsule, TTOL_CAPSULE);
+    if (!x) return NULL;
+    if (t < 0 || (size_t)t >= x->count * x->k) {
+        PyErr_SetString(PyExc_IndexError, "triangular_bounds_tile: no such tile");
+        return NULL;
+    }
+    int rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = ttol_tile(x, (size_t)t);
+    Py_END_ALLOW_THREADS
+    if (rc) return error(rc);
+    return Py_NewRef(Py_None);
+}
+
+/* triangular_bounds_matrix(bounds, m): matrix m's Z (ttol_matrix) */
+static PyObject *py_triangular_bounds_matrix(PyObject *self, PyObject *args) {
+    PyObject *capsule;
+    Py_ssize_t m;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "On", &capsule, &m)) return NULL;
+    ttol *x = PyCapsule_GetPointer(capsule, TTOL_CAPSULE);
+    if (!x) return NULL;
+    if (m < 0 || (size_t)m >= x->count) {
+        PyErr_SetString(PyExc_IndexError, "triangular_bounds_matrix: no such matrix");
+        return NULL;
+    }
+    int rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = ttol_matrix(x, (size_t)m);
+    Py_END_ALLOW_THREADS
+    if (rc) return error(rc);
+    return Py_NewRef(Py_None);
+}
+
+/* triangular_bounds_set_z(bounds, m, z[, rev]): matrix m's Z from the reference (triangular_reference_z's bytes), or
+   with rev the forward bound's Z of T given to the reversed adjoint system */
+static PyObject *py_triangular_bounds_set_z(PyObject *self, PyObject *args) {
+    PyObject *capsule, *z;
+    Py_ssize_t m;
+    int rev = 0;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "OnS|p", &capsule, &m, &z, &rev)) return NULL;
+    ttol *x = PyCapsule_GetPointer(capsule, TTOL_CAPSULE);
+    if (!x) return NULL;
+    const unsigned char *zs;
+    Py_ssize_t zlen;
+    if (data_load(z, &zs, &zlen)) return NULL;
+    if (m < 0 || (size_t)m >= x->count || (size_t)zlen != x->n * x->n * sizeof(ub)) {
+        PyErr_SetString(PyExc_ValueError, "triangular_bounds_set_z: the matrix or its Z");
+        return NULL;
+    }
+    int rc = ttol_set_z(x, (size_t)m, zs, rev);
+    if (rc) return error(rc);
+    return Py_NewRef(Py_None);
+}
+
+/* triangular_bounds_z(bounds, m): matrix m's Z as the forward bound computed it, as bytes, or None */
+static PyObject *py_triangular_bounds_z(PyObject *self, PyObject *args) {
+    PyObject *capsule;
+    Py_ssize_t m;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "On", &capsule, &m)) return NULL;
+    ttol *x = PyCapsule_GetPointer(capsule, TTOL_CAPSULE);
+    if (!x) return NULL;
+    const ub *z = m >= 0 ? ttol_z(x, (size_t)m) : NULL;
+    if (!z) return Py_NewRef(Py_None);
+    return PyBytes_FromStringAndSize((const char *)z, (Py_ssize_t)(x->n * x->n * sizeof(ub)));
+}
+
+/* triangular_bounds_sources(bounds, src) and triangular_reference_sources(reference, src): each copy's holder of its
+   A's Z (int64 bytes, count entries) */
+static PyObject *py_triangular_bounds_sources(PyObject *self, PyObject *args) {
+    PyObject *capsule, *d;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "OS", &capsule, &d)) return NULL;
+    ttol *x = PyCapsule_GetPointer(capsule, TTOL_CAPSULE);
+    if (!x) return NULL;
+    const unsigned char *ds;
+    Py_ssize_t len;
+    if (data_load(d, &ds, &len)) return NULL;
+    if ((size_t)len != x->count * 8) {
+        PyErr_SetString(PyExc_ValueError, "triangular_bounds_sources: the data");
+        return NULL;
+    }
+    int64_t *src = malloc(x->count * 8 + 8);
+    if (!src) return PyErr_NoMemory();
+    memcpy(src, ds, x->count * 8);
+    int rc = ttol_sources(x, src);
+    free(src);
+    if (rc) return error(rc);
+    return Py_NewRef(Py_None);
+}
+
+static PyObject *py_triangular_reference_sources(PyObject *self, PyObject *args) {
+    PyObject *capsule, *d;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "OS", &capsule, &d)) return NULL;
+    tref *x = PyCapsule_GetPointer(capsule, TREF_CAPSULE);
+    if (!x) return NULL;
+    const unsigned char *ds;
+    Py_ssize_t len;
+    if (data_load(d, &ds, &len)) return NULL;
+    if ((size_t)len != x->count * 8) {
+        PyErr_SetString(PyExc_ValueError, "triangular_reference_sources: the data");
+        return NULL;
+    }
+    int64_t *src = malloc(x->count * 8 + 8);
+    if (!src) return PyErr_NoMemory();
+    memcpy(src, ds, x->count * 8);
+    int rc = tref_sources(x, src);
+    free(src);
+    if (rc) return error(rc);
+    return Py_NewRef(Py_None);
+}
+
+/* triangular_reference_z(reference, m): matrix m's Z from the reference's stage 2 as bytes, or None */
+static PyObject *py_triangular_reference_z(PyObject *self, PyObject *args) {
+    PyObject *capsule;
+    Py_ssize_t m;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "On", &capsule, &m)) return NULL;
+    tref *x = PyCapsule_GetPointer(capsule, TREF_CAPSULE);
+    if (!x) return NULL;
+    const ub *z = NULL;
+    if (m >= 0) tref_z(x, (size_t)m, &z);
+    if (!z) return Py_NewRef(Py_None);
+    return PyBytes_FromStringAndSize((const char *)z, (Py_ssize_t)(x->n * x->n * sizeof(ub)));
+}
+
+/* triangular_bounds_result(bounds): (tolerance float64 parts, low, high, flags) as bytes, count x n x k x parts */
+/* defined below: a tuple of bytes objects without Py_BuildValue's "y#" */
+static PyObject *bytes_tuple(int n, const void *const *data, const size_t *lengths, int last);
+
+static PyObject *py_triangular_bounds_result(PyObject *self, PyObject *args) {
+    PyObject *capsule;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "O", &capsule)) return NULL;
+    ttol *x = PyCapsule_GetPointer(capsule, TTOL_CAPSULE);
+    if (!x) return NULL;
+    size_t slots = x->count * x->n * x->k * (size_t)x->parts;
+    const void *const parts_out[] = {x->tol, x->low, x->high, x->flags};
+    const size_t part_lengths[] = {slots * part_size(&x->f64), slots * part_size(&x->out), slots * part_size(&x->out), slots};
+    return bytes_tuple(4, parts_out, part_lengths, -1);
+}
+
+#define TEMU_CAPSULE "exactref.temu"
+
+static void temu_destroy(PyObject *capsule) {
+    temu *x = PyCapsule_GetPointer(capsule, TEMU_CAPSULE);
+    if (x) {
+        temu_free(x);
+        free(x);
+    }
+}
+
+/* triangular_emulate(t, t_big, b, b_big, layout, out_layout, compute_layout, count, n, k, parts, unit, flush, fma, reciprocal,
+   rounding, overflow, [normal]): one substitution sequence emulated (normal(), the named algorithm), as a capsule of column
+   tiles; normal, the normal answer's flush (R3: reads by R1, the last rounding by R2) */
+static PyObject *py_triangular_emulate(PyObject *self, PyObject *args) {
+    PyObject *t_data, *b_data, *layout, *out_layout, *c_layout;
+    int t_big, b_big, parts, unit, flush, fma, reciprocal, rnd, ovf, normal = 0;
+    Py_ssize_t count, n, k;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "SpSpOOOnnnippppii|p", &t_data, &t_big, &b_data, &b_big, &layout, &out_layout, &c_layout, &count, &n, &k, &parts, &unit,
+                          &flush, &fma, &reciprocal, &rnd, &ovf, &normal))
+        return NULL;
+    partfmt f, out, cf;
+    bigint nan[2], onan[2], cnan[2];
+    for (int i = 0; i < 2; i++) {
+        big_init(&nan[i]);
+        big_init(&onan[i]);
+        big_init(&cnan[i]);
+    }
+    const unsigned char *ts, *bs;
+    Py_ssize_t tlen, blen;
+    PyObject *obj = NULL;
+    temu *x = calloc(1, sizeof *x);
+    if (!x) {
+        PyErr_NoMemory();
+        goto done;
+    }
+    if (partfmt_load(layout, &f, nan) || partfmt_load(out_layout, &out, onan) || partfmt_load(c_layout, &cf, cnan) || data_load(t_data, &ts, &tlen) ||
+        data_load(b_data, &bs, &blen))
+        goto done;
+    if ((parts != 1 && parts != 2) || count < 0 || n < 0 || k < 0 || (size_t)tlen < (size_t)(count * n * n * parts) * part_size(&f) ||
+        (size_t)blen < (size_t)(count * n * k * parts) * part_size(&f) || cf.is_int || cf.f.man_bits > 61) {
+        PyErr_SetString(PyExc_ValueError, "triangular_emulate: the data");
+        goto done;
+    }
+    int rc = temu_init(x, (size_t)count, (size_t)n, (size_t)k, parts, unit, &f, &out, &cf.f, flush, fma, reciprocal, rnd, ovf, ts, t_big, bs, b_big);
+    x->normal = normal;
+    if (rc) {
+        free(x);
+        x = NULL;
+        error(rc);
+        goto done;
+    }
+    if ((obj = PyCapsule_New(x, TEMU_CAPSULE, temu_destroy))) x = NULL;
+done:
+    if (x) {
+        temu_free(x);
+        free(x);
+    }
+    for (int i = 0; i < 2; i++) {
+        big_free(&nan[i]);
+        big_free(&onan[i]);
+        big_free(&cnan[i]);
+    }
+    return obj;
+}
+
+static PyObject *py_triangular_emulate_tile(PyObject *self, PyObject *args) {
+    PyObject *capsule;
+    Py_ssize_t t;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "On", &capsule, &t)) return NULL;
+    temu *x = PyCapsule_GetPointer(capsule, TEMU_CAPSULE);
+    if (!x) return NULL;
+    if (t < 0 || (size_t)t >= x->count * x->k) {
+        PyErr_SetString(PyExc_IndexError, "triangular_emulate_tile: no such tile");
+        return NULL;
+    }
+    int rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = temu_tile(x, (size_t)t);
+    Py_END_ALLOW_THREADS
+    if (rc) return error(rc);
+    return Py_NewRef(Py_None);
+}
+
+static PyObject *py_triangular_emulate_result(PyObject *self, PyObject *args) {
+    PyObject *capsule;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "O", &capsule)) return NULL;
+    temu *x = PyCapsule_GetPointer(capsule, TEMU_CAPSULE);
+    if (!x) return NULL;
+    return PyBytes_FromStringAndSize((const char *)x->enc, (Py_ssize_t)(x->count * x->n * x->k * (size_t)x->parts * x->size));
+}
+
+#define TBACK_CAPSULE "exactref.tback"
+
+static void tback_destroy(PyObject *capsule) {
+    tback *x = PyCapsule_GetPointer(capsule, TBACK_CAPSULE);
+    if (x) {
+        tback_free(x);
+        free(x);
+    }
+}
+
+/* triangular_backward_reference(t, t_big, b, b_big, g, g_big, layout, out_layout, count, n, k, parts, unit, rounding, overflow):
+   the backward's reference for count lower systems, as a capsule of batch tiles */
+static PyObject *py_triangular_backward_reference(PyObject *self, PyObject *args) {
+    PyObject *t_data, *b_data, *g_data, *layout, *out_layout;
+    int t_big, b_big, g_big, parts, unit, rnd, ovf;
+    Py_ssize_t count, n, k;
+    int keep = 0;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "SpSpSpOOnnnipii|p", &t_data, &t_big, &b_data, &b_big, &g_data, &g_big, &layout, &out_layout, &count, &n, &k, &parts, &unit,
+                          &rnd, &ovf, &keep))
+        return NULL;
+    partfmt f, out;
+    bigint nan[2], onan[2];
+    for (int i = 0; i < 2; i++) {
+        big_init(&nan[i]);
+        big_init(&onan[i]);
+    }
+    const unsigned char *ts, *bs, *gs;
+    Py_ssize_t tlen, blen, glen;
+    PyObject *obj = NULL;
+    tback *x = calloc(1, sizeof *x);
+    if (!x) {
+        PyErr_NoMemory();
+        goto done;
+    }
+    if (partfmt_load(layout, &f, nan) || partfmt_load(out_layout, &out, onan) || data_load(t_data, &ts, &tlen) || data_load(b_data, &bs, &blen) ||
+        data_load(g_data, &gs, &glen))
+        goto done;
+    size_t bn = (size_t)(count * n * k * parts) * part_size(&f);
+    if ((parts != 1 && parts != 2) || count < 0 || n < 0 || k < 0 || (size_t)tlen < (size_t)(count * n * n * parts) * part_size(&f) || (size_t)blen < bn ||
+        (size_t)glen < bn) {
+        PyErr_SetString(PyExc_ValueError, "triangular_backward_reference: the data");
+        goto done;
+    }
+    int rc = tback_init(x, (size_t)count, (size_t)n, (size_t)k, parts, unit, &f, &out, rnd, ovf, ts, t_big, bs, b_big, gs, g_big, keep);
+    if (rc) {
+        free(x);
+        x = NULL;
+        error(rc);
+        goto done;
+    }
+    if ((obj = PyCapsule_New(x, TBACK_CAPSULE, tback_destroy))) x = NULL;
+done:
+    if (x) {
+        tback_free(x);
+        free(x);
+    }
+    for (int i = 0; i < 2; i++) {
+        big_free(&nan[i]);
+        big_free(&onan[i]);
+    }
+    return obj;
+}
+
+static PyObject *py_triangular_backward_reference_tile(PyObject *self, PyObject *args) {
+    PyObject *capsule;
+    Py_ssize_t t;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "On", &capsule, &t)) return NULL;
+    tback *x = PyCapsule_GetPointer(capsule, TBACK_CAPSULE);
+    if (!x) return NULL;
+    if (t < 0 || (size_t)t >= x->count) {
+        PyErr_SetString(PyExc_IndexError, "triangular_backward_reference_tile: no such tile");
+        return NULL;
+    }
+    int rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = tback_tile(x, (size_t)t);
+    Py_END_ALLOW_THREADS
+    if (rc) return error(rc);
+    return Py_NewRef(Py_None);
+}
+
+/* triangular_backward_reference_result(reference): (grad_B encodings, flags, midpoints, grad_A encodings, flags, midpoints) */
+static PyObject *py_triangular_backward_reference_result(PyObject *self, PyObject *args) {
+    PyObject *capsule;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "O", &capsule)) return NULL;
+    tback *x = PyCapsule_GetPointer(capsule, TBACK_CAPSULE);
+    if (!x) return NULL;
+    size_t sb = x->count * x->n * x->k * (size_t)x->parts, sa = x->count * x->n * x->n * (size_t)x->parts;
+    PyObject *out[6] = {NULL};
+    out[0] = PyBytes_FromStringAndSize((const char *)x->enc_b, (Py_ssize_t)(sb * x->size));
+    out[1] = PyBytes_FromStringAndSize(NULL, (Py_ssize_t)sb);
+    out[2] = PyBytes_FromStringAndSize(NULL, (Py_ssize_t)(sb * ENTRY_WIDTH));
+    out[3] = PyBytes_FromStringAndSize((const char *)x->enc_a, (Py_ssize_t)(sa * x->size));
+    out[4] = PyBytes_FromStringAndSize(NULL, (Py_ssize_t)sa);
+    out[5] = PyBytes_FromStringAndSize(NULL, (Py_ssize_t)(sa * ENTRY_WIDTH));
+    for (int i = 0; i < 6; i++)
+        if (!out[i]) {
+            for (int j = 0; j < 6; j++) Py_XDECREF(out[j]);
+            return NULL;
+        }
+    unsigned char *fb = (unsigned char *)PyBytes_AsString(out[1]), *mb = (unsigned char *)PyBytes_AsString(out[2]);
+    unsigned char *fa = (unsigned char *)PyBytes_AsString(out[4]), *ma = (unsigned char *)PyBytes_AsString(out[5]);
+    for (size_t s = 0; s < sb; s++) {
+        fb[s] = x->ent_b[s].flag;
+        memcpy(mb + s * ENTRY_WIDTH, x->ent_b[s].mid, ENTRY_WIDTH);
+    }
+    for (size_t s = 0; s < sa; s++) {
+        fa[s] = x->ent_a[s].flag;
+        memcpy(ma + s * ENTRY_WIDTH, x->ent_a[s].mid, ENTRY_WIDTH);
+    }
+    return Py_BuildValue("(NNNNNN)", out[0], out[1], out[2], out[3], out[4], out[5]);
+}
+
+#define PCHECK_CAPSULE "exactref.pcheck"
+
+static void pcheck_destroy(PyObject *capsule) {
+    pcheck *x = PyCapsule_GetPointer(capsule, PCHECK_CAPSULE);
+    if (x) {
+        pcheck_free(x);
+        free(x);
+    }
+}
+
+/* triangular_grad_a_check(y, y_big, x, x_big, a, a_big, out_layout, compute_layout, count, n, k, parts, unit, flush, standard[, group]):
+   grad_A's product check on the implementation's own grad_B (y) and saved X (x), as a capsule of row tiles (count * n);
+   group is the columns of one broadcast copy (k by default) */
+static PyObject *py_triangular_grad_a_check(PyObject *self, PyObject *args) {
+    PyObject *y_data, *x_data, *a_data, *out_layout, *c_layout;
+    int y_big, x_big, a_big, parts, unit, flush, standard;
+    Py_ssize_t count, n, k, group = 0;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "SpSpSpOOnnnippi|n", &y_data, &y_big, &x_data, &x_big, &a_data, &a_big, &out_layout, &c_layout, &count, &n, &k, &parts, &unit,
+                          &flush, &standard, &group))
+        return NULL;
+    partfmt out, cf;
+    bigint onan[2], cnan[2];
+    for (int i = 0; i < 2; i++) {
+        big_init(&onan[i]);
+        big_init(&cnan[i]);
+    }
+    const unsigned char *ys, *xs, *as;
+    Py_ssize_t ylen, xlen, alen;
+    PyObject *obj = NULL;
+    pcheck *x = calloc(1, sizeof *x);
+    if (!x) {
+        PyErr_NoMemory();
+        goto done;
+    }
+    if (partfmt_load(out_layout, &out, onan) || partfmt_load(c_layout, &cf, cnan) || data_load(y_data, &ys, &ylen) || data_load(x_data, &xs, &xlen) ||
+        data_load(a_data, &as, &alen))
+        goto done;
+    size_t bn = (size_t)(count * n * k * parts) * part_size(&out);
+    if ((parts != 1 && parts != 2) || count < 0 || n < 0 || k < 0 || (size_t)ylen < bn || (size_t)xlen < bn ||
+        (size_t)alen < (size_t)(count * n * n * parts) * part_size(&out) || cf.is_int || group < 0 || (group && k % group)) {
+        PyErr_SetString(PyExc_ValueError, "triangular_grad_a_check: the data");
+        goto done;
+    }
+    int rc = pcheck_init(x, (size_t)count, (size_t)n, (size_t)k, (size_t)group, parts, unit, &out, &cf.f, flush, standard, ys, y_big, xs, x_big, as, a_big);
+    if (rc) {
+        free(x);
+        x = NULL;
+        error(rc);
+        goto done;
+    }
+    if ((obj = PyCapsule_New(x, PCHECK_CAPSULE, pcheck_destroy))) x = NULL;
+done:
+    if (x) {
+        pcheck_free(x);
+        free(x);
+    }
+    for (int i = 0; i < 2; i++) {
+        big_free(&onan[i]);
+        big_free(&cnan[i]);
+    }
+    return obj;
+}
+
+static PyObject *py_triangular_grad_a_check_tile(PyObject *self, PyObject *args) {
+    PyObject *capsule;
+    Py_ssize_t t;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "On", &capsule, &t)) return NULL;
+    pcheck *x = PyCapsule_GetPointer(capsule, PCHECK_CAPSULE);
+    if (!x) return NULL;
+    if (t < 0 || (size_t)t >= x->count * x->n) {
+        PyErr_SetString(PyExc_IndexError, "triangular_grad_a_check_tile: no such tile");
+        return NULL;
+    }
+    int rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = pcheck_tile(x, (size_t)t);
+    Py_END_ALLOW_THREADS
+    if (rc) return error(rc);
+    return Py_NewRef(Py_None);
+}
+
+static PyObject *py_triangular_grad_a_check_result(PyObject *self, PyObject *args) {
+    PyObject *capsule;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "O", &capsule)) return NULL;
+    pcheck *x = PyCapsule_GetPointer(capsule, PCHECK_CAPSULE);
+    if (!x) return NULL;
+    return PyBytes_FromStringAndSize((const char *)x->status, (Py_ssize_t)(x->count * x->n * x->n));
+}
+
+/* triangular_grad_a_bounds(ry, ry_big, ty, ty_big, rx, rx_big, tx, tx_big, ra, ra_big, out_layout, f64_layout, compute_layout, count,
+   n, k, parts, unit, flush, rounding, overflow[, e0, e1, group]): grad_A's forward bound over elements e0 .. e1 - 1, as
+   (tolerance, low, high, flags) bytes; group is the columns of one broadcast copy (k by default) */
+static PyObject *py_triangular_grad_a_bounds(PyObject *self, PyObject *args) {
+    PyObject *ry, *ty, *rx, *tx, *ra, *out_layout, *f64_layout, *c_layout;
+    int ry_big, ty_big, rx_big, tx_big, ra_big, parts, unit, flush, rnd, ovf;
+    Py_ssize_t count, n, k;
+    Py_ssize_t e0 = 0, e1 = -1, group = 0;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "SpSpSpSpSpOOOnnnippii|nnn", &ry, &ry_big, &ty, &ty_big, &rx, &rx_big, &tx, &tx_big, &ra, &ra_big, &out_layout, &f64_layout,
+                          &c_layout, &count, &n, &k, &parts, &unit, &flush, &rnd, &ovf, &e0, &e1, &group))
+        return NULL;
+    partfmt out, f64, cf;
+    bigint onan[2], fnan[2], cnan[2];
+    for (int i = 0; i < 2; i++) {
+        big_init(&onan[i]);
+        big_init(&fnan[i]);
+        big_init(&cnan[i]);
+    }
+    PyObject *res = NULL;
+    unsigned char *tol = NULL, *low = NULL, *high = NULL, *flags = NULL;
+    if (partfmt_load(out_layout, &out, onan) || partfmt_load(f64_layout, &f64, fnan) || partfmt_load(c_layout, &cf, cnan)) goto done;
+    if (e1 < 0) e1 = count * n * n;
+    if (e0 < 0 || e0 > e1 || e1 > count * n * n || group < 0 || (group && k % group)) {
+        PyErr_SetString(PyExc_ValueError, "triangular_grad_a_bounds: the element range");
+        return NULL;
+    }
+    size_t slots = (size_t)((e1 - e0) * parts);
+    tol = malloc(slots * part_size(&f64) + 1);
+    low = malloc(slots * part_size(&out) + 1);
+    high = malloc(slots * part_size(&out) + 1);
+    flags = malloc(slots + 1);
+    if (!tol || !low || !high || !flags) {
+        PyErr_NoMemory();
+        goto done;
+    }
+    const unsigned char *a[5];
+    Py_ssize_t len[5];
+    PyObject *objs[5] = {ry, ty, rx, tx, ra};
+    for (int i = 0; i < 5; i++)
+        if (data_load(objs[i], &a[i], &len[i])) goto done;
+    int rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = ptol_run(tol, low, high, flags, (size_t)count, (size_t)n, (size_t)k, (size_t)group, parts, unit, &out, &f64, &cf.f, flush, rnd, ovf, a[0], ry_big, a[1], ty_big,
+                  a[2], rx_big, a[3], tx_big, a[4], ra_big, (size_t)e0, (size_t)e1);
+    Py_END_ALLOW_THREADS
+    if (rc) {
+        error(rc);
+        goto done;
+    }
+    const void *const parts_out[] = {tol, low, high, flags};
+    const size_t part_lengths[] = {slots * part_size(&f64), slots * part_size(&out), slots * part_size(&out), slots};
+    res = bytes_tuple(4, parts_out, part_lengths, -1);
+done:
+    free(tol);
+    free(low);
+    free(high);
+    free(flags);
+    for (int i = 0; i < 2; i++) {
+        big_free(&onan[i]);
+        big_free(&fnan[i]);
+        big_free(&cnan[i]);
+    }
+    return res;
+}
+
+#define CREF_CAPSULE "exactref.cref"
+
+static void cref_destroy(PyObject *capsule) {
+    cref *x = PyCapsule_GetPointer(capsule, CREF_CAPSULE);
+    if (x) {
+        cref_free(x);
+        free(x);
+    }
+}
+
+/* cholesky_reference(a, a_big, layout, out_layout, count, n, parts, rounding, overflow[, upper]): cholesky's reference for
+   count n x n matrices (lower triangles read; with upper, A's upper ones conjugated), as a capsule of batch tiles */
+static PyObject *py_cholesky_reference(PyObject *self, PyObject *args) {
+    PyObject *a_data, *layout, *out_layout;
+    int a_big, parts, rnd, ovf, upper = 0;
+    Py_ssize_t count, n;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "SpOOnniii|p", &a_data, &a_big, &layout, &out_layout, &count, &n, &parts, &rnd, &ovf, &upper)) return NULL;
+    partfmt f, out;
+    bigint nan[2], onan[2];
+    for (int i = 0; i < 2; i++) {
+        big_init(&nan[i]);
+        big_init(&onan[i]);
+    }
+    const unsigned char *as;
+    Py_ssize_t alen;
+    PyObject *obj = NULL;
+    cref *x = calloc(1, sizeof *x);
+    if (!x) {
+        PyErr_NoMemory();
+        goto done;
+    }
+    if (partfmt_load(layout, &f, nan) || partfmt_load(out_layout, &out, onan) || data_load(a_data, &as, &alen)) goto done;
+    if ((parts != 1 && parts != 2) || count < 0 || n < 0 || (size_t)alen < (size_t)(count * n * n * parts) * part_size(&f)) {
+        PyErr_SetString(PyExc_ValueError, "cholesky_reference: the data");
+        goto done;
+    }
+    int rc = cref_init(x, (size_t)count, (size_t)n, parts, &f, &out, rnd, ovf, as, a_big);
+    x->upper = upper;
+    if (rc) {
+        free(x);
+        x = NULL;
+        error(rc);
+        goto done;
+    }
+    if ((obj = PyCapsule_New(x, CREF_CAPSULE, cref_destroy))) x = NULL;
+done:
+    if (x) {
+        cref_free(x);
+        free(x);
+    }
+    for (int i = 0; i < 2; i++) {
+        big_free(&nan[i]);
+        big_free(&onan[i]);
+    }
+    return obj;
+}
+
+static PyObject *py_cholesky_reference_tile(PyObject *self, PyObject *args) {
+    PyObject *capsule;
+    Py_ssize_t t;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "On", &capsule, &t)) return NULL;
+    cref *x = PyCapsule_GetPointer(capsule, CREF_CAPSULE);
+    if (!x) return NULL;
+    if (t < 0 || (size_t)t >= x->count) {
+        PyErr_SetString(PyExc_IndexError, "cholesky_reference_tile: no such tile");
+        return NULL;
+    }
+    int rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = cref_tile(x, (size_t)t);
+    Py_END_ALLOW_THREADS
+    if (rc) return error(rc);
+    return Py_NewRef(Py_None);
+}
+
+/* cholesky_reference_result(reference): (encodings, entry flags, entry midpoints, statuses: a list per batch, -1 or the
+   first leading minor that is not positive) */
+static PyObject *py_cholesky_reference_result(PyObject *self, PyObject *args) {
+    PyObject *capsule;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "O", &capsule)) return NULL;
+    cref *x = PyCapsule_GetPointer(capsule, CREF_CAPSULE);
+    if (!x) return NULL;
+    size_t slots = x->count * x->n * x->n * (size_t)x->parts;
+    PyObject *enc = PyBytes_FromStringAndSize((const char *)x->enc, (Py_ssize_t)(slots * x->size));
+    PyObject *flags = enc ? PyBytes_FromStringAndSize(NULL, (Py_ssize_t)slots) : NULL;
+    PyObject *mids = flags ? PyBytes_FromStringAndSize(NULL, (Py_ssize_t)(slots * ENTRY_WIDTH)) : NULL;
+    PyObject *status = mids ? PyList_New((Py_ssize_t)x->count) : NULL;
+    if (!status) {
+        Py_XDECREF(enc);
+        Py_XDECREF(flags);
+        Py_XDECREF(mids);
+        return NULL;
+    }
+    for (size_t m = 0; m < x->count; m++) PyList_SetItem(status, (Py_ssize_t)m, PyLong_FromLong(x->status[m]));
+    unsigned char *fl = (unsigned char *)PyBytes_AsString(flags), *md = (unsigned char *)PyBytes_AsString(mids);
+    for (size_t s2 = 0; s2 < slots; s2++) {
+        fl[s2] = x->entries[s2].flag;
+        memcpy(md + s2 * ENTRY_WIDTH, x->entries[s2].mid, ENTRY_WIDTH);
+    }
+    return Py_BuildValue("(NNNN)", enc, flags, mids, status);
+}
+
+#define CBREF_CAPSULE "exactref.cbref"
+
+static void cbref_destroy(PyObject *capsule) {
+    cbref *x = PyCapsule_GetPointer(capsule, CBREF_CAPSULE);
+    if (x) {
+        cbref_free(x);
+        free(x);
+    }
+}
+
+/* cholesky_backward_reference(a, a_big, g, g_big, layout, out_layout, count, n, parts, rounding, overflow): grad_A of
+   cholesky for count n x n matrices and output gradients (lower triangles read), as a capsule of batch tiles */
+static PyObject *py_cholesky_backward_reference(PyObject *self, PyObject *args) {
+    PyObject *a_data, *g_data, *layout, *out_layout;
+    int a_big, g_big, parts, rnd, ovf;
+    Py_ssize_t count, n;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "SpSpOOnniii", &a_data, &a_big, &g_data, &g_big, &layout, &out_layout, &count, &n, &parts, &rnd, &ovf)) return NULL;
+    partfmt f, out;
+    bigint nan[2], onan[2];
+    for (int i = 0; i < 2; i++) {
+        big_init(&nan[i]);
+        big_init(&onan[i]);
+    }
+    const unsigned char *as, *gs;
+    Py_ssize_t alen, glen;
+    PyObject *obj = NULL;
+    cbref *x = calloc(1, sizeof *x);
+    if (!x) {
+        PyErr_NoMemory();
+        goto done;
+    }
+    if (partfmt_load(layout, &f, nan) || partfmt_load(out_layout, &out, onan) || data_load(a_data, &as, &alen) || data_load(g_data, &gs, &glen)) goto done;
+    if ((parts != 1 && parts != 2) || count < 0 || n < 0 || (size_t)alen < (size_t)(count * n * n * parts) * part_size(&f) ||
+        (size_t)glen < (size_t)(count * n * n * parts) * part_size(&f)) {
+        PyErr_SetString(PyExc_ValueError, "cholesky_backward_reference: the data");
+        goto done;
+    }
+    int rc = cbref_init(x, (size_t)count, (size_t)n, parts, &f, &out, rnd, ovf, as, a_big, gs, g_big);
+    if (rc) {
+        free(x);
+        x = NULL;
+        error(rc);
+        goto done;
+    }
+    if ((obj = PyCapsule_New(x, CBREF_CAPSULE, cbref_destroy))) x = NULL;
+done:
+    if (x) {
+        cbref_free(x);
+        free(x);
+    }
+    for (int i = 0; i < 2; i++) {
+        big_free(&nan[i]);
+        big_free(&onan[i]);
+    }
+    return obj;
+}
+
+static PyObject *py_cholesky_backward_reference_tile(PyObject *self, PyObject *args) {
+    PyObject *capsule;
+    Py_ssize_t t;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "On", &capsule, &t)) return NULL;
+    cbref *x = PyCapsule_GetPointer(capsule, CBREF_CAPSULE);
+    if (!x) return NULL;
+    if (t < 0 || (size_t)t >= x->count) {
+        PyErr_SetString(PyExc_IndexError, "cholesky_backward_reference_tile: no such tile");
+        return NULL;
+    }
+    int rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = cbref_tile(x, (size_t)t);
+    Py_END_ALLOW_THREADS
+    if (rc) return error(rc);
+    return Py_NewRef(Py_None);
+}
+
+/* cholesky_backward_reference_result(reference): as cholesky_reference_result's */
+static PyObject *py_cholesky_backward_reference_result(PyObject *self, PyObject *args) {
+    PyObject *capsule;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "O", &capsule)) return NULL;
+    cbref *x = PyCapsule_GetPointer(capsule, CBREF_CAPSULE);
+    if (!x) return NULL;
+    size_t slots = x->count * x->n * x->n * (size_t)x->parts;
+    PyObject *enc = PyBytes_FromStringAndSize((const char *)x->enc, (Py_ssize_t)(slots * x->size));
+    PyObject *flags = enc ? PyBytes_FromStringAndSize(NULL, (Py_ssize_t)slots) : NULL;
+    PyObject *mids = flags ? PyBytes_FromStringAndSize(NULL, (Py_ssize_t)(slots * ENTRY_WIDTH)) : NULL;
+    PyObject *status = mids ? PyList_New((Py_ssize_t)x->count) : NULL;
+    if (!status) {
+        Py_XDECREF(enc);
+        Py_XDECREF(flags);
+        Py_XDECREF(mids);
+        return NULL;
+    }
+    for (size_t m = 0; m < x->count; m++) PyList_SetItem(status, (Py_ssize_t)m, PyLong_FromLong(x->status[m]));
+    unsigned char *fl = (unsigned char *)PyBytes_AsString(flags), *md = (unsigned char *)PyBytes_AsString(mids);
+    for (size_t s2 = 0; s2 < slots; s2++) {
+        fl[s2] = x->entries[s2].flag;
+        memcpy(md + s2 * ENTRY_WIDTH, x->entries[s2].mid, ENTRY_WIDTH);
+    }
+    return Py_BuildValue("(NNNN)", enc, flags, mids, status);
+}
+
+/* exact_conjugated(flags, mids): complex entries' midpoints with each imaginary part negated (the sign bit of the word
+   2 e + sign), except NaN and exact zeros; flags one per part, parts in pairs */
+static PyObject *py_exact_conjugated(PyObject *self, PyObject *args) {
+    const unsigned char *fl, *md;
+    Py_ssize_t flen, mlen;
+    PyObject *fobj, *mobj;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "SS", &fobj, &mobj)) return NULL;
+    if (data_load(fobj, &fl, &flen) || data_load(mobj, &md, &mlen)) return NULL;
+    if (mlen != flen * ENTRY_WIDTH || flen % 2) {
+        PyErr_SetString(PyExc_ValueError, "exact_conjugated: the data");
+        return NULL;
+    }
+    PyObject *out = PyBytes_FromStringAndSize((const char *)md, mlen);
+    if (!out) return NULL;
+    entries_conjugate((unsigned char *)PyBytes_AsString(out), fl, (size_t)flen);
+    return out;
+}
+
+#define CCHECK_CAPSULE "exactref.ccheck"
+#define CTOL_CAPSULE "exactref.ctol"
+#define CEMU_CAPSULE "exactref.cemu"
+
+static void ccheck_destroy(PyObject *c) {
+    ccheck *x = PyCapsule_GetPointer(c, CCHECK_CAPSULE);
+    if (x) {
+        ccheck_free(x);
+        free(x);
+    }
+}
+static void ctol_destroy(PyObject *c) {
+    ctol *x = PyCapsule_GetPointer(c, CTOL_CAPSULE);
+    if (x) {
+        ctol_free(x);
+        free(x);
+    }
+}
+static void cemu_destroy(PyObject *c) {
+    cemu *x = PyCapsule_GetPointer(c, CEMU_CAPSULE);
+    if (x) {
+        cemu_free(x);
+        free(x);
+    }
+}
+
+/* cholesky_check(a, a_big, l, l_big, layout, out_layout, compute_layout, f64_layout, ra, ra_big, count, n, parts, flush, standard):
+   the residual check of a lower factor l (kernel order), a capsule of row tiles (count * n) */
+static PyObject *py_cholesky_check(PyObject *self, PyObject *args) {
+    PyObject *a_data, *l_data, *layout, *out_layout, *c_layout, *f64_layout, *ra_data;
+    int a_big, l_big, ra_big, parts, flush, standard;
+    Py_ssize_t count, n;
+    (void)self;
+    long long ulps_num, ulps_den;
+    if (!PyArg_ParseTuple(args, "SpSpOOOOOpnnipi(LL)", &a_data, &a_big, &l_data, &l_big, &layout, &out_layout, &c_layout, &f64_layout, &ra_data, &ra_big,
+                          &count, &n, &parts, &flush, &standard, &ulps_num, &ulps_den))
+        return NULL;
+    partfmt f, out, cf, f64;
+    bigint nn[8];
+    for (int i = 0; i < 8; i++) big_init(&nn[i]);
+    const unsigned char *as, *ls, *ras;
+    Py_ssize_t alen, llen, ralen;
+    PyObject *obj = NULL;
+    ccheck *x = calloc(1, sizeof *x);
+    if (!x) {
+        PyErr_NoMemory();
+        goto done;
+    }
+    if (partfmt_load(layout, &f, nn) || partfmt_load(out_layout, &out, nn + 2) || partfmt_load(c_layout, &cf, nn + 4) || partfmt_load(f64_layout, &f64, nn + 6) ||
+        data_load(a_data, &as, &alen) || data_load(l_data, &ls, &llen) || maybe_data(ra_data, &ras, &ralen))
+        goto done;
+    size_t cells = (size_t)(count * n * n * parts);
+    if ((parts != 1 && parts != 2) || count < 0 || n < 0 || (size_t)alen < cells * part_size(&f) || (size_t)llen < cells * part_size(&out) || cf.is_int ||
+        (ras && (size_t)ralen < cells * part_size(&f64))) {
+        PyErr_SetString(PyExc_ValueError, "cholesky_check: the data");
+        goto done;
+    }
+    int rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = ccheck_init(x, (size_t)count, (size_t)n, parts, &f, &out, &cf.f, flush, standard, as, a_big, ls, l_big, &f64, ras, ra_big, ulps_num, ulps_den);
+    Py_END_ALLOW_THREADS
+    if (rc) {
+        free(x);
+        x = NULL;
+        error(rc);
+        goto done;
+    }
+    if ((obj = PyCapsule_New(x, CCHECK_CAPSULE, ccheck_destroy))) x = NULL;
+done:
+    if (x) {
+        ccheck_free(x);
+        free(x);
+    }
+    for (int i = 0; i < 8; i++) big_free(&nn[i]);
+    return obj;
+}
+
+static PyObject *py_cholesky_check_tile(PyObject *self, PyObject *args) {
+    PyObject *capsule;
+    Py_ssize_t t;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "On", &capsule, &t)) return NULL;
+    ccheck *x = PyCapsule_GetPointer(capsule, CCHECK_CAPSULE);
+    if (!x) return NULL;
+    if (t < 0 || (size_t)t >= x->count * x->n) {
+        PyErr_SetString(PyExc_IndexError, "cholesky_check_tile: no such tile");
+        return NULL;
+    }
+    int rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = ccheck_tile(x, (size_t)t);
+    Py_END_ALLOW_THREADS
+    if (rc) return error(rc);
+    return Py_NewRef(Py_None);
+}
+
+static PyObject *py_cholesky_check_result(PyObject *self, PyObject *args) {
+    PyObject *capsule;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "O", &capsule)) return NULL;
+    ccheck *x = PyCapsule_GetPointer(capsule, CCHECK_CAPSULE);
+    if (!x) return NULL;
+    return PyBytes_FromStringAndSize((const char *)x->status, (Py_ssize_t)(x->count * x->n * x->n));
+}
+
+/* cholesky_bounds(a, a_big, ref, ref_big, ra, ra_big, layout, out_layout, f64_layout, compute_layout, count, n, parts, flush,
+   rounding, overflow): the forward bound, a capsule of batch tiles */
+static PyObject *py_cholesky_bounds(PyObject *self, PyObject *args) {
+    PyObject *a_data, *r_data, *ra_data, *layout, *out_layout, *f64_layout, *c_layout;
+    int a_big, r_big, ra_big, parts, flush, rnd, ovf;
+    Py_ssize_t count, n;
+    (void)self;
+    long long ulps_num, ulps_den;
+    if (!PyArg_ParseTuple(args, "SpSpOpOOOOnnipii(LL)", &a_data, &a_big, &r_data, &r_big, &ra_data, &ra_big, &layout, &out_layout, &f64_layout, &c_layout,
+                          &count, &n, &parts, &flush, &rnd, &ovf, &ulps_num, &ulps_den))
+        return NULL;
+    partfmt f, out, f64, cf;
+    bigint nn[8];
+    for (int i = 0; i < 8; i++) big_init(&nn[i]);
+    const unsigned char *as, *rs, *ras;
+    Py_ssize_t alen, rlen, ralen;
+    PyObject *obj = NULL;
+    ctol *x = calloc(1, sizeof *x);
+    if (!x) {
+        PyErr_NoMemory();
+        goto done;
+    }
+    if (partfmt_load(layout, &f, nn) || partfmt_load(out_layout, &out, nn + 2) || partfmt_load(f64_layout, &f64, nn + 4) || partfmt_load(c_layout, &cf, nn + 6) ||
+        data_load(a_data, &as, &alen) || data_load(r_data, &rs, &rlen) || maybe_data(ra_data, &ras, &ralen))
+        goto done;
+    size_t cells = (size_t)(count * n * n * parts);
+    if ((parts != 1 && parts != 2) || count < 0 || n < 0 || (size_t)alen < cells * part_size(&f) || (size_t)rlen < cells * part_size(&out) || cf.is_int ||
+        (ras && (size_t)ralen < cells * part_size(&f64))) {
+        PyErr_SetString(PyExc_ValueError, "cholesky_bounds: the data");
+        goto done;
+    }
+    int rc = ctol_init(x, (size_t)count, (size_t)n, parts, &f, &out, &f64, &cf.f, flush, rnd, ovf, as, a_big, rs, r_big, ras, ra_big, ulps_num, ulps_den);
+    if (rc) {
+        free(x);
+        x = NULL;
+        error(rc);
+        goto done;
+    }
+    if ((obj = PyCapsule_New(x, CTOL_CAPSULE, ctol_destroy))) x = NULL;
+done:
+    if (x) {
+        ctol_free(x);
+        free(x);
+    }
+    for (int i = 0; i < 8; i++) big_free(&nn[i]);
+    return obj;
+}
+
+static PyObject *py_cholesky_bounds_tile(PyObject *self, PyObject *args) {
+    PyObject *capsule;
+    Py_ssize_t t;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "On", &capsule, &t)) return NULL;
+    ctol *x = PyCapsule_GetPointer(capsule, CTOL_CAPSULE);
+    if (!x) return NULL;
+    if (t < 0 || (size_t)t >= x->count) {
+        PyErr_SetString(PyExc_IndexError, "cholesky_bounds_tile: no such tile");
+        return NULL;
+    }
+    int rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = ctol_tile(x, (size_t)t);
+    Py_END_ALLOW_THREADS
+    if (rc) return error(rc);
+    return Py_NewRef(Py_None);
+}
+
+static PyObject *py_cholesky_bounds_result(PyObject *self, PyObject *args) {
+    PyObject *capsule;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "O", &capsule)) return NULL;
+    ctol *x = PyCapsule_GetPointer(capsule, CTOL_CAPSULE);
+    if (!x) return NULL;
+    size_t slots = x->count * x->n * x->n * (size_t)x->parts;
+    const void *const parts_out[] = {x->tol, x->low, x->high, x->flags};
+    const size_t part_lengths[] = {slots * part_size(&x->f64), slots * part_size(&x->out), slots * part_size(&x->out), slots};
+    return bytes_tuple(4, parts_out, part_lengths, -1);
+}
+
+/* cholesky_emulate(a, a_big, layout, out_layout, compute_layout, count, n, parts, flush, fma, reciprocal, rounding, overflow,
+   [normal, upper]): normal, the normal answer's flush (R3: reads by R1, the last rounding by R2); upper, U's own
+   recurrence on A's upper triangle conjugated */
+static PyObject *py_cholesky_emulate(PyObject *self, PyObject *args) {
+    PyObject *a_data, *layout, *out_layout, *c_layout;
+    int a_big, parts, flush, fma, reciprocal, rnd, ovf, normal = 0, upper = 0;
+    Py_ssize_t count, n;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "SpOOOnnipppii|pp", &a_data, &a_big, &layout, &out_layout, &c_layout, &count, &n, &parts, &flush, &fma, &reciprocal, &rnd,
+                          &ovf, &normal, &upper))
+        return NULL;
+    partfmt f, out, cf;
+    bigint nn[6];
+    for (int i = 0; i < 6; i++) big_init(&nn[i]);
+    const unsigned char *as;
+    Py_ssize_t alen;
+    PyObject *obj = NULL;
+    cemu *x = calloc(1, sizeof *x);
+    if (!x) {
+        PyErr_NoMemory();
+        goto done;
+    }
+    if (partfmt_load(layout, &f, nn) || partfmt_load(out_layout, &out, nn + 2) || partfmt_load(c_layout, &cf, nn + 4) || data_load(a_data, &as, &alen)) goto done;
+    if ((parts != 1 && parts != 2) || count < 0 || n < 0 || (size_t)alen < (size_t)(count * n * n * parts) * part_size(&f) || cf.is_int || cf.f.man_bits > 61) {
+        PyErr_SetString(PyExc_ValueError, "cholesky_emulate: the data");
+        goto done;
+    }
+    int rc = cemu_init(x, (size_t)count, (size_t)n, parts, &f, &out, &cf.f, flush, fma, reciprocal, rnd, ovf, as, a_big);
+    x->normal = normal;
+    x->upper = upper;
+    if (rc) {
+        free(x);
+        x = NULL;
+        error(rc);
+        goto done;
+    }
+    if ((obj = PyCapsule_New(x, CEMU_CAPSULE, cemu_destroy))) x = NULL;
+done:
+    if (x) {
+        cemu_free(x);
+        free(x);
+    }
+    for (int i = 0; i < 6; i++) big_free(&nn[i]);
+    return obj;
+}
+
+static PyObject *py_cholesky_emulate_tile(PyObject *self, PyObject *args) {
+    PyObject *capsule;
+    Py_ssize_t t;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "On", &capsule, &t)) return NULL;
+    cemu *x = PyCapsule_GetPointer(capsule, CEMU_CAPSULE);
+    if (!x) return NULL;
+    if (t < 0 || (size_t)t >= x->count) {
+        PyErr_SetString(PyExc_IndexError, "cholesky_emulate_tile: no such tile");
+        return NULL;
+    }
+    int rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = cemu_tile(x, (size_t)t);
+    Py_END_ALLOW_THREADS
+    if (rc) return error(rc);
+    return Py_NewRef(Py_None);
+}
+
+static PyObject *py_cholesky_emulate_result(PyObject *self, PyObject *args) {
+    PyObject *capsule;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "O", &capsule)) return NULL;
+    cemu *x = PyCapsule_GetPointer(capsule, CEMU_CAPSULE);
+    if (!x) return NULL;
+    return PyBytes_FromStringAndSize((const char *)x->enc, (Py_ssize_t)(x->count * x->n * x->n * (size_t)x->parts * x->size));
+}
+
+#define BCHECK_CAPSULE "exactref.bcheck"
+
+static void bcheck_destroy(PyObject *c) {
+    bcheck *x = PyCapsule_GetPointer(c, BCHECK_CAPSULE);
+    if (x) {
+        bcheck_free(x);
+        free(x);
+    }
+}
+
+/* cholesky_grad_check(l, l_big, g, g_big, d, d_big, out_layout, gin_layout, f64_layout, compute_layout, rg, rg_big, count, n,
+   parts, flush): the backward's check of grad_A g on the implementation's lower factor l and the output gradient d (lower
+   forms), a capsule of batch tiles */
+static PyObject *py_cholesky_grad_check(PyObject *self, PyObject *args) {
+    PyObject *l_data, *g_data, *d_data, *out_layout, *gin_layout, *f64_layout, *c_layout, *rg_data;
+    int l_big, g_big, d_big, rg_big, parts, flush;
+    Py_ssize_t count, n;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "SpSpSpOOOOOpnnip", &l_data, &l_big, &g_data, &g_big, &d_data, &d_big, &out_layout, &gin_layout, &f64_layout, &c_layout,
+                          &rg_data, &rg_big, &count, &n, &parts, &flush))
+        return NULL;
+    partfmt out, gin, f64, cf;
+    bigint nn[8];
+    for (int i = 0; i < 8; i++) big_init(&nn[i]);
+    const unsigned char *ls, *gs, *ds, *rs;
+    Py_ssize_t llen, glen, dlen, rlen;
+    PyObject *obj = NULL;
+    bcheck *x = calloc(1, sizeof *x);
+    if (!x) {
+        PyErr_NoMemory();
+        goto done;
+    }
+    if (partfmt_load(out_layout, &out, nn) || partfmt_load(gin_layout, &gin, nn + 2) || partfmt_load(f64_layout, &f64, nn + 4) ||
+        partfmt_load(c_layout, &cf, nn + 6) || data_load(l_data, &ls, &llen) || data_load(g_data, &gs, &glen) || data_load(d_data, &ds, &dlen) ||
+        maybe_data(rg_data, &rs, &rlen))
+        goto done;
+    size_t cells = (size_t)(count * n * n * parts);
+    if ((parts != 1 && parts != 2) || count < 0 || n < 0 || (size_t)llen < cells * part_size(&out) || (size_t)glen < cells * part_size(&out) ||
+        (size_t)dlen < cells * part_size(&gin) || cf.is_int || (rs && (size_t)rlen < cells * part_size(&f64)) ||
+        !imat_product_fits((size_t)n, 2, parts)) {
+        PyErr_SetString(PyExc_ValueError, "cholesky_grad_check: the data");
+        goto done;
+    }
+    int rc = bcheck_init(x, (size_t)count, (size_t)n, parts, &out, &gin, &f64, &cf.f, flush, ls, l_big, gs, g_big, ds, d_big, rs, rg_big);
+    if (rc) {
+        free(x);
+        x = NULL;
+        error(rc);
+        goto done;
+    }
+    if ((obj = PyCapsule_New(x, BCHECK_CAPSULE, bcheck_destroy))) x = NULL;
+done:
+    if (x) {
+        bcheck_free(x);
+        free(x);
+    }
+    for (int i = 0; i < 8; i++) big_free(&nn[i]);
+    return obj;
+}
+
+static PyObject *py_cholesky_grad_check_tile(PyObject *self, PyObject *args) {
+    PyObject *capsule;
+    Py_ssize_t t;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "On", &capsule, &t)) return NULL;
+    bcheck *x = PyCapsule_GetPointer(capsule, BCHECK_CAPSULE);
+    if (!x) return NULL;
+    if (t < 0 || (size_t)t >= x->count) {
+        PyErr_SetString(PyExc_IndexError, "cholesky_grad_check_tile: no such tile");
+        return NULL;
+    }
+    int rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = bcheck_tile(x, (size_t)t);
+    Py_END_ALLOW_THREADS
+    if (rc) return error(rc);
+    return Py_NewRef(Py_None);
+}
+
+static PyObject *py_cholesky_grad_check_result(PyObject *self, PyObject *args) {
+    PyObject *capsule;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "O", &capsule)) return NULL;
+    bcheck *x = PyCapsule_GetPointer(capsule, BCHECK_CAPSULE);
+    if (!x) return NULL;
+    return PyBytes_FromStringAndSize((const char *)x->status, (Py_ssize_t)(x->count * x->n * x->n));
+}
+
+#define CBTOL_CAPSULE "exactref.cbtol"
+
+static void cbtol_destroy(PyObject *c) {
+    cbtol *x = PyCapsule_GetPointer(c, CBTOL_CAPSULE);
+    if (x) {
+        cbtol_free(x);
+        free(x);
+    }
+}
+
+/* cholesky_grad_bounds(r, r_big, t, t_big, d, d_big, rg, rg_big, gr, gr_big, layout, out_layout, f64_layout, compute_layout,
+   count, n, parts, flush, rounding, overflow): grad_A's forward bound from the reference factor r and its tolerance t,
+   the output gradient d and its radii rg (lower forms), and the gradient's reference gr, a capsule of batch tiles */
+static PyObject *py_cholesky_grad_bounds(PyObject *self, PyObject *args) {
+    PyObject *r_data, *t_data, *d_data, *rg_data, *gr_data, *layout, *out_layout, *f64_layout, *c_layout;
+    int r_big, t_big, d_big, rg_big, gr_big, parts, flush, rnd, ovf;
+    Py_ssize_t count, n;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "SpSpSpOpSpOOOOnnipii", &r_data, &r_big, &t_data, &t_big, &d_data, &d_big, &rg_data, &rg_big, &gr_data, &gr_big, &layout,
+                          &out_layout, &f64_layout, &c_layout, &count, &n, &parts, &flush, &rnd, &ovf))
+        return NULL;
+    partfmt f, out, f64, cf;
+    bigint nn[8];
+    for (int i = 0; i < 8; i++) big_init(&nn[i]);
+    const unsigned char *rs, *ts, *ds, *rgs, *grs;
+    Py_ssize_t rlen, tlen, dlen, rglen, grlen;
+    PyObject *obj = NULL;
+    cbtol *x = calloc(1, sizeof *x);
+    if (!x) {
+        PyErr_NoMemory();
+        goto done;
+    }
+    if (partfmt_load(layout, &f, nn) || partfmt_load(out_layout, &out, nn + 2) || partfmt_load(f64_layout, &f64, nn + 4) || partfmt_load(c_layout, &cf, nn + 6) ||
+        data_load(r_data, &rs, &rlen) || data_load(t_data, &ts, &tlen) || data_load(d_data, &ds, &dlen) || maybe_data(rg_data, &rgs, &rglen) ||
+        data_load(gr_data, &grs, &grlen))
+        goto done;
+    size_t cells = (size_t)(count * n * n * parts);
+    if ((parts != 1 && parts != 2) || count < 0 || n < 0 || (size_t)rlen < cells * part_size(&out) || (size_t)tlen < cells * part_size(&f64) ||
+        (size_t)dlen < cells * part_size(&f) || (rgs && (size_t)rglen < cells * part_size(&f64)) || (size_t)grlen < cells * part_size(&out) || cf.is_int ||
+        !imat_product_fits((size_t)n, 1, 1)) {
+        PyErr_SetString(PyExc_ValueError, "cholesky_grad_bounds: the data");
+        goto done;
+    }
+    int rc = cbtol_init(x, (size_t)count, (size_t)n, parts, &f, &out, &f64, &cf.f, flush, rnd, ovf, rs, r_big, ts, t_big, ds, d_big, rgs, rg_big, grs, gr_big);
+    if (rc) {
+        free(x);
+        x = NULL;
+        error(rc);
+        goto done;
+    }
+    if ((obj = PyCapsule_New(x, CBTOL_CAPSULE, cbtol_destroy))) x = NULL;
+done:
+    if (x) {
+        cbtol_free(x);
+        free(x);
+    }
+    for (int i = 0; i < 8; i++) big_free(&nn[i]);
+    return obj;
+}
+
+static PyObject *py_cholesky_grad_bounds_tile(PyObject *self, PyObject *args) {
+    PyObject *capsule;
+    Py_ssize_t t;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "On", &capsule, &t)) return NULL;
+    cbtol *x = PyCapsule_GetPointer(capsule, CBTOL_CAPSULE);
+    if (!x) return NULL;
+    if (t < 0 || (size_t)t >= x->count) {
+        PyErr_SetString(PyExc_IndexError, "cholesky_grad_bounds_tile: no such tile");
+        return NULL;
+    }
+    int rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = cbtol_tile(x, (size_t)t);
+    Py_END_ALLOW_THREADS
+    if (rc) return error(rc);
+    return Py_NewRef(Py_None);
+}
+
+static PyObject *py_cholesky_grad_bounds_result(PyObject *self, PyObject *args) {
+    PyObject *capsule;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "O", &capsule)) return NULL;
+    cbtol *x = PyCapsule_GetPointer(capsule, CBTOL_CAPSULE);
+    if (!x) return NULL;
+    size_t slots = x->count * x->n * x->n * (size_t)x->parts;
+    const void *const parts_out[] = {x->tol, x->low, x->high, x->flags};
+    const size_t part_lengths[] = {slots * part_size(&x->f64), slots * part_size(&x->out), slots * part_size(&x->out), slots};
+    return bytes_tuple(4, parts_out, part_lengths, -1);
+}
+
+/* block_positions(starts, span): int64 positions start + e for each start (int64 bytes) and e in 0 .. span - 1 */
+static PyObject *py_block_positions(PyObject *self, PyObject *args) {
+    PyObject *starts_data;
+    Py_ssize_t span;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "Sn", &starts_data, &span)) return NULL;
+    const unsigned char *ss;
+    Py_ssize_t len;
+    if (data_load(starts_data, &ss, &len)) return NULL;
+    if (span < 0 || len % 8) {
+        PyErr_SetString(PyExc_ValueError, "block_positions: the data");
+        return NULL;
+    }
+    size_t count = (size_t)len / 8, total = count * (size_t)span;
+    int64_t *out = PyMem_Malloc(total * 8 + 8);
+    if (!out) return PyErr_NoMemory();
+    for (size_t a = 0; a < count; a++) {
+        int64_t s0;
+        memcpy(&s0, ss + a * 8, 8);
+        for (size_t e = 0; e < (size_t)span; e++) out[a * (size_t)span + e] = s0 + (int64_t)e;
+    }
+    PyObject *r = PyBytes_FromStringAndSize((const char *)out, (Py_ssize_t)(total * 8));
+    PyMem_Free(out);
+    return r;
+}
+
+/* grouped_columns(gather, count, width, n, k): for the copies of count inputs (gather: int64 bytes, count x width
+   copy indices), each slot (input a, row i, copy r, column c) of their columns side by side, the copy's slot
+   (gather[a * width + r] * n + i) * k + c, as int64 bytes */
+static PyObject *py_grouped_columns(PyObject *self, PyObject *args) {
+    PyObject *g_data;
+    Py_ssize_t count, width, n, k;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "Snnnn", &g_data, &count, &width, &n, &k)) return NULL;
+    const unsigned char *gs;
+    Py_ssize_t len;
+    if (data_load(g_data, &gs, &len)) return NULL;
+    if (count < 0 || width < 0 || n < 0 || k < 0 || len != count * width * 8) {
+        PyErr_SetString(PyExc_ValueError, "grouped_columns: the data");
+        return NULL;
+    }
+    size_t total = (size_t)(count * n * width * k), at = 0;
+    int64_t *out = PyMem_Malloc(total * 8 + 8);
+    if (!out) return PyErr_NoMemory();
+    for (Py_ssize_t a = 0; a < count; a++)
+        for (Py_ssize_t i = 0; i < n; i++)
+            for (Py_ssize_t r = 0; r < width; r++) {
+                int64_t m;
+                memcpy(&m, gs + (size_t)(a * width + r) * 8, 8);
+                for (Py_ssize_t c = 0; c < k; c++) out[at++] = (m * n + i) * k + c;
+            }
+    PyObject *res = PyBytes_FromStringAndSize((const char *)out, (Py_ssize_t)(total * 8));
+    PyMem_Free(out);
+    return res;
+}
+
+/* a bigint as a Python int, through its hexadecimal digits */
+static PyObject *long_of_big(const bigint *b) {
+    if (!b->n) return PyLong_FromLong(0);
+    char *hex = malloc(b->n * 16 + 3);
+    if (!hex) return PyErr_NoMemory();
+    size_t at = 0;
+    if (b->neg) hex[at++] = '-';
+    for (size_t i = b->n; i-- > 0;)
+        for (int d = 15; d >= 0; d--) hex[at++] = "0123456789abcdef"[b->w[i] >> (4 * d) & 15];
+    hex[at] = 0;
+    PyObject *r = PyLong_FromString(hex, NULL, 16);
+    free(hex);
+    return r;
+}
+
+/* padic_solve(m, b, n, k): the exact solution of M y = b for the int64 matrix M (n x n) and right-hand sides b (n x k),
+   as (numerators n x k row-major, denominators k), Python ints; ZeroDivisionError where M is singular */
+static PyObject *py_padic_solve(PyObject *self, PyObject *args) {
+    PyObject *m_data, *b_data;
+    Py_ssize_t n, k;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "SSnn", &m_data, &b_data, &n, &k)) return NULL;
+    const unsigned char *ms, *bs;
+    Py_ssize_t mlen, blen;
+    if (data_load(m_data, &ms, &mlen) || data_load(b_data, &bs, &blen)) return NULL;
+    if (n < 0 || k < 0 || mlen != n * n * 8 || blen != n * k * 8) {
+        PyErr_SetString(PyExc_ValueError, "padic_solve: the data");
+        return NULL;
+    }
+    size_t N = (size_t)n, K = (size_t)k;
+    bigint *M = calloc(N * N + 1, sizeof *M), *B = calloc(N * K + 1, sizeof *B), *num = calloc(N * K + 1, sizeof *num), *den = calloc(K + 1, sizeof *den);
+    PyObject *res = NULL;
+    int rc = (M && B && num && den) ? 0 : EXACTREF_NOMEM, singular = 0;
+    for (size_t a = 0; !rc && a < N * N; a++) {
+        int64_t v;
+        memcpy(&v, ms + a * 8, 8);
+        big_init(&M[a]);
+        rc = big_set_si(&M[a], v);
+    }
+    for (size_t a = 0; !rc && a < N * K; a++) {
+        int64_t v;
+        memcpy(&v, bs + a * 8, 8);
+        big_init(&B[a]);
+        big_init(&num[a]);
+        rc = big_set_si(&B[a], v);
+    }
+    for (size_t a = 0; den && a < K; a++) big_init(&den[a]);
+    if (!rc) {
+        Py_BEGIN_ALLOW_THREADS
+        rc = padic_solve(num, den, &singular, M, B, N, K);
+        Py_END_ALLOW_THREADS
+    }
+    if (rc) {
+        error(rc);
+    } else if (singular) {
+        PyErr_SetString(PyExc_ZeroDivisionError, "padic_solve: the matrix is singular");
+    } else {
+        PyObject *nums = PyList_New((Py_ssize_t)(N * K)), *dens = PyList_New((Py_ssize_t)K);
+        int bad = !nums || !dens;
+        for (size_t a = 0; !bad && a < N * K; a++) {
+            PyObject *o = long_of_big(&num[a]);
+            if (!o) bad = 1;
+            else PyList_SetItem(nums, (Py_ssize_t)a, o);
+        }
+        for (size_t a = 0; !bad && a < K; a++) {
+            PyObject *o = long_of_big(&den[a]);
+            if (!o) bad = 1;
+            else PyList_SetItem(dens, (Py_ssize_t)a, o);
+        }
+        if (!bad) res = Py_BuildValue("(NN)", nums, dens);
+        else {
+            Py_XDECREF(nums);
+            Py_XDECREF(dens);
+        }
+    }
+    for (size_t a = 0; M && a < N * N; a++) big_free(&M[a]);
+    for (size_t a = 0; B && num && a < N * K; a++) {
+        big_free(&B[a]);
+        big_free(&num[a]);
+    }
+    for (size_t a = 0; den && a < K; a++) big_free(&den[a]);
+    free(M);
+    free(B);
+    free(num);
+    free(den);
+    return res;
+}
+
+/* triangular_backward_sum(reference, nb, k0, tile, col, bidx): grad_B summed over B's copies from a reference made
+   with keep: per copy (int64 bytes each) its tile, its first column there, and its B index; nb B indices, k0 columns
+   a copy; then triangular_backward_sum_tile over nb k0 tiles and triangular_backward_sum_result */
+static PyObject *py_triangular_backward_sum(PyObject *self, PyObject *args) {
+    PyObject *capsule, *td, *cd, *bd;
+    Py_ssize_t nb, k0;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "OnnSSS", &capsule, &nb, &k0, &td, &cd, &bd)) return NULL;
+    tback *x = PyCapsule_GetPointer(capsule, TBACK_CAPSULE);
+    if (!x) return NULL;
+    const unsigned char *ts, *cs, *bs;
+    Py_ssize_t tl, cl, bl;
+    if (data_load(td, &ts, &tl) || data_load(cd, &cs, &cl) || data_load(bd, &bs, &bl)) return NULL;
+    if (!x->keep || nb < 0 || k0 < 0 || tl % 8 || tl != cl || tl != bl) {
+        PyErr_SetString(PyExc_ValueError, "triangular_backward_sum: the data");
+        return NULL;
+    }
+    size_t copies = (size_t)tl / 8;
+    int64_t *a = malloc(3 * copies * 8 + 8);
+    if (!a) return PyErr_NoMemory();
+    memcpy(a, ts, copies * 8);
+    memcpy(a + copies, cs, copies * 8);
+    memcpy(a + 2 * copies, bs, copies * 8);
+    int rc = tback_sum_init(x, (size_t)nb, (size_t)k0, copies, a, a + copies, a + 2 * copies);
+    free(a);
+    if (rc) return error(rc);
+    return Py_NewRef(Py_None);
+}
+
+static PyObject *py_triangular_backward_sum_tile(PyObject *self, PyObject *args) {
+    PyObject *capsule;
+    Py_ssize_t t;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "On", &capsule, &t)) return NULL;
+    tback *x = PyCapsule_GetPointer(capsule, TBACK_CAPSULE);
+    if (!x) return NULL;
+    if (!x->enc_s || t < 0 || (size_t)t >= x->nb * x->k0) {
+        PyErr_SetString(PyExc_IndexError, "triangular_backward_sum_tile: no such tile");
+        return NULL;
+    }
+    int rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = tback_sum_tile(x, (size_t)t);
+    Py_END_ALLOW_THREADS
+    if (rc) return error(rc);
+    return Py_NewRef(Py_None);
+}
+
+static PyObject *py_triangular_backward_sum_result(PyObject *self, PyObject *args) {
+    PyObject *capsule;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "O", &capsule)) return NULL;
+    tback *x = PyCapsule_GetPointer(capsule, TBACK_CAPSULE);
+    if (!x) return NULL;
+    if (!x->enc_s) {
+        PyErr_SetString(PyExc_ValueError, "triangular_backward_sum_result: no sum");
+        return NULL;
+    }
+    size_t slots = x->nb * x->n * x->k0 * (size_t)x->parts;
+    unsigned char *fl = malloc(slots + 1), *md = malloc(slots * ENTRY_WIDTH + 1);
+    if (!fl || !md) {
+        free(fl);
+        free(md);
+        return PyErr_NoMemory();
+    }
+    for (size_t a = 0; a < slots; a++) {
+        fl[a] = x->ent_s[a].flag;
+        memcpy(md + a * ENTRY_WIDTH, x->ent_s[a].mid, ENTRY_WIDTH);
+    }
+    const void *const parts_out[] = {x->enc_s, fl, md};
+    const size_t part_lengths[] = {slots * x->size, slots, slots * ENTRY_WIDTH};
+    PyObject *res = bytes_tuple(3, parts_out, part_lengths, -1);
+    free(fl);
+    free(md);
+    return res;
+}
+
+/* triangular_sum_bounds(r, r_big, tl, tl_big, f, ref, ref_big, of, out_layout, f64_layout, compute_layout, count, nb, cells, flush,
+   rounding, overflow, e0, e1): the forward bound of the sum over copies, elements e0 .. e1 - 1 (parts) of the nb x cells */
+static PyObject *py_triangular_sum_bounds(PyObject *self, PyObject *args) {
+    PyObject *r_data, *t_data, *f_data, *ref_data, *of_data, *out_layout, *f64_layout, *c_layout;
+    int r_big, t_big, ref_big, flush, rnd, ovf;
+    Py_ssize_t count, nb, cells, e0, e1;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "SpSpSSpSOOOnnnpiinn", &r_data, &r_big, &t_data, &t_big, &f_data, &ref_data, &ref_big, &of_data, &out_layout, &f64_layout,
+                          &c_layout, &count, &nb, &cells, &flush, &rnd, &ovf, &e0, &e1))
+        return NULL;
+    partfmt out, f64, cf;
+    bigint nn[6];
+    for (int i = 0; i < 6; i++) big_init(&nn[i]);
+    const unsigned char *rs, *ts, *fs, *refs, *os;
+    Py_ssize_t rlen, tlen, flen, reflen, olen;
+    PyObject *res = NULL;
+    unsigned char *tol = NULL, *low = NULL, *high = NULL, *flags = NULL;
+    if (partfmt_load(out_layout, &out, nn) || partfmt_load(f64_layout, &f64, nn + 2) || partfmt_load(c_layout, &cf, nn + 4) || data_load(r_data, &rs, &rlen) ||
+        data_load(t_data, &ts, &tlen) || data_load(f_data, &fs, &flen) || data_load(ref_data, &refs, &reflen) || data_load(of_data, &os, &olen))
+        goto done;
+    size_t span = (size_t)(e1 - e0);
+    if (count < 0 || nb < 0 || cells < 0 || e0 < 0 || e1 < e0 || e1 > nb * cells || olen != count * 8 || (size_t)rlen < (size_t)(count * cells) * part_size(&out) ||
+        (size_t)tlen < (size_t)(count * cells) * part_size(&f64) || flen < count * cells || (size_t)reflen < (size_t)(nb * cells) * part_size(&out) ||
+        cf.is_int) {
+        PyErr_SetString(PyExc_ValueError, "triangular_sum_bounds: the data");
+        goto done;
+    }
+    tol = malloc(span * part_size(&f64) + 1);
+    low = malloc(span * part_size(&out) + 1);
+    high = malloc(span * part_size(&out) + 1);
+    flags = malloc(span + 1);
+    int64_t *of = malloc((size_t)count * 8 + 8);
+    if (!tol || !low || !high || !flags || !of) {
+        free(of);
+        PyErr_NoMemory();
+        goto done;
+    }
+    memcpy(of, os, (size_t)count * 8);
+    int rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = tsum_bounds(tol, low, high, flags, (size_t)count, (size_t)nb, (size_t)cells, of, &out, &f64, &cf.f, flush, rnd, ovf, rs, r_big, ts, t_big, fs, refs,
+                     ref_big, (size_t)e0, (size_t)e1);
+    Py_END_ALLOW_THREADS
+    free(of);
+    if (rc) {
+        error(rc);
+        goto done;
+    }
+    const void *const parts_out[] = {tol, low, high, flags};
+    const size_t part_lengths[] = {span * part_size(&f64), span * part_size(&out), span * part_size(&out), span};
+    res = bytes_tuple(4, parts_out, part_lengths, -1);
+done:
+    free(tol);
+    free(low);
+    free(high);
+    free(flags);
+    for (int i = 0; i < 6; i++) big_free(&nn[i]);
+    return res;
 }
 
 /* g from (shape, axes, ns, full, options) (tuples of ints: the array's shape, the transformed axes in order, their
@@ -9732,7 +11529,7 @@ static PyObject *py_attention_program(PyObject *self, PyObject *args) {
     a.E = E;
     a.u = u;
     a.p = g->w;
-    /* Lemma D's tables for the program's weights (None: Lemma X per weight) */
+    /* Lemma Dt's tables for the program's weights (None: Lemma X per weight) */
     a.tables = to == Py_None ? NULL : PyCapsule_GetPointer(to, ATT_TABLES_CAPSULE);
     if ((to != Py_None && !a.tables) || sigma_load(sig, &a.num, &a.den)) goto done;
     a.out = pf.f;
@@ -9978,13 +11775,13 @@ static PyMethodDef methods[] = {
      "attention_program(q, k, v, config, E, rows, kr0, vr0, S, Ev, causal, mask, mask_layout, layout, rnd, ovf, lse_layout, lrnd, lovf, refs, "
      "lse_refs, rq, rk, vv, vr, ve, vunb, mrad, tables, u, sigma): the step-by-step program's bounds for rows as attention_tolerance's, the same "
      "tuple. With inputs that are earlier results: Q's and K's radii as operands, V's values and radii as 128-bit integers at 2**ve with their "
-     "no-bound flags, the float mask's radii as float64 (each None where exact). tables and u: Lemma D's tables and their unit (None and 0 "
+     "no-bound flags, the float mask's radii as float64 (each None where exact). tables and u: Lemma Dt's tables and their unit (None and 0 "
      "without them); sigma: the scale as (numerator, denominator), or None for 1/sqrt(E)."},
     {"attention_normal", py_attention_normal, METH_VARARGS,
      "attention_normal(q, k, v, compute_layout, flush, sigma, E, rows, kr0, vr0, S, Ev, causal, mask, mask_layout, layout, rnd, ovf, lse_layout, lrnd, "
      "lovf): the normal answer for rows as attention_reference's: (the outputs' encodings, logsumexp's); sigma (num, den), or None for 1/sqrt(E)."},
     {"attention_tables", py_attention_tables, METH_VARARGS,
-     "attention_tables(q, k, v, sigma, E, mask, mask_layout): Lemma D's weight tables for the call's operands and float mask (mask_layout "
+     "attention_tables(q, k, v, sigma, E, mask, mask_layout): Lemma Dt's weight tables for the call's operands and float mask (mask_layout "
      "None for none or a bool mask; v None where the caller reads V otherwise), as (capsule, u, digits), or None when the kernel does not "
      "take them (a flagged value, or distances wider than its words)."},
     {"attention_reference", py_attention_reference, METH_VARARGS,
@@ -10154,6 +11951,61 @@ static PyMethodDef methods[] = {
     {"fft_staged_tile", py_fft_staged_tile, METH_VARARGS, "runs one tile of the current stage"},
     {"fft_staged_result", py_fft_staged_result, METH_VARARGS, "the block's kept outputs: (encodings, entry flags, entry midpoints)"},
     {"fft_radix_defaults", py_fft_radix_defaults, METH_VARARGS, "a butterflies table's (D, C, mass) for one radix"},
+    {"triangular_check", py_triangular_check, METH_VARARGS, "solve_triangular's residual check: a capsule of column tiles"},
+    {"triangular_check_tile", py_triangular_check_tile, METH_VARARGS, "runs one column of the triangular check"},
+    {"triangular_check_result", py_triangular_check_result, METH_VARARGS, "the triangular check's statuses"},
+    {"triangular_bounds", py_triangular_bounds, METH_VARARGS, "solve_triangular's forward bound: a capsule of column tiles"},
+    {"triangular_bounds_tile", py_triangular_bounds_tile, METH_VARARGS, "runs one column of the triangular forward bound"},
+    {"triangular_bounds_result", py_triangular_bounds_result, METH_VARARGS, "the triangular forward bound's tolerance, range and flags"},
+    {"triangular_emulate", py_triangular_emulate, METH_VARARGS, "one substitution sequence emulated: a capsule of column tiles"},
+    {"triangular_emulate_tile", py_triangular_emulate_tile, METH_VARARGS, "runs one column of the emulated substitution"},
+    {"triangular_emulate_result", py_triangular_emulate_result, METH_VARARGS, "the emulated substitution's encodings"},
+    {"triangular_backward_reference", py_triangular_backward_reference, METH_VARARGS, "solve_triangular's backward reference: batch tiles"},
+    {"triangular_backward_reference_tile", py_triangular_backward_reference_tile, METH_VARARGS, "runs one batch of the backward reference"},
+    {"triangular_backward_reference_result", py_triangular_backward_reference_result, METH_VARARGS, "the backward reference's encodings and entries"},
+    {"triangular_grad_a_check", py_triangular_grad_a_check, METH_VARARGS, "grad_A's product check: a capsule of row tiles"},
+    {"triangular_grad_a_check_tile", py_triangular_grad_a_check_tile, METH_VARARGS, "runs one row of grad_A's check"},
+    {"triangular_grad_a_check_result", py_triangular_grad_a_check_result, METH_VARARGS, "grad_A's check statuses"},
+    {"triangular_grad_a_bounds", py_triangular_grad_a_bounds, METH_VARARGS, "grad_A's forward bound"},
+    {"cholesky_reference", py_cholesky_reference, METH_VARARGS, "cholesky's reference: a capsule of batch tiles"},
+    {"cholesky_reference_tile", py_cholesky_reference_tile, METH_VARARGS, "runs one batch of the cholesky reference"},
+    {"cholesky_backward_reference", py_cholesky_backward_reference, METH_VARARGS, "cholesky's backward reference, a capsule of batch tiles"},
+    {"cholesky_backward_reference_tile", py_cholesky_backward_reference_tile, METH_VARARGS, "one batch of the backward reference"},
+    {"cholesky_backward_reference_result", py_cholesky_backward_reference_result, METH_VARARGS, "the backward reference's encodings, entries and statuses"},
+    {"cholesky_grad_check", py_cholesky_grad_check, METH_VARARGS, "cholesky's backward check, a capsule of batch tiles"},
+    {"cholesky_grad_check_tile", py_cholesky_grad_check_tile, METH_VARARGS, "one batch of the backward check"},
+    {"cholesky_grad_check_result", py_cholesky_grad_check_result, METH_VARARGS, "the backward check's statuses"},
+    {"cholesky_grad_bounds", py_cholesky_grad_bounds, METH_VARARGS, "cholesky's backward forward bound, a capsule of batch tiles"},
+    {"cholesky_grad_bounds_tile", py_cholesky_grad_bounds_tile, METH_VARARGS, "one batch of the backward's bound"},
+    {"cholesky_grad_bounds_result", py_cholesky_grad_bounds_result, METH_VARARGS, "the backward bound's arrays"},
+    {"cholesky_reference_result", py_cholesky_reference_result, METH_VARARGS, "the cholesky reference's encodings, entries and statuses"},
+    {"exact_conjugated", py_exact_conjugated, METH_VARARGS, "complex exact entries conjugated"},
+    {"cholesky_check", py_cholesky_check, METH_VARARGS, "cholesky's residual check"},
+    {"cholesky_check_tile", py_cholesky_check_tile, METH_VARARGS, "one row of the check"},
+    {"cholesky_check_result", py_cholesky_check_result, METH_VARARGS, "the check's statuses"},
+    {"cholesky_bounds", py_cholesky_bounds, METH_VARARGS, "cholesky's forward bound"},
+    {"cholesky_bounds_tile", py_cholesky_bounds_tile, METH_VARARGS, "one batch of the bound"},
+    {"cholesky_bounds_result", py_cholesky_bounds_result, METH_VARARGS, "the bound's arrays"},
+    {"cholesky_emulate", py_cholesky_emulate, METH_VARARGS, "one Cholesky sequence emulated"},
+    {"cholesky_emulate_tile", py_cholesky_emulate_tile, METH_VARARGS, "one batch of the emulation"},
+    {"cholesky_emulate_result", py_cholesky_emulate_result, METH_VARARGS, "the emulation's encodings"},
+    {"triangular_bounds_z", py_triangular_bounds_z, METH_VARARGS, "a matrix's Z as the forward bound computed it"},
+    {"triangular_bounds_sources", py_triangular_bounds_sources, METH_VARARGS, "each copy's holder of its A's Z"},
+    {"triangular_reference_sources", py_triangular_reference_sources, METH_VARARGS, "each copy's holder of its A's Z"},
+    {"triangular_bounds_matrix", py_triangular_bounds_matrix, METH_VARARGS, "a matrix's Z for the triangular forward bound"},
+    {"triangular_bounds_set_z", py_triangular_bounds_set_z, METH_VARARGS, "a matrix's Z given by the reference"},
+    {"triangular_reference_z", py_triangular_reference_z, METH_VARARGS, "the reference's Z for a matrix, or None"},
+    {"block_positions", py_block_positions, METH_VARARGS, "start + e for each start and e below span"},
+    {"grouped_columns", py_grouped_columns, METH_VARARGS, "the copies' slots of their columns side by side"},
+    {"padic_solve", py_padic_solve, METH_VARARGS, "the exact solution of an int64 system, verified (Dixon)"},
+    {"triangular_backward_sum", py_triangular_backward_sum, METH_VARARGS, "grad_B summed over B's copies from the kept solves"},
+    {"triangular_backward_sum_tile", py_triangular_backward_sum_tile, METH_VARARGS, "one (B index, column) of the sum"},
+    {"triangular_backward_sum_result", py_triangular_backward_sum_result, METH_VARARGS, "the sum's encodings, entry flags and midpoints"},
+    {"triangular_sum_bounds", py_triangular_sum_bounds, METH_VARARGS, "the forward bound of grad_B summed over copies, a range of elements"},
+    {"triangular_reference", py_triangular_reference, METH_VARARGS, "solve_triangular's reference: a capsule of phases of tiles"},
+    {"triangular_reference_next", py_triangular_reference_next, METH_VARARGS, "the reference's next phase: its tile count"},
+    {"triangular_reference_tile", py_triangular_reference_tile, METH_VARARGS, "runs one tile of the triangular reference's current phase"},
+    {"triangular_reference_result", py_triangular_reference_result, METH_VARARGS, "the triangular reference's encodings, flags and midpoints"},
     {"matrix_exp_reference", py_matrix_exp_reference, METH_VARARGS,
      "matrix_exp_reference(a, layout, big_endian, count, n, parts, e, e_big_endian, out_layout, rounding, overflow, start, cap): matrix_exp's "
      "reference."},
@@ -10195,6 +12047,7 @@ static PyMethodDef methods[] = {
     {"take_tiled", py_take_tiled, METH_VARARGS,
      "take_tiled(data, width, positions, stride, repeats): the width-byte records of data at positions[j] + stride * r (int64 "
      "bytes), r < repeats, r-major."},
+    {"inverse_positions", py_inverse_positions, METH_VARARGS, "the inverse of a permutation of int64 positions"},
     {"is_permutation", py_is_permutation, METH_VARARGS, "is_permutation(positions): whether the int64 values are 0 .. n - 1, each once."},
     {"strided_positions", py_strided_positions, METH_VARARGS,
      "strided_positions(sizes, strides, start=0): start + sum(i[a] * strides[a]) for each index i of sizes (tuples), row-major, "

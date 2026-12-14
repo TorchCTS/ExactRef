@@ -1,6 +1,6 @@
 /* gemm's epilogue (internal; proofs/gemm.md): the exact output alpha P + beta c per part from
    matmul's exact sums P (the product kernel) and C's parts through the channels, its IEEE value
-   where a term is not finite, and Lemma G's bound: the normal form, intersected with the
+   where a term is not finite, and Lemma Gm's bound: the normal form, intersected with the
    any-order form where the overflow check passes, and the any-order form. The constants are
    rounded up once; each element's error is then exact. */
 #include "exactref.h"
@@ -134,7 +134,7 @@ void gemm_bounds_free(gemm_bounds *g) {
     for (size_t i = 0; i < sizeof all / sizeof *all; i++) dyad_free(all[i]);
 }
 
-/* Lemma G's constants for one output batch in the compute format f: the channels ch, K terms per
+/* Lemma Gm's constants for one output batch in the compute format f: the channels ch, K terms per
    part of P (0 without alpha's terms), how beta c enters the sum (gemm_c_terms), W at least every entry the
    batch's matrices hold (used when alpha's channels are not exact), each rounded up to w bits.
    The normal form is for a real alpha only. */
@@ -226,7 +226,7 @@ static int add_product(dyad *r, const dyad *x, const dyad *c, dyad *t) {
     return rc ? rc : dyad_add_exact(r, r, t);
 }
 
-/* Lemma G's interval for part `part` of one element: P's exact quantities per source part (P[q],
+/* Lemma Gm's interval for part `part` of one element: P's exact quantities per source part (P[q],
    NULL without alpha's terms; its mass, N and moved hold the deviation of A's and B's radii), C's
    finite parts c[y] and their radii rc[y] (NULL without beta, rc[y] NULL where C is exact):
    [lo, hi] = s -+ B, s the part's alpha P + beta c, *checked where the overflow check passes, else

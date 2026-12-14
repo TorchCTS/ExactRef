@@ -120,7 +120,7 @@ shape (), and each element n of an integer array beside a complex scalar
 n + 0i, as PyTorch converts it: the kernels read its
 parts as those of any complex operand, n read in the parts' format within its
 radius and an exact +0, so the reference is Smith's formulas on the exact
-values and the bounds Lemma D's with that radius on the real part. The
+values and the bounds Lemma Sq's with that radius on the real part. The
 backward's chain divides by conj(n + 0i) = n - 0i, which has n's value: the
 sign of a zero part changes no bound, so the chain takes n, while the
 reference takes n - 0i exactly.
@@ -248,7 +248,7 @@ Where d = 0 exactly, R is exactly 0, every product with it is an exact zero,
 and D, N, and M are c, a, and b themselves: rR, rhoD, rhoN, and rhoM are 0
 there, and only S and the two last products are rounded.
 
-**Lemma D (Smith's quotient).** With Dmin > 0,
+**Lemma Sq (Smith's quotient).** With Dmin > 0,
 
     |G - re| <= B_re = K rR + (Nmax / Dmin^2) rhoD + Nmax rS + Smax rhoN + rP,
 

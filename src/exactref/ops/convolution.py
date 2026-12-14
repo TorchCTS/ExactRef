@@ -324,7 +324,7 @@ def convolution(input, weight, bias=None, *, stride=1, padding=0, dilation=1, gr
     options = dict(stride=stride, padding=padding, dilation=dilation, groups=groups, transposed=transposed, output_padding=output_padding)
 
     def backward(grad, **more):
-        return _convolution_backward(X, W, B, grad, **options, **more)
+        return _convolution_backward(X, W, grad, B, **options, **more)
 
     pool, zero_at = _with_zero(X, fmt)
     tiles = layout.to_large if transposed else layout.to_small
@@ -334,7 +334,7 @@ def convolution(input, weight, bias=None, *, stride=1, padding=0, dilation=1, gr
 
 
 @ieee
-def _convolution_backward(input, weight, bias, grad, *, stride=1, padding=0, dilation=1, groups: int = 1, transposed: bool = False, output_padding=0,
+def _convolution_backward(input, weight, grad, bias=None, *, stride=1, padding=0, dilation=1, groups: int = 1, transposed: bool = False, output_padding=0,
                           dtype: Format | str | None = None, rounding: Rounding = Rounding.NEAREST_EVEN, overflow: str | None = None,
                           workers: int | None = None) -> Result:
     """Gradients of ``convolution(input, weight, bias, ...)`` for the output gradient ``grad``.

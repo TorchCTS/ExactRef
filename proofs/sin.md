@@ -7,7 +7,7 @@ complex inputs. `cos.md` states cos's differences.
 
 Every statement below is about one element, whose input is written x. The
 compute format is C and the output format is O. `ulps` is c, in units of C's
-last place (`exp.md`), default 1.
+last place (`foundations.md`, Elementwise library functions), default 1.
 
 ## The reference output
 
@@ -26,11 +26,12 @@ otherwise, and the reference is the sine of the integer itself.
 
 ## The model, uncertain inputs, and the normal answer
 
-The model is one library function, sin within c ulps of its exact value in
-C, then the rounding to O: `exp.md`'s sections The model and The normal
-answer hold for it as written, with Lemma Z's enclosure in Lemma X's place.
-sin takes both signs, so no library value is clipped at zero; a library
-value within c ulps of a value next to 1 may pass 1 and is kept.
+The model is one library function, sin within c ulps of its exact value in C,
+then the rounding to O: the sections of `foundations.md`, Elementwise library
+functions (The model and The normal answer), hold for it as written, with Lemma
+Z's enclosure in Lemma X's place. sin takes both signs, so no library value is
+clipped at zero; a library value within c ulps of a value next to 1 may pass 1
+and is kept.
 
 **Uncertain inputs.** An earlier result's box [x - r, x + r] (an integer
 input's box first widened by its conversion) maps to sin's range over it:
@@ -60,7 +61,8 @@ formula keeps the value: no other default model is needed.
 
 ## Complex inputs
 
-`exp.md`, Complex inputs, states what the complex functions share.
+`foundations.md`, Elementwise library functions, Complex inputs, states what
+the complex functions share.
 
 **The two parts.**
 
@@ -76,7 +78,7 @@ real part is sin x and the imaginary part a zero of the sign of y times
 cos x; on the imaginary axis (x = +-0) the real part is a zero of x's sign
 and the imaginary part sinh y. For |y| >= 2**21, cosh and sinh are past
 2**LIMIT, and each part is a point beyond every format with its sign
-(`exp.md`, Far outside the format).
+(`foundations.md`, Elementwise library functions, Far outside the format).
 
 **Special values.** C's Annex G (csin z = -i csinh(i z)) with glibc's
 choices for the signs it leaves open (`s_csin_template.c`):

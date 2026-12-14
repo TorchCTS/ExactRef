@@ -1,7 +1,7 @@
 """``gemm``: ``D = beta C + alpha (A @ B)`` (category ``linalg.products``).
 
 The exact value is matmul's exact sums scaled by alpha, plus beta C; the tolerance is
-Lemma G of ``proofs/gemm.md``, from the per-batch quantities matmul's tolerance uses."""
+Lemma Gm of ``proofs/gemm.md``, from the per-batch quantities matmul's tolerance uses."""
 
 from __future__ import annotations
 

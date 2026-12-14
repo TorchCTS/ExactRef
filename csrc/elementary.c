@@ -970,7 +970,7 @@ static int library_units(dyad *r, const dyad *x, const round_bound *lib) {
     return rc ? rc : dyad_shift(r, at - lib->mantissa);
 }
 
-/* Whether a library value of an exact value at most hi may be +inf (proofs/exp.md, Overflow of C): hi + c ulp(hi)
+/* Whether a library value of an exact value at most hi may be +inf (proofs/foundations.md, Elementwise library functions, Overflow of C): hi + c ulp(hi)
    reaches L + ulp(L), the value past C's largest one L, as library_values tests it */
 static int overflow_in_reach(int *reach, const dyad *hi, const round_bound *lib, int64_t w) {
     *reach = 0;
@@ -997,8 +997,8 @@ static int lower_at(dyad *r, dyad *t, dyad *s, int64_t top, const round_bound *l
     return rc;
 }
 
-/* r = the lowest of v - c ulp(|v|) over v in [lo, hi], rounded down (proofs/exp.md, Uncertain inputs; foundations.md, A
-   library value over a positive range). Below 0 it rises with v, so lo's value is the lowest there (at least bottom,
+/* r = the lowest of v - c ulp(|v|) over v in [lo, hi], rounded down (proofs/foundations.md, Elementwise library functions, Uncertain inputs;
+   A library value over a positive range). Below 0 it rises with v, so lo's value is the lowest there (at least bottom,
    where bottom is given and lo < 0), and from 0 up it is at least -c ulp(0), above lo's for lo <= 0. From 0 up it rises
    within a binade and drops at each power of two P to P - c ulp(P), which rises with P for c <= 2**(p - 1) and falls
    for a larger c: so the lowest is lo's, or the value at the power of two above lo or at the largest power of two at
@@ -1081,7 +1081,7 @@ done:
     return rc;
 }
 
-/* The exponentials' values before the final rounding over q, the interval of their exact values (proofs/exp.md,
+/* The exponentials' values before the final rounding over q, the interval of their exact values (proofs/foundations.md, Elementwise library functions,
    Uncertain inputs): a library value within lib's c ulps, or the value itself. *reach where +inf is one (q.hi past
    what Lemma 1 bounds, or a library value of it reaching past C's largest value). Each end is widened by its own
    binade (library_end): the upper end where Lemma 1 bounds it, clipped to C's largest value (past it q.hi stays, the
@@ -1166,7 +1166,7 @@ static int bounded_values(ivl *q, const round_bound *lib, int64_t w) {
 }
 
 /* The interval of the function before its final rounding over the inputs [x - r, x + r]
-   (proofs/exp.md, Uncertain inputs): each function here increases but erfc, which decreases, so the ends map to the
+   (proofs/foundations.md, Elementwise library functions, Uncertain inputs): each function here increases but erfc, which decreases, so the ends map to the
    ends (erfc's to each other's), and the library function's values lie within Lemma 1 of them; the exponentials',
    tanh's, and erf's each end within its own binade's (exponential_values, bounded_values). *reach where a library value of the upper
    end may pass C's largest value (C's +inf, or NaN where C has none), and the exponentials' interval then holds their
@@ -1495,7 +1495,7 @@ done:
     return rc;
 }
 
-/* The forward's bounds of elements i0 .. i1 - 1 (proofs/exp.md, proofs/log.md): per element the
+/* The forward's bounds of elements i0 .. i1 - 1 (proofs/foundations.md, Elementwise library functions): per element the
    tolerance (f64's encoding), the lowest and highest finite output and the flags. rx holds the
    input's radii (f64) or is NULL, mx its marks or NULL; held is the format an integer input is
    converted to first, or NULL; refs holds the reference's encodings. */
@@ -1669,7 +1669,7 @@ int function_bounds(unsigned char *tols, unsigned char *lows, unsigned char *hig
     return rc;
 }
 
-/* The forward's normal answer of elements i0 .. i1 - 1 (proofs/exp.md, The normal answer): the
+/* The forward's normal answer of elements i0 .. i1 - 1 (proofs/foundations.md, Elementwise library functions, The normal answer): the
    function correctly rounded to the compute format, to nearest even, then rounded to out. */
 int function_normal(unsigned char *enc, int fn, const partfmt *px, const unsigned char *x, int x_big, size_t i0, size_t i1, const floatfmt *compute,
                     const floatfmt *held, int flush, const floatfmt *out, size_t size, int rnd, int ovf, int64_t cap, size_t *at) {
@@ -2985,7 +2985,7 @@ static int igamma_at(value *r, fval *v, consts *k, const value *a, const value *
     return 0;
 }
 
-/* pow's special values (Choice 3; proofs/pow.md, Special values): exactly 1 for y = 0 and for x = 1, NaN included (*one);
+/* pow's special values (proofs/pow.md, Special values): exactly 1 for y = 0 and for x = 1, NaN included (*one);
    NaN at a NaN operand, at x < 0 (-inf included) with a finite non-integer y, and at an infinite y where |x**y| does not
    tend to 0 and the sign never settles (x = -1, x < -1 with +inf, -1 < x < 0 with -inf); the limit elsewhere, with Annex
    F's signs: an odd integer y keeps a zero's or an infinity's sign. 1 where the result is special (kind, neg) or exactly

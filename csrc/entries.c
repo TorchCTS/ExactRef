@@ -355,7 +355,8 @@ int unit_rounding(bigint *bits, entry *x, int *none, const floatfmt *f, int rnd,
         int64_t top = hi->e + big_bits(&hi->m) - 1;
         if (top < f->emin - f->man_bits - 3) {
             int64_t at = top > -4 * EXACT_LIMIT ? top : -4 * EXACT_LIMIT;
-            /* a point there stands for the value, in the rounding and in the entry (exp.md, Far outside the format) */
+            /* a point there stands for the value, in the rounding and in the entry (proofs/foundations.md, Elementwise
+               library functions, Far outside the format) */
             if (!(rc = big_set_bit(&r, width - 1)) && !(rc = big_add(&t, &r, &one)) && !(rc = dyad_from_big(&a, &r, at - (width - 1))) &&
                 !(rc = dyad_from_big(&b, &t, at - (width - 1))) && !(rc = big_shl(&pt.m, &r, 1)) && !(rc = big_add(&pt.m, &pt.m, &one))) {
                 pt.e = at - width;
@@ -540,4 +541,15 @@ done:
     dyad_free(&q);
     big_free(&other);
     return rc;
+}
+
+/* Complex entries conjugated in place: each imaginary part's midpoint (odd slots of count parts) negated, except NaN and
+   exact zeros. */
+void entries_conjugate(unsigned char *mids, const unsigned char *flags, size_t count) {
+    for (size_t s = 1; s < count; s += 2) {
+        int kind = flags[s] >> 6, nonzero = 0;
+        for (int b = 0; b < 16; b++) nonzero |= mids[s * ENTRY_WIDTH + (size_t)b];
+        if (kind == KIND_NAN || (kind == KIND_FINITE && !nonzero)) continue;
+        mids[s * ENTRY_WIDTH + 16] ^= 1;
+    }
 }

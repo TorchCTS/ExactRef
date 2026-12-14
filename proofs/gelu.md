@@ -17,9 +17,9 @@ for real floating-point, integer, and bool inputs (complex inputs raise
 `TypeError`).
 
 Every statement below is about one element, whose input is written x. The
-compute format is C (precision p_C) and the output format is O. `ulps` is c,
-in units of C's last place (`exp.md`), default 1 for gelu and 1.0001 for the
-tanh form (tanh's, `tanh.md`).
+compute format is C (precision p_C) and the output format is O. `ulps` is c, in
+units of C's last place (`foundations.md`, Elementwise library functions),
+default 1 for gelu and 1.0001 for the tanh form (tanh's, `tanh.md`).
 
 ## The reference output
 
@@ -49,15 +49,15 @@ reported as off); NaN gives NaN.
 - The value is (x / 2) times C's (C_t's) interval, each end rounded
   outward.
 
-**Far values.** Where Lemma D's argument has u**2 >= 2**21 (x < 0) C is
-below 2**-LIMIT, and where |2 w| >= 2**21 (x < 0) so is C_t: the value is
-below every format's smallest step, and the kernel takes one point beyond
-every format in its place, with x's sign, as exp's (`exp.md`, Far outside
-the format). For x > 0 there, C and C_t are within less than any precision
-of 2 below it, so the value is within less than any precision of x below
-it: the kernel takes [x - 2**(top(x) - p), x] at p bits, which holds the
-value and lies in the unit interval that ends at x at every precision asked
-for (`tanh.md`, Just inside 1).
+**Far values.** Where Lemma D's argument has u**2 >= 2**21 (x < 0) C is below
+2**-LIMIT, and where |2 w| >= 2**21 (x < 0) so is C_t: the value is below every
+format's smallest step, and the kernel takes one point beyond every format in
+its place, with x's sign (`foundations.md`, Elementwise library functions, Far
+outside the format). For x > 0 there, C and C_t are within less than any
+precision of 2 below it, so the value is within less than any precision of x
+below it: the kernel takes [x - 2**(top(x) - p), x] at p bits, which holds the
+value and lies in the unit interval that ends at x at every precision asked for
+(`tanh.md`, Just inside 1).
 
 **Rounding it once.** As erf's (`erf.md`, Rounding it once): no theorem
 excludes a grid point at a dyadic x, so the value is rounded from one unit
@@ -75,8 +75,7 @@ Integers read in a floating-point format says. Integers have no gradient.
 
 ## The default model
 
-Choice 7: the mathematics' chain, written so that no step cancels or
-overflows:
+The mathematics' chain, written so that no step cancels or overflows:
 
     h = fl(x / 2),    y = fl(h C~),
 
@@ -88,18 +87,18 @@ exact argument x with the mathematics' constants (erfc(-x / sqrt 2), not
 erfc(-fl(x alpha))); PyTorch's rounded arguments are `formula`'s.
 
 **The bounds.** h is x / 2 widened by Lemma 1 for one rounding in C (exact
-unless x / 2 is subnormal in C). C~ lies in C's enclosure widened for c
-units of C's last place at each end's own binade, no exponent limit
+unless x / 2 is subnormal in C). C~ lies in C's enclosure widened for c units
+of C's last place at each end's own binade, no exponent limit
 (`foundations.md`, A library value over a positive range), narrowed to the
 values of C's precision in it (a library value is one). At a value x the
-enclosure is computed once and gives both ends. The product of the two intervals is
-taken by its four corners, rounded outward at w bits; Lemma 1 for the
-rounding in C (made, or left out) widens it; then Lemma 3 (`finish.c`)
-gives the final rounding to O and the tolerance from the reference. The
-range is joined with the reference (`foundations.md`, A chain's range holds
-the reference). A far C is the point that stands for it (above): every
-rounding of the product is the rounding of the true one, as each step is
-monotone and the point lies beyond every format on the same side.
+enclosure is computed once and gives both ends. The product of the two
+intervals is taken by its four corners, rounded outward at w bits; Lemma 1 for
+the rounding in C (made, or left out) widens it; then Lemma 3 (`finish.c`)
+gives the final rounding to O and the tolerance from the reference. The range
+is joined with the reference (`foundations.md`, A chain's range holds the
+reference). A far C is the point that stands for it (above): every rounding of
+the product is the rounding of the true one, as each step is monotone and the
+point lies beyond every format on the same side.
 
 **Uncertain inputs.** For an earlier result's box [x - r, x + r] (finite):
 h's interval is the box halved and widened by Lemma 1; C (C_t) rises, so
@@ -391,60 +390,83 @@ with T = -1 + 2**-24 and -1.
 
 ## oneDNN's kernels (`onednn`)
 
-PyTorch sends gelu on a contiguous CPU tensor to oneDNN (`Activation.cpp`, `use_mkldnn`): the erf form forward and
-backward on every CPU, float32, and bfloat16 or float16 where the CPU reports them; the tanh form forward only on Arm.
-oneDNN 80afa710 (PyTorch 2.14.1) and b38f97eb (2.15.0) compute them as follows (`jit_uni_eltwise_injector.cpp` of
-`src/cpu/aarch64` and `src/cpu/x64`, `math_utils.hpp`), every operation in float32 rounded to nearest, `fma` rounded
+PyTorch sends gelu on a contiguous CPU tensor to oneDNN (`Activation.cpp`,
+`use_mkldnn`): the erf form forward and backward on every CPU, float32, and
+bfloat16 or float16 where the CPU reports them; the tanh form forward only on
+Arm. oneDNN 80afa710 (PyTorch 2.14.1) and b38f97eb (2.15.0) compute them as
+follows (`jit_uni_eltwise_injector.cpp` of `src/cpu/aarch64` and `src/cpu/x64`,
+`math_utils.hpp`), every operation in float32 rounded to nearest, `fma` rounded
 once, c = 1/sqrt 2 and the other constants the float32 values the source gives:
 
-- **SVE at 16 bytes, erf forward** (the lookup table): a = min(|fl(x c)|, 3.9375), r = fl(fl(a + 2**16) - 2**16) (the
-  nearest multiple of 1/128), i its index (at most 512), d = fl(a - r), t = fma(-fl(d d), fma(1/3, d, r), d),
-  E = fma(S_i, t, R_i) (1 where |fl(x c)| > 3.9375) with x's sign, y = fma(h, E, h), h = fl(x / 2). R_i = erff(i / 128)
-  and S_i = fl(K expf(fl(-r r))), K = fl(2 / sqrt pi), are the C library's, computed when the kernel loads.
-- **SVE, erf backward**: R = fl(x c), Q = exp(-fl(R R)) by the kernel's exp (clamped to [ln FLT_MIN, ln FLT_MAX],
-  u = fl(v log2 e), n = floor(u), f = fl(u - n), t0 = fl(f + 1), FEXPA's 2**(j / 64) from t0's top bits, scaled by
-  2**n, times fma(fma(c2, s, c1), s, 1) for s t0's low 17 bits), T = fl(fl(R / sqrt pi) Q), W = fl(1 / fma(p, |R|, 1)),
-  E = R's sign times fma(fl(-Q W), P(W), 1) with P Abramowitz and Stegun's polynomial by fma, grad_x =
-  fl(fma(E, 1/2, fl(T + 1/2)) g).
-- **SVE, tanh form forward**: G = fl(fma(fl(x x), k, 1) fl(x sqrt(2/pi))), tanh(G) = fl(1 - fl(2 / fl(exp(fl(2 G)) + 1)))
-  by the same exp, or fl(fma(fl(G G), -1/3, 1) G) where |G| < 0.05; y = fl(fma(tanh, x, x) / 2).
-- **AVX-512, erf forward**: 25 minimax polynomials of degree 5 in |x|, picked by |x|'s encoding (the index
-  (bits(|x|) + 0xc21fffff) >> 21, kept in [1, 24], 23 past 0x40b15cee), evaluated by fma; y = fl(fl(x fl(1 +- P)) / 2).
-- **AVX-512, erf backward**: as SVE's, with the x64 exp (clamped, u = floor(fl(fl(v log2 e) + 1/2)), r = fma(-u, ln 2, v),
-  a degree-5 polynomial by fma, times the float32 whose exponent field is u - 1 + 127 (2**(u - 1), or 0 where u = -126
-  or v is below ln FLT_MIN), times 2).
-- **16 bits**: the float32 sequence on the exact conversion, the result rounded once to the format. On Arm the
-  backward is the reference kernel: fl(fl(g / 2) fma(fl(v K), expf(fl(-v v)), fl(1 + erff(v)))), v = fl(x c), the C
-  library's functions, the fma from the compiler's contraction; for bfloat16 a subnormal float32 result is flushed
-  to zero first.
+- **SVE at 16 bytes, erf forward** (the lookup table): a = min(|fl(x c)|,
+  3.9375), r = fl(fl(a + 2**16) - 2**16) (the nearest multiple of 1/128), i its
+  index (at most 512), d = fl(a - r), t = fma(-fl(d d), fma(1/3, d, r), d), E =
+  fma(S_i, t, R_i) (1 where |fl(x c)| > 3.9375) with x's sign, y = fma(h, E,
+  h), h = fl(x / 2). R_i = erff(i / 128) and S_i = fl(K expf(fl(-r r))), K =
+  fl(2 / sqrt pi), are the C library's, computed when the kernel loads.
+- **SVE, erf backward**: R = fl(x c), Q = exp(-fl(R R)) by the kernel's exp
+  (clamped to [ln FLT_MIN, ln FLT_MAX], u = fl(v log2 e), n = floor(u), f =
+  fl(u - n), t0 = fl(f + 1), FEXPA's 2**(j / 64) from t0's top bits, scaled by
+  2**n, times fma(fma(c2, s, c1), s, 1) for s t0's low 17 bits), T = fl(fl(R /
+  sqrt pi) Q), W = fl(1 / fma(p, |R|, 1)), E = R's sign times fma(fl(-Q W),
+  P(W), 1) with P Abramowitz and Stegun's polynomial by fma, grad_x = fl(fma(E,
+  1/2, fl(T + 1/2)) g).
+- **SVE, tanh form forward**: G = fl(fma(fl(x x), k, 1) fl(x sqrt(2/pi))),
+  tanh(G) = fl(1 - fl(2 / fl(exp(fl(2 G)) + 1))) by the same exp, or
+  fl(fma(fl(G G), -1/3, 1) G) where |G| < 0.05; y = fl(fma(tanh, x, x) / 2).
+- **AVX-512, erf forward**: 25 minimax polynomials of degree 5 in |x|, picked
+  by |x|'s encoding (the index (bits(|x|) + 0xc21fffff) >> 21, kept in [1, 24],
+  23 past 0x40b15cee), evaluated by fma; y = fl(fl(x fl(1 +- P)) / 2).
+- **AVX-512, erf backward**: as SVE's, with the x64 exp (clamped, u =
+  floor(fl(fl(v log2 e) + 1/2)), r = fma(-u, ln 2, v), a degree-5 polynomial by
+  fma, times the float32 whose exponent field is u - 1 + 127 (2**(u - 1), or 0
+  where u = -126 or v is below ln FLT_MIN), times 2).
+- **16 bits**: the float32 sequence on the exact conversion, the result rounded
+  once to the format. On Arm the backward is the reference kernel: fl(fl(g / 2)
+  fma(fl(v K), expf(fl(-v v)), fl(1 + erff(v)))), v = fl(x c), the C library's
+  functions, the fma from the compiler's contraction; for bfloat16 a subnormal
+  float32 result is flushed to zero first.
 
-**Flush to zero.** Under `torch.set_flush_denormal(True)` the CPU flushes in every float32 operation of these
-kernels (MXCSR's DAZ and FTZ on x86, FPCR.FZ on Arm): an operand that is subnormal is read as a zero of its sign, and
-a result that is tiny is a zero of its sign, tiny by the CPU's rule (foundations.md, Flush to zero between formats):
-on Arm a result whose exact value is below 2**-126, on x86 one that stays below 2**-126 when rounded to 24 bits with
-no limit on the exponent. With flush the C runs the sequence with that arithmetic, Arm's rule for SVE and x86's for
-AVX-512; the reference backward's v and fl(-v v) are flushed by Arm's rule before the library's functions take them,
-and the C library's subnormal results are read as zero. A subnormal x is read as a zero of its sign, so the forward
-gives a zero of x's sign there. The conversions to the 16-bit formats do not flush (PyTorch sets no FZ16),
-and float32 values that are 0 or at least 2**-126 do not round to bfloat16 subnormals. Threads that do not flush may
-compute part of an array, so the range also holds the unflushed kernel's output; the normal answer is the flushing
-kernel's. Reading as zero and the flushing roundings are monotone, so the corners still give the ends.
+**Flush to zero.** Under `torch.set_flush_denormal(True)` the CPU flushes in
+every float32 operation of these kernels (MXCSR's DAZ and FTZ on x86, FPCR.FZ
+on Arm): an operand that is subnormal is read as a zero of its sign, and a
+result that is tiny is a zero of its sign, tiny by the CPU's rule
+(foundations.md, Flush to zero between formats): on Arm a result whose exact
+value is below 2**-126, on x86 one that stays below 2**-126 when rounded to 24
+bits with no limit on the exponent. With flush the C runs the sequence with
+that arithmetic, Arm's rule for SVE and x86's for AVX-512; the reference
+backward's v and fl(-v v) are flushed by Arm's rule before the library's
+functions take them, and the C library's subnormal results are read as zero. A
+subnormal x is read as a zero of its sign, so the forward gives a zero of x's
+sign there. The conversions to the 16-bit formats do not flush (PyTorch sets no
+FZ16), and float32 values that are 0 or at least 2**-126 do not round to
+bfloat16 subnormals. Threads that do not flush may compute part of an array, so
+the range also holds the unflushed kernel's output; the normal answer is the
+flushing kernel's. Reading as zero and the flushing roundings are monotone, so
+the corners still give the ends.
 
-These sequences reproduce PyTorch's outputs bit for bit on every recording (the GB10's Linux CPU, the x86 machine)
-and on 16.7 million crafted inputs (`scratch/next-batch/onednn-gelu-model.md`).
+These sequences reproduce PyTorch's outputs bit for bit on every recording (an
+ARM Linux CPU and an x86-64 CPU) and on 16.7 million crafted inputs.
 
-**The model.** Each step is a function of its operands that rounding to nearest makes monotone in each of them, with
-the sign of the others fixed (a product, a sum, an fma, a quotient by a positive divisor, a comparison's branch on a
-point). For a value x and gradient g every operand is a point but the values from the C library: R_i, expf(fl(-r r)),
-and the reference backward's erff(v) and expf(fl(-v v)), each within c ulps of its exact value (the library
-functions' model, default c = 1). The kernel's result is then a function of those few values, monotone in each of
-them, so over their ranges it lies between its values at the ranges' corners: the C (`csrc/onednn.c`) runs the
-kernel at each corner (four) and takes the least and the greatest. A NaN is not ordered, so the ends are those of
-the corners whose result is not NaN, and NaN is a possible output where a corner gives it. NaN can also arise between
-the corners: in the reference backward fl(g / 2) is infinite where g is, and where the inner factor
-fma(fl(v K), expf, fl(1 + erff)) is negative at one corner and positive at another, it may be 0 between them, so the
-product may be NaN there; NaN is then a possible output too. Where the kernel takes nothing from the library
-(AVX-512's kernels, SVE's float32 backward) the range is one value, the kernel's exact output. The 16-bit rounding
-and bfloat16's flush are monotone, so they apply to the ends. The range is measured from the reference and not
-joined with it. The arithmetic is emulate.c's, in integers (Lemma E). Only arrays are taken: the kernels are not
-monotone in x (the index steps), so an earlier result's range of x is not bounded by its ends.
+**The model.** Each step is a function of its operands that rounding to nearest
+makes monotone in each of them, with the sign of the others fixed (a product, a
+sum, an fma, a quotient by a positive divisor, a comparison's branch on a
+point). For a value x and gradient g every operand is a point but the values
+from the C library: R_i, expf(fl(-r r)), and the reference backward's erff(v)
+and expf(fl(-v v)), each within c ulps of its exact value (the library
+functions' model, default c = 1). The kernel's result is then a function of
+those few values, monotone in each of them, so over their ranges it lies
+between its values at the ranges' corners: the C (`csrc/onednn.c`) runs the
+kernel at each corner (four) and takes the least and the greatest. A NaN is not
+ordered, so the ends are those of the corners whose result is not NaN, and NaN
+is a possible output where a corner gives it. NaN can also arise between the
+corners: in the reference backward fl(g / 2) is infinite where g is, and where
+the inner factor fma(fl(v K), expf, fl(1 + erff)) is negative at one corner and
+positive at another, it may be 0 between them, so the product may be NaN there;
+NaN is then a possible output too. Where the kernel takes nothing from the
+library (AVX-512's kernels, SVE's float32 backward) the range is one value, the
+kernel's exact output. The 16-bit rounding and bfloat16's flush are monotone,
+so they apply to the ends. The range is measured from the reference and not
+joined with it. The arithmetic is emulate.c's, in integers (Lemma E). Only
+arrays are taken: the kernels are not monotone in x (the index steps), so an
+earlier result's range of x is not bounded by its ends.

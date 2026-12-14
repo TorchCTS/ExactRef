@@ -441,7 +441,7 @@ static int imat_zero_at(const imat *M, size_t i, size_t j) {
 void imat_lines_clear(imat_lines *F) { memset(F, 0, sizeof *F); }
 
 void imat_lines_free(imat_lines *F) {
-    void *all[] = {F->x, F->q, F->rq, F->qm, F->rd, F->bv, F->br, F->lost, F->E, F->U, F->UR, F->banded, F->bvmax, F->brmax};
+    void *all[] = {F->x, F->q, F->rq, F->qm, F->rd, F->bv, F->br, F->lost, F->E, F->U, F->UR, F->banded, F->bvmax, F->brmax, F->zr};
     for (size_t k = 0; k < sizeof all / sizeof *all; k++) free(all[k]);
     imat_lines_clear(F);
 }
@@ -472,8 +472,9 @@ int imat_lines_init(imat_lines *F, size_t lines, size_t len, int L, int parts) {
     F->banded = malloc(lines + 1);
     F->bvmax = malloc(lines + 1);
     F->brmax = malloc(lines + 1);
+    F->zr = malloc(lines + 1);
     if (!F->x || !F->q || !F->rq || (parts == 2 && (!F->qm || !F->rd)) || !F->bv || !F->br || !F->lost || !F->E || !F->U || !F->UR || !F->banded ||
-        !F->bvmax || !F->brmax) {
+        !F->bvmax || !F->brmax || !F->zr) {
         imat_lines_free(F);
         return EXACTREF_NOMEM;
     }
@@ -570,6 +571,7 @@ void imat_lines_prepare(imat_lines *F, const imat *M, int by_cols, size_t l0, si
         F->U[l] = top - Q;
         F->UR[l] = rtop - Q;
         /* the radii: Q bits within the band of each entry's largest radius */
+        int any_radius = 0;
         for (size_t k = 0; k < len; k++) {
             size_t ent = l * len + k;
             int64_t Eb = E - (int64_t)LB * F->bv[ent];
@@ -586,6 +588,7 @@ void imat_lines_prepare(imat_lines *F, const imat *M, int by_cols, size_t l0, si
                 if (F->lost[ent * P] || F->lost[ent * P + 1]) rs[2] = ub_add(rs[2], ub_make(2, Eb));
                 if (!ub_le(rs[2], rmax)) rmax = rs[2];
             }
+            if (rmax.m) any_radius = 1;
             int64_t band = rbanded && rmax.m ? (rtop - ub_top(rmax)) / LB : 0;
             if (band > MAT_BANDS - 1) band = MAT_BANDS - 1;
             F->br[ent] = (unsigned char)band;
@@ -600,6 +603,7 @@ void imat_lines_prepare(imat_lines *F, const imat *M, int by_cols, size_t l0, si
         }
         F->bvmax[l] = (unsigned char)bvmax;
         F->brmax[l] = (unsigned char)brmax;
+        F->zr[l] = (unsigned char)!any_radius;
     }
 }
 
@@ -772,21 +776,22 @@ void imat_product_rows(imat *C, const imat_lines *A, const imat_lines *B, size_t
                 base -= (int64_t)LB * (mx + my);
             }
             ub dr = {0, 0};
-            if (P == 2) { /* the disk radius: moduli and disk radii */
+            int zx = A->zr[i], zy = B->zr[j]; /* lines with no radius: their radius sums are 0 */
+            if (P == 2 && !(zx && zy)) { /* the disk radius: moduli and disk radii */
                 const uint64_t *xm = A->qm + i * n, *xd = A->rd + i * n, *ym = B->qm + j * n, *yd = B->rd + j * n;
-                dr = ub_add(radius_sum(xm, 1, bvx, mx, A->U[i], yd, 1, bry, ry, B->UR[j], n, banded),
-                            radius_sum(xd, 1, brx, rx, A->UR[i], ym, 1, bvy, my, B->U[j], n, banded));
-                dr = ub_add(dr, radius_sum(xd, 1, brx, rx, A->UR[i], yd, 1, bry, ry, B->UR[j], n, banded));
+                if (!zy) dr = radius_sum(xm, 1, bvx, mx, A->U[i], yd, 1, bry, ry, B->UR[j], n, banded);
+                if (!zx) dr = ub_add(dr, radius_sum(xd, 1, brx, rx, A->UR[i], ym, 1, bvy, my, B->U[j], n, banded));
+                if (!zx && !zy) dr = ub_add(dr, radius_sum(xd, 1, brx, rx, A->UR[i], yd, 1, bry, ry, B->UR[j], n, banded));
             }
             ub lostp[2] = {{0, 0}, {0, 0}};
             for (int p = 0; p < P; p++) {
                 /* |X| RY, RX |Y| and RX RY for this part: real, or the part's two pairings */
                 ub r = {0, 0};
-                for (int a = 0; a < P; a++) {
+                for (int a = 0; a < P && !(zx && zy); a++) {
                     int b = p == 0 ? a : 1 - a; /* re: (re, re), (im, im); im: (re, im), (im, re) */
-                    r = ub_add(r, radius_sum(xq + a, P, bvx, mx, A->U[i], yr + b, P, bry, ry, B->UR[j], n, banded));
-                    r = ub_add(r, radius_sum(xr + a, P, brx, rx, A->UR[i], yq + b, P, bvy, my, B->U[j], n, banded));
-                    r = ub_add(r, radius_sum(xr + a, P, brx, rx, A->UR[i], yr + b, P, bry, ry, B->UR[j], n, banded));
+                    if (!zy) r = ub_add(r, radius_sum(xq + a, P, bvx, mx, A->U[i], yr + b, P, bry, ry, B->UR[j], n, banded));
+                    if (!zx) r = ub_add(r, radius_sum(xr + a, P, brx, rx, A->UR[i], yq + b, P, bvy, my, B->U[j], n, banded));
+                    if (!zx && !zy) r = ub_add(r, radius_sum(xr + a, P, brx, rx, A->UR[i], yr + b, P, bry, ry, B->UR[j], n, banded));
                 }
                 size_t at = at_of(C, p, i, j);
                 fx_normalize(C->d + at * L, &C->e[at], &lostp[p], acc[p], D, base, L);
@@ -1267,5 +1272,314 @@ int mexp_batch_tile(mexp_batch *b, size_t t) {
         }
         mexp_free(&x);
     }
+    return rc;
+}
+
+/* ---------------------------------------------------------------- whole products */
+
+/* C = X Y (X rows x k, Y k x cols, C rows x cols) for interval matrices of one limb count and parts */
+int imat_mul(imat *C, const imat *X, const imat *Y) {
+    imat_lines ra, cb;
+    int rc = imat_lines_init(&ra, X->rows, X->cols, X->L, X->parts);
+    if (!rc && (rc = imat_lines_init(&cb, Y->cols, Y->rows, Y->L, Y->parts))) imat_lines_free(&ra);
+    if (rc) return rc;
+    imat_lines_prepare(&ra, X, 0, 0, X->rows);
+    imat_lines_prepare(&cb, Y, 1, 0, Y->cols);
+    imat_product_rows(C, &ra, &cb, 0, X->rows);
+    imat_lines_free(&ra);
+    imat_lines_free(&cb);
+    return 0;
+}
+
+/* C = op(X) op(Y) for nonnegative upper bounds (n x n, row-major), xt (yt) the transpose: an interval product's upper
+   ends */
+int ub_matmul(ub *C, const ub *X, int xt, const ub *Y, int yt, size_t n) {
+    imat A, B, R;
+    imat_clear(&A);
+    imat_clear(&B);
+    imat_clear(&R);
+    dyad v, lo;
+    dyad_init(&v);
+    dyad_init(&lo);
+    int rc = imat_init(&A, n, n, 1, 1);
+    if (!rc) rc = imat_init(&B, n, n, 1, 1);
+    if (!rc) rc = imat_init(&R, n, n, 1, 1);
+    for (size_t i = 0; !rc && i < n; i++)
+        for (size_t j = 0; !rc && j < n; j++) {
+            if (!(rc = ub_to_dyad(&v, xt ? X[j * n + i] : X[i * n + j]))) rc = imat_set(&A, 0, i, j, &v, NULL);
+            if (!rc && !(rc = ub_to_dyad(&v, yt ? Y[j * n + i] : Y[i * n + j]))) rc = imat_set(&B, 0, i, j, &v, NULL);
+        }
+    if (!rc) rc = imat_mul(&R, &A, &B);
+    for (size_t i = 0; !rc && i < n; i++)
+        for (size_t j = 0; !rc && j < n; j++)
+            if (!(rc = imat_ends(&lo, &v, &R, 0, i, j))) rc = ub_of_dyad(&C[i * n + j], &v);
+    dyad_free(&v);
+    dyad_free(&lo);
+    imat_free(&A);
+    imat_free(&B);
+    imat_free(&R);
+    return rc;
+}
+
+/* ---------------------------------------------------------------- blocks and sums */
+
+/* dst's block at (dr, dc) = op(src's block at (sr, sc)), rows x cols of dst: with h the conjugate transpose (dst(dr + a,
+   dc + b) = conj(src(sr + b, sc + a))), with neg negated; dst and src of one limb count and parts */
+void imat_copy_block(imat *dst, size_t dr, size_t dc, const imat *src, size_t sr, size_t sc, size_t rows, size_t cols, int h, int neg) {
+    int L = dst->L;
+    for (size_t a = 0; a < rows; a++)
+        for (size_t b = 0; b < cols; b++) {
+            for (int p = 0; p < dst->parts; p++) {
+                size_t to = at_of(dst, p, dr + a, dc + b), from = h ? at_of(src, p, sr + b, sc + a) : at_of(src, p, sr + a, sc + b);
+                int flip = (h && p == 1) != (neg != 0);
+                for (int k = 0; k < L; k++) dst->d[to * L + k] = flip ? -src->d[from * L + k] : src->d[from * L + k];
+                dst->e[to] = src->e[from];
+                dst->r[to] = src->r[from];
+            }
+            if (dst->parts == 2) dst->rd[(dr + a) * dst->cols + dc + b] = src->rd[h ? (sr + b) * src->cols + sc + a : (sr + a) * src->cols + sc + b];
+        }
+}
+
+/* C = A + s B entrywise (s = 1 or -1; C may be A): the radii and the truncation added */
+void imat_add(imat *C, const imat *A, const imat *B, int s) {
+    int L = C->L;
+    int64_t one[LMAX];
+    for (int k = 0; k < L; k++) one[k] = 0;
+    one[0] = s < 0 ? -1 : 1;
+    for (size_t i = 0; i < C->rows; i++)
+        for (size_t j = 0; j < C->cols; j++) {
+            for (int p = 0; p < C->parts; p++) {
+                size_t at = at_of(C, p, i, j), aa = at_of(A, p, i, j), bb = at_of(B, p, i, j);
+                int64_t z[LMAX], ez = A->e[aa];
+                ub rz = A->r[aa], tr;
+                memcpy(z, A->d + aa * L, (size_t)L * sizeof *z);
+                ub zero = {0, 0};
+                fx_axpy(z, &ez, &rz, &tr, one, 0, zero, B->d + bb * L, B->e[bb], B->r[bb], L);
+                memcpy(C->d + at * L, z, (size_t)L * sizeof *z);
+                C->e[at] = ez;
+                C->r[at] = rz;
+            }
+            if (C->parts == 2) C->rd[i * C->cols + j] = ub_hypot(C->r[at_of(C, 0, i, j)], C->r[at_of(C, 1, i, j)]);
+        }
+}
+
+/* every radius dropped: the midpoints as points */
+void imat_points(imat *M) {
+    size_t count = (size_t)M->parts * M->rows * M->cols;
+    for (size_t a = 0; a < count; a++) M->r[a].m = 0, M->r[a].e = 0;
+    for (size_t a = 0; M->parts == 2 && a < M->rows * M->cols; a++) M->rd[a].m = 0, M->rd[a].e = 0;
+}
+
+/* ---------------------------------------------------------------- triangular matrices: approximate inverses and their bounds */
+
+/* R = M at L2 limbs: its midpoints (truncated where L2 is fewer), its radii kept */
+int imat_relimbed(imat *R, const imat *M, int L2) {
+    imat_clear(R);
+    int rc = imat_init(R, M->rows, M->cols, L2, M->parts);
+    dyad v, r;
+    dyad_init(&v);
+    dyad_init(&r);
+    for (size_t i = 0; !rc && i < M->rows; i++)
+        for (size_t j = 0; !rc && j < M->cols; j++)
+            for (int q = 0; !rc && q < M->parts; q++)
+                if (!(rc = imat_mid(&v, M, q, i, j)) && !(rc = ub_to_dyad(&r, M->r[at_of(M, q, i, j)]))) rc = imat_set(R, q, i, j, &v, &r);
+    dyad_free(&v);
+    dyad_free(&r);
+    return rc;
+}
+
+/* r = |M| over its intervals, upper bounds per entry */
+int imat_magnitudes(ub *r, const imat *M) {
+    dyad lo, hi;
+    dyad_init(&lo);
+    dyad_init(&hi);
+    int rc = 0;
+    for (size_t i = 0; !rc && i < M->rows; i++)
+        for (size_t j = 0; !rc && j < M->cols; j++) {
+            ub s = {0, 0}, w;
+            for (int q = 0; !rc && q < M->parts; q++) {
+                if ((rc = imat_ends(&lo, &hi, M, q, i, j))) break;
+                lo.m.neg = 0;
+                hi.m.neg = 0;
+                if (!(rc = ub_of_dyad(&w, dyad_cmp(&lo, &hi) > 0 ? &lo : &hi))) s = ub_add(s, w);
+            }
+            r[i * M->cols + j] = s;
+        }
+    dyad_free(&lo);
+    dyad_free(&hi);
+    return rc;
+}
+
+/* W ~ L^-1 at p bits by forward substitution, column by column: L and W n x n x P dyads, row-major, lower */
+static int tri_inverse_dyads(dyad *W, const dyad *L, size_t n, int P, int64_t p) {
+    int rc = 0;
+    dyad s[2], t, u;
+    dyad *all[] = {&s[0], &s[1], &t, &u};
+    for (size_t a = 0; a < 4; a++) dyad_init(all[a]);
+#define D_(M, i, j, q) (&(M)[((i) * n + (j)) * (size_t)P + (size_t)(q)])
+    for (size_t c = 0; !rc && c < n; c++)
+        for (size_t i = c; !rc && i < n; i++) {
+            for (int r = 0; !rc && r < P; r++) rc = dyad_set_si(&s[r], i == c && r == 0 ? 1 : 0, 0);
+            for (size_t k = c; !rc && k < i; k++) {
+                const dyad *ar = D_(L, i, k, 0), *xr = D_(W, k, c, 0);
+                if (P == 1) {
+                    if (!(rc = dyad_mul(&t, ar, xr, p, 0)) && !(rc = dyad_neg(&t, &t))) rc = dyad_add(&s[0], &s[0], &t, p, 0);
+                    continue;
+                }
+                const dyad *ai = D_(L, i, k, 1), *xi = D_(W, k, c, 1);
+                /* s -= a x: Re ar xr - ai xi, Im ar xi + ai xr */
+                if (!(rc = dyad_mul(&t, ar, xr, p, 0)) && !(rc = dyad_mul(&u, ai, xi, p, 0)) && !(rc = dyad_neg(&u, &u)) && !(rc = dyad_add(&t, &t, &u, p, 0)) &&
+                    !(rc = dyad_neg(&t, &t)))
+                    rc = dyad_add(&s[0], &s[0], &t, p, 0);
+                if (!rc && !(rc = dyad_mul(&t, ar, xi, p, 0)) && !(rc = dyad_mul(&u, ai, xr, p, 0)) && !(rc = dyad_add(&t, &t, &u, p, 0)) &&
+                    !(rc = dyad_neg(&t, &t)))
+                    rc = dyad_add(&s[1], &s[1], &t, p, 0);
+            }
+            /* divide by the diagonal: real, or complex (s conj(d) / |d|**2) */
+            if (P == 1 || !D_(L, i, i, 1)->m.n) {
+                for (int r = 0; !rc && r < P; r++) rc = dyad_div(D_(W, i, c, r), &s[r], D_(L, i, i, 0), p, 0);
+            } else {
+                const dyad *dr = D_(L, i, i, 0), *di = D_(L, i, i, 1);
+                dyad m2;
+                dyad_init(&m2);
+                if (!(rc = dyad_mul(&t, dr, dr, p, 0)) && !(rc = dyad_mul(&u, di, di, p, 0))) rc = dyad_add(&m2, &t, &u, p, 0);
+                /* Re (sr dr + si di) / m2, Im (si dr - sr di) / m2 */
+                if (!rc && !(rc = dyad_mul(&t, &s[0], dr, p, 0)) && !(rc = dyad_mul(&u, &s[1], di, p, 0)) && !(rc = dyad_add(&t, &t, &u, p, 0)))
+                    rc = dyad_div(D_(W, i, c, 0), &t, &m2, p, 0);
+                if (!rc && !(rc = dyad_mul(&t, &s[1], dr, p, 0)) && !(rc = dyad_mul(&u, &s[0], di, p, 0)) && !(rc = dyad_neg(&u, &u)) && !(rc = dyad_add(&t, &t, &u, p, 0)))
+                    rc = dyad_div(D_(W, i, c, 1), &t, &m2, p, 0);
+                dyad_free(&m2);
+            }
+        }
+#undef D_
+    for (size_t a = 0; a < 4; a++) dyad_free(all[a]);
+    return rc;
+}
+
+/* the conjugate transpose of M */
+int imat_adjoint(imat *H, const imat *M) {
+    imat_clear(H);
+    int rc = imat_init(H, M->cols, M->rows, M->L, M->parts);
+    if (!rc) imat_copy_block(H, 0, 0, M, 0, 0, M->cols, M->rows, 1, 0);
+    return rc;
+}
+
+/* C = X Y as a new matrix */
+int imat_product(imat *C, const imat *X, const imat *Y) {
+    imat_clear(C);
+    int rc = imat_init(C, X->rows, Y->cols, X->L, X->parts);
+    if (!rc && (rc = imat_mul(C, X, Y))) imat_free(C);
+    return rc;
+}
+
+/* W ~ L^-1 for a lower point matrix L (nonzero diagonal), points at L's limbs, by recursion on halves:
+   W21 = -W22 L21 W11; blocks of 32 or fewer by substitution on dyads */
+int imat_tri_inverse(imat *W, const imat *L) {
+    size_t n = L->rows;
+    int Lb = L->L, P = L->parts;
+    imat_clear(W);
+    int rc = imat_init(W, n, n, Lb, P);
+    if (rc) return rc;
+    if (n <= 32) {
+        size_t cells = n * n * (size_t)P;
+        dyad *Ld = calloc(cells + 1, sizeof *Ld), *Wd = calloc(cells + 1, sizeof *Wd);
+        if (!Ld || !Wd) rc = EXACTREF_NOMEM;
+        for (size_t a = 0; !rc && a < cells; a++) {
+            dyad_init(&Ld[a]);
+            dyad_init(&Wd[a]);
+        }
+        for (size_t i = 0; !rc && i < n; i++)
+            for (size_t j = 0; !rc && j <= i; j++)
+                for (int q = 0; !rc && q < P; q++) rc = imat_mid(&Ld[(i * n + j) * (size_t)P + (size_t)q], L, q, i, j);
+        if (!rc) rc = tri_inverse_dyads(Wd, Ld, n, P, (int64_t)LB * Lb);
+        for (size_t i = 0; !rc && i < n; i++)
+            for (size_t j = 0; !rc && j < n; j++)
+                for (int q = 0; !rc && q < P; q++) rc = imat_set(W, q, i, j, &Wd[(i * n + j) * (size_t)P + (size_t)q], NULL);
+        for (size_t a = 0; Ld && Wd && a < cells; a++) {
+            dyad_free(&Ld[a]);
+            dyad_free(&Wd[a]);
+        }
+        free(Ld);
+        free(Wd);
+        return rc;
+    }
+    size_t h = n / 2, m = n - h;
+    imat L11, L21, L22, W11, W22, T, W21;
+    imat *all[] = {&L11, &L21, &L22, &W11, &W22, &T, &W21};
+    for (size_t a = 0; a < 7; a++) imat_clear(all[a]);
+    if (!(rc = imat_init(&L11, h, h, Lb, P)) && !(rc = imat_init(&L21, m, h, Lb, P)) && !(rc = imat_init(&L22, m, m, Lb, P))) {
+        imat_copy_block(&L11, 0, 0, L, 0, 0, h, h, 0, 0);
+        imat_copy_block(&L21, 0, 0, L, h, 0, m, h, 0, 0);
+        imat_copy_block(&L22, 0, 0, L, h, h, m, m, 0, 0);
+        if (!(rc = imat_tri_inverse(&W11, &L11)) && !(rc = imat_tri_inverse(&W22, &L22)) && !(rc = imat_product(&T, &L21, &W11)) &&
+            !(rc = imat_product(&W21, &W22, &T))) {
+            imat_copy_block(W, 0, 0, &W11, 0, 0, h, h, 0, 0);
+            imat_copy_block(W, h, 0, &W21, 0, 0, m, h, 0, 1);
+            imat_copy_block(W, h, h, &W22, 0, 0, m, m, 0, 0);
+            imat_points(W);
+        }
+    }
+    for (size_t a = 0; a < 7; a++) imat_free(all[a]);
+    return rc;
+}
+
+/* Z >= |L'^-1| (full) for every L' with |L' - L| <= box (ub, lower; NULL for L alone), W ~ L^-1: E = I - L W enclosed, |E| taking
+   box |W| more, q = ||E||_inf < 1/2 (else *ok = 0), v the row sums of |W| |E|, Z = |W| + v / (1 - q). */
+int imat_tri_inverse_bound(ub *Z, int *ok, const imat *L, const imat *W, const ub *box) {
+    size_t n = L->rows, nn = n * n;
+    int P = L->parts;
+    imat E;
+    imat_clear(&E);
+    ub *Ea = calloc(nn + 1, sizeof *Ea), *aW = calloc(nn + 1, sizeof *aW), *BW = box ? calloc(nn + 1, sizeof *BW) : NULL, *er = calloc(n + 1, sizeof *er);
+    dyad lo, hi, d;
+    dyad_init(&lo);
+    dyad_init(&hi);
+    dyad_init(&d);
+    int rc = (Ea && aW && er && (!box || BW)) ? 0 : EXACTREF_NOMEM;
+    *ok = 0;
+    if (!rc) rc = imat_product(&E, L, W);
+    if (!rc) rc = imat_magnitudes(aW, W);
+    for (size_t i = 0; !rc && i < n; i++)
+        for (size_t c = 0; !rc && c < n; c++) {
+            ub s = {0, 0}, w;
+            for (int q = 0; !rc && q < P; q++) {
+                if ((rc = imat_ends(&lo, &hi, &E, q, i, c))) break;
+                /* |delta - [lo, hi]| */
+                if ((rc = dyad_set_si(&d, i == c && q == 0, 0))) break;
+                if ((rc = dyad_neg(&lo, &lo)) || (rc = dyad_add_exact(&lo, &d, &lo)) || (rc = dyad_neg(&hi, &hi)) || (rc = dyad_add_exact(&hi, &d, &hi))) break;
+                lo.m.neg = 0;
+                hi.m.neg = 0;
+                if (!(rc = ub_of_dyad(&w, dyad_cmp(&lo, &hi) > 0 ? &lo : &hi))) s = ub_add(s, w);
+            }
+            Ea[i * n + c] = s;
+        }
+    if (!rc && box && !(rc = ub_matmul(BW, box, 0, aW, 0, n)))
+        for (size_t a = 0; a < nn; a++) Ea[a] = ub_add(Ea[a], BW[a]);
+    ub q = {0, 0};
+    for (size_t i = 0; !rc && i < n; i++) {
+        ub rs = {0, 0};
+        for (size_t c = 0; c < n; c++) rs = ub_add(rs, Ea[i * n + c]);
+        er[i] = rs;
+        if (ub_le(q, rs)) q = rs;
+    }
+    if (!rc && !ub_le(ub_make(1, -1), q)) {
+        /* 1 / (1 - q) <= 1 + 2 q for q < 1/2 */
+        ub inv = ub_add(ub_make(1, 0), ub_shift(q, 1));
+        for (size_t i = 0; i < n; i++) {
+            ub v = {0, 0};
+            for (size_t k = 0; k < n; k++) v = ub_add(v, ub_mul(aW[i * n + k], er[k]));
+            v = ub_mul(v, inv);
+            for (size_t c = 0; c < n; c++) Z[i * n + c] = ub_add(aW[i * n + c], v);
+        }
+        *ok = 1;
+    }
+    dyad_free(&lo);
+    dyad_free(&hi);
+    dyad_free(&d);
+    imat_free(&E);
+    free(Ea);
+    free(aW);
+    free(BW);
+    free(er);
     return rc;
 }

@@ -180,6 +180,8 @@ whose exact answer is not finite. For complex outputs, `tolerance()` is complex1
 | `statistics.descriptive.location.mean` | `er.mean` | real, complex | yes | yes |
 | `statistics.descriptive.dispersion.var` (outputs `var`, `mean`) | `er.var` | real, complex | yes | yes |
 | `statistics.descriptive.dispersion.std` (outputs `std`, `mean`) | `er.std` | real, complex | yes | yes |
+| `linalg.solve.solve_triangular` | `er.solve_triangular` | real, complex | yes | yes |
+| `linalg.factorization.cholesky.cholesky` | `er.cholesky` | real, complex | yes | yes |
 | `linalg.matrix_function.matrix_exp` | `er.matrix_exp` | real, complex | yes | no |
 | `linalg.matrix_function.matrix_exp_frechet` | `er.matrix_exp_frechet` | real, complex | no | no |
 | `nn.activation.gelu`, `silu`, `softplus` | `er.gelu`, `er.silu`, `er.softplus` | real, integer, bool | yes | yes |
@@ -209,9 +211,12 @@ rounding modes.
   formulas for `gelu`, `silu`, `pow`, `erf`, `erfc`, and the incomplete gamma functions, PyTorch's `softplus` kernel
   with its threshold and its `erfcx` kernel and gradient, and the products by which the macOS CPU, CUDA, and MPS
   compute a complex `sin` and `cos`, with each library call within a number of ulps you give, and oneDNN's `gelu`
-  kernels exactly), and normalizations whose statistics follow the
+  kernels exactly), normalizations whose statistics follow the
   reduction trees of PyTorch's CPU and CUDA kernels and of cuDNN (`layer_norm`, `batch_norm`, `group_norm`, and
-  `instance_norm`).
+  `instance_norm`), and the triangular solve and the Cholesky factorization computed column by column in index order
+  (`substitution` and `cholesky_unblocked`, with fused or rounded products and a division or a rounded reciprocal):
+  MKL's float32 triangular solves, Accelerate's, NVPL's, and cuSOLVER's Cholesky factors of small matrices, and
+  Accelerate's unit triangular solves match them bit for bit.
 
 ## Guarantees and limits
 
@@ -233,6 +238,18 @@ rounding modes.
 - **What the tolerance covers.** Every implementation that loses precision only at the operation's rounding boundaries
   and rounds to nearest there. The `rounding` argument sets the rounding of the reference and of the final rounding to
   the output format.
+- **Solves and factorizations are judged step by step.** For `solve_triangular` and `cholesky`, `covers()` checks each
+  output element as one step of its recurrence on the implementation's own earlier outputs: the exact residual of that
+  step against the rounding error the step can make. Every correct implementation passes, whatever its order of
+  additions or blocking, and `tolerance()` is a proven forward bound, much wider. Their backwards' checks need the
+  forward output the implementation saved: pass it as `X=` (`solve_triangular.backward`) or `L=` (`cholesky.backward`).
+  Their backwards' `normal()` runs PyTorch's formula stage by stage, each stage the normal answer of the operation it
+  calls, from the forward's normal answer.
+  A matrix that is not positive definite makes `cholesky` raise `ValueError`, naming its first leading minor that is
+  not positive. Where A or B is broadcast, `solve_triangular.backward` sums each gradient over its input's copies; a
+  broadcast B's `grad_B` (a sum of other solves), and then `grad_A`, are judged by their forward bounds. A complex
+  divisor so small that the textbook quotient's denominator may underflow has no step bound: its element is judged by
+  the forward bound, and its row and the rows after it have no finite tolerance.
 - **The matrix exponential is different.** No rounding step is shared by every algorithm (Taylor or Pade, any number of
   squarings), so its tolerance bounds a backward error: the output is `exp(A + dA)` with
   `||dA||_inf <= ulps * (n + 16) * u * max(||A||_inf, 1)` (`2n + 16` for `matrix_exp_frechet` and `matrix_exp`'s

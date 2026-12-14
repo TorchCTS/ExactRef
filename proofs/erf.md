@@ -8,7 +8,7 @@ integer, and bool inputs.
 
 Every statement below is about one element, whose input is written x. The
 compute format is C and the output format is O. `ulps` is c, in units of C's
-last place (`exp.md`), default 1.
+last place (`foundations.md`, Elementwise library functions), default 1.
 
 ## The reference output
 
@@ -43,11 +43,12 @@ otherwise, and the reference is the function of the integer itself.
 
 ## The model, uncertain inputs, and the normal answer
 
-The model is one library function, erf within c ulps of its exact value in
-C, then the rounding to O. erf increases, and `exp.md`'s sections The
-model, Uncertain inputs, and The normal answer hold for it as written, with
-Lemma D's enclosure in Lemma X's place: an earlier result's box [x - r,
-x + r] maps to [erf(x - r), erf(x + r)], each end enclosed. Its own points:
+The model is one library function, erf within c ulps of its exact value in C,
+then the rounding to O. erf increases, and the sections of `foundations.md`,
+Elementwise library functions (The model, Uncertain inputs, and The normal
+answer), hold for it as written, with Lemma D's enclosure in Lemma X's place:
+an earlier result's box [x - r, x + r] maps to [erf(x - r), erf(x + r)], each
+end enclosed. Its own points:
 
 - erf takes both signs and is bounded by 1 in magnitude: a library value
   within c ulps of a value next to 1 may be 1 itself, and is kept.
@@ -99,12 +100,13 @@ With the output gradient g,
 
     grad_x = g D,    D = (2 / sqrt(pi)) e**(-x x).
 
-**The reference.** D is enclosed by Lemma X's e**(-x x) and Lemma D's
-sqrt(pi), each end rounded outward, and g D by the product with g: rounded
-once from strict enclosures, as the forward (above). At x = 0, D = 2 / sqrt(pi). For
-x**2 >= 2**21, D is positive and below every format's smallest step with
-any g of a format, and the kernel puts a point there in its place
-(`exp.md`, Far outside the format). Integer inputs have no gradient.
+**The reference.** D is enclosed by Lemma X's e**(-x x) and Lemma D's sqrt(pi),
+each end rounded outward, and g D by the product with g: rounded once from
+strict enclosures, as the forward (above). At x = 0, D = 2 / sqrt(pi). For x**2
+>= 2**21, D is positive and below every format's smallest step with any g of a
+format, and the kernel puts a point there in its place (`foundations.md`,
+Elementwise library functions, Far outside the format). Integer inputs have no
+gradient.
 
 **Special values.** PyTorch's formula, 2 / sqrt(pi) * exp(-(x * x)) * grad,
 by IEEE rules on exact values: D is positive for a finite x and +0 at an

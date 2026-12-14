@@ -1,5 +1,5 @@
 """Linear algebra (category ``linalg``)."""
 
-from . import matrix_function, products
+from . import factorization, matrix_function, products, solve
 
-__all__ = ["matrix_function", "products"]
+__all__ = ["factorization", "matrix_function", "products", "solve"]

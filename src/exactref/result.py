@@ -281,10 +281,11 @@ class Result:
     ``output`` and ``logsumexp``, and a backward's ``grad_`` plus its input's
     name, for example ``result.rounded.grad_A``. ``result[name]`` is a result
     holding just that output. A one-output result's output is named by its
-    operation: matmul's ``C``, gemm's ``D``, multiply's and add's ``output``,
-    sum's ``s``, matrix_exp's ``E`` and matrix_exp_frechet's ``L``, and the
-    Fourier transforms' ``X`` (fft, rfft, ihfft, hfft) or ``x`` (ifft,
-    irfft). ``guarantee`` states what ``rounded``
+    operation, for example matmul's ``C``, gemm's ``D``, multiply's and add's
+    ``output``, sum's ``s``, matrix_exp's ``E``, solve_triangular's ``X``,
+    cholesky's ``L``, an elementwise function's ``y``, and the Fourier
+    transforms' ``X`` (fft, rfft, ihfft, hfft) or ``x`` (ifft, irfft).
+    ``guarantee`` states what ``rounded``
     satisfies, and ``boundaries`` lists the operation's required rounding
     boundaries. ``backward(grad)`` runs the operation's backward from the
     same inputs.
@@ -321,6 +322,7 @@ class Result:
         backward: Callable[..., Result] | None = None,
         normal: NormalCallback[dict[str, Array]] | None = None,
         named: bool | None = None,
+        covers: Callable[..., dict[str, Array]] | None = None,
     ) -> None:
         self.op = op
         self.guarantee = guarantee
@@ -332,6 +334,9 @@ class Result:
         self._normal = normal
         self._normals: dict = {}
         self._named = len(self._rounded) > 1 if named is None else named  # outputs by name (Outputs), not the one array
+        # an operation's own judgment of outputs (the recurrences' residual check): (outputs by name, compute, ulps, flush,
+        # standard, workers) -> covered by name; None: within the bounds' finite range or flags
+        self._covers = covers
 
     @property
     def rounded(self) -> Array | Outputs:
@@ -470,11 +475,30 @@ class Result:
         named outputs takes ``{name: output}`` (a dict, or ``Outputs`` such as an
         implementation's outputs read back) for any of them and returns ``Outputs`` of
         those, as ``AttentionAlgorithm.covers`` does.
+
+        For ``solve_triangular`` and ``cholesky`` and their backwards, ``covers()`` checks each
+        output element as one step of the recurrence that computes it: its residual, computed
+        exactly from the inputs and the output itself, within the most that step's roundings can
+        leave (``proofs/foundations.md``, Recurrences checked by their steps). An output every
+        element of which it accepts lies within ``finite_range()``, but a single accepted element
+        need not, and an output there can still be rejected: an element computed correctly from a
+        wrong earlier element is accepted and the wrong one is not.
         """
         if not self._named and isinstance(output, Mapping):
             raise TypeError("this result has one unnamed output: pass the output array itself, not a mapping")
         outputs = named_outputs(output, self._rounded) if self._named else {name: output for name in self._rounded}
         outputs = {name: checked_output(array, self._rounded[name].dtype, self._rounded[name].shape) for name, array in outputs.items()}
+        if self._covers is not None:
+            # the arguments checked as tolerance() checks them; a check that falls back to the bounds takes them kept
+            check_ulps(ulps), check_standard(standard)
+            if compute is not None:
+                get_format(compute)
+
+            def bounds():
+                return self._bounds_dict(compute, ulps, flush_to_zero, standard, workers)
+
+            covered = self._covers(outputs, compute, ulps, flush_to_zero, standard, workers, bounds=bounds)
+            return Outputs(covered) if self._named else next(iter(covered.values()))
         found = self._bounds_dict(compute, ulps, flush_to_zero, standard, workers)
         covered = {name: found[name].covers(array) for name, array in outputs.items()}
         return Outputs(covered) if self._named else next(iter(covered.values()))
@@ -527,10 +551,21 @@ class Result:
         def normal(compute, flush, workers=None):
             return {name: self._normal_dict(compute, flush, workers)[name]}
 
-        return Result(self.op, self.guarantee, {name: self._rounded[name]}, {name: self._exact_entry(name)}, tolerance, _view_backward,
-                      None if self._normal is None else normal)
+        covers = None
+        if self._covers is not None:
+            parent = self._covers
 
-    def _with_bounds(self, bounds: BoundsCallback[Bounds]) -> Result:
+            def checked(outputs, compute, ulps, flush, standard, workers=None, bounds=None):
+                # the parent's check on this output alone (one that needs another output raises there)
+                return {name: parent(outputs, compute, ulps, flush, standard, workers,
+                                     bounds=lambda: self._bounds_dict(compute, ulps, flush, standard, workers))[name]}
+
+            covers = checked
+
+        return Result(self.op, self.guarantee, {name: self._rounded[name]}, {name: self._exact_entry(name)}, tolerance, _view_backward,
+                      None if self._normal is None else normal, covers=covers)
+
+    def _with_bounds(self, bounds: BoundsCallback[Bounds], covers=None) -> Result:
         """This one-output result with other bounds: ``bounds(compute, ulps, flush, standard,
         workers)`` returns the output's ``Bounds``; operations use it to build results from
         results."""
@@ -539,7 +574,8 @@ class Result:
         def by_name(compute, ulps, flush, standard, workers=None):
             return {name: bounds(compute, ulps, flush, standard, workers)}
 
-        return Result(self.op, self.guarantee, self._rounded, {name: self._exact_entry(name)}, by_name, self._backward, self._normal)
+        return Result(self.op, self.guarantee, self._rounded, {name: self._exact_entry(name)}, by_name, self._backward, self._normal,
+                      covers=covers)
 
     def reshape(self, shape) -> Result:
         """This result's one unnamed output with its elements in row-major order in a new ``shape``.
@@ -569,11 +605,8 @@ class Result:
         axes[i], axes[j] = axes[j], axes[i]
         new_shape = tuple(shape[a] for a in axes)
         strides = row_major_strides(shape)
-        # the source position of each element of new_shape, row-major: built one axis at a time
-        positions = [0]
-        for t, size in enumerate(new_shape):
-            offsets = [k * strides[axes[t]] for k in range(size)]
-            positions = [p + d for p in positions for d in offsets]
+        # the source position of each element of new_shape, row-major
+        positions = _native.strided_positions(new_shape, [strides[a] for a in axes])
         return self._view(positions, new_shape, _view_backward)
 
     def _unwrap(self, items: dict):
@@ -608,8 +641,27 @@ class Result:
         def moved_exact():
             return moved_parts(self._exact_of(name))
 
+        covers = None
+        if self._covers is not None:
+            parent, parent_shape = self._covers, self._rounded[name].shape
+            w = 2 if self._rounded[name].dtype.kind == "complex" else 1  # verdict bytes an element
+            back = None if positions is None else _native.inverse_positions(positions)
+
+            def checked(outputs, compute, ulps, flush, standard, workers=None, bounds=None):
+                # the output moved back to the parent's layout, checked there, and the verdicts moved here
+                out = outputs[name]
+                original = out.reshape(parent_shape) if back is None else take_elements(out, back, parent_shape)
+                found = parent({name: original}, compute, ulps, flush, standard, workers,
+                               bounds=lambda: self._bounds_dict(compute, ulps, flush, standard, workers))[name]
+                data = bytes(found.buffer)
+                if positions is not None:
+                    data = _native.take_records(data, w, positions)
+                return {name: Array(bool_, shape + ((2,) if w == 2 else ()), data)}
+
+            covers = checked
+
         return Result(self.op, self.guarantee, {name: moved(self._rounded[name])}, {name: moved_exact},
-                      tolerance, backward, None if self._normal is None else normal)
+                      tolerance, backward, None if self._normal is None else normal, covers=covers)
 
     @ieee
     def backward(self, grad, **options) -> Result:

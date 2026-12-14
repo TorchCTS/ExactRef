@@ -4,7 +4,7 @@
 
     softplus(x) = L(beta x) / beta,    L(t) = log(1 + e**t),
 
-at every input (Choice 2: PyTorch's threshold is the named method
+at every input (PyTorch's threshold is the named method
 `threshold`, not part of the reference). beta is a finite nonzero real that
 float64 holds, taken exactly (0 raises `ValueError`: log(2) / beta has no
 value there). This file proves that the reference output is the exact value
@@ -29,18 +29,18 @@ sign (+0 for beta > 0), and NaN gives NaN. softplus(0) = log(2) / beta.
 - t > 0: L = t + log1p(e**-t), no cancellation;
 - log1p(e) of a dyadic e in (0, 1]: below 2**-(p + 12), e - e e < log1p(e)
   < e; else Lemma Y on 1 + e (exact) with -top(e) more bits, which covers
-  the relative loss of forming 1 + e. (The plan's alternating series for
-  e < 1/4 is replaced by this: at most 2 p + 28 bits, decided at the first
-  precision on every prototype input.) For e > 1 (the bounds' use): log e
-  plus log1p(1 / e), the latter below 2**-top(e) above 2**(p + 12).
+  the relative loss of forming 1 + e. It needs at most 2 p + 28 bits. For
+  e > 1 (the bounds' use): log e plus log1p(1 / e), the latter below
+  2**-top(e) above 2**(p + 12).
 - |t| >= 2**21: t < 0 gives L below every format (one point beyond every
   format); t > 0 gives L in (t, t + e**-t) with e**-t < 2**-(2**21), enclosed
   by [t, t + 2**(top(t) - p)] at every precision asked for.
 
-The value is L / |beta| with beta's sign, the division rounded outward; it
-is rounded once from one unit interval as `exp.md` describes, raising
-`ReferenceUnavailableError` at the cap. The references equal Arb's on 630
-float32 and float64 inputs at beta 1 and 100.
+The value is L / |beta| with beta's sign, the division rounded outward; it is
+rounded once from one unit interval as `foundations.md`, Transcendental values,
+rounded from one unit interval, describes, raising `ReferenceUnavailableError`
+at the cap. The references equal Arb's on 630 float32 and float64 inputs at
+beta 1 and 100.
 
 **Integer and bool inputs.** The output is float32 unless `dtype` says
 otherwise (PyTorch rejects them). The reference is the function of the integer
@@ -49,7 +49,7 @@ Integers read in a floating-point format says. Integers have no gradient.
 
 ## The default model
 
-Choice 2: at every input,
+At every input,
 
     E~ = exp(t) within c ulps of e**t,  L~ = log1p(E~) within c ulps of log1p(E~),
     y = fl(L~ / beta),

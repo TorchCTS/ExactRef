@@ -82,10 +82,11 @@ an interval:
 the unrounded difference (`lean_or_left`), and is never above 0: a rounding
 to nearest of a number that is not positive is not positive.
 
-**The exponential.** exp grows, so exp(d_j) is in [exp(d_lo), exp(d_hi)],
-each end from Lemma X rounded outward. The library's value is within u ulps
-of a point of that interval: Lemma 1 at C with u in place of 1/2, as
-`exp.md`'s model has it. No exponential is below 0.
+**The exponential.** exp grows, so exp(d_j) is in [exp(d_lo), exp(d_hi)], each
+end from Lemma X rounded outward. The library's value is within u ulps of a
+point of that interval: Lemma 1 at C with u in place of 1/2, as
+`foundations.md`, Elementwise library functions, The model, has it. No
+exponential is below 0.
 
 **The sum.** Every e_j is a value of C in its interval [e_lo, e_hi], and
 none is below 0. Write c_j and q_j for the interval's centre and radius,
@@ -101,13 +102,13 @@ holds (no leaf is rounded on its own),
 
     B = Growth(n - 1) * (r * sum over internal nodes |v_node| + (n - 1) a' + sum of q_j),
 
-a' = 0, or 2**emin with flush, the node sums over index order and 2, 4,
-8, and 16 lanes (Lemma L; 8 and 16 combined in order and folded), and
-the trees of a kernel in a narrower format (below), the largest of them; and under any order B is
-Lemma A's bound. Here a node's sum is taken of its terms' upper ends
-c_j + q_j, not of their centres: the terms are not negative, so it is at
-least the node's exact sum for every values the terms take, and the part
-of B without the radii,
+a' = 0, or 2**emin with flush, the node sums over index order and 2, 4, 8, and
+16 lanes (Lemma L; 8 and 16 combined in order and folded), and the trees of a
+kernel in a narrower format (below), the largest of them; and under any order B
+is Lemma A's bound. Here a node's sum is taken of its terms' upper ends c_j +
+q_j, not of their centres: the terms are not negative, so it is at least the
+node's exact sum for every values the terms take, and the part of B without the
+radii,
 
     E = Growth(n - 1) * (r * sum over internal nodes v_node + (n - 1) a'),
 
@@ -220,24 +221,23 @@ step in C:
 
     t_j = fl(x_j - y);    F_j = EXP(t_j), within u ulps;    grad_j = fl(g F_j),
 
-then the rounding to O. The bounds are one pass per row
-(`softmax.c`'s `softmax_backward_bounds`). y's interval is the row
-program's under the same tolerance arguments, rounded to the input's
-format (its lowest and highest stored values). t_j is the interval
-difference with Lemma 1 at C; F_j is [exp(t_lo), exp(t_hi)] from Lemma X
-(1 / exp(-t) for a positive end) with Lemma 1 at C and u; grad_j is the
-interval product with g's interval and Lemma 1 at C; Lemma 3 gives the
-tolerance from the gradient's own reference, which the range holds
-(`foundations.md`, A chain's range holds the reference). Each of these steps always
-rounds, so its interval's ends are moved inward to values of C. Where the
-compute format holds more than the format a step's result is stored in
-(float32 for the 16-bit formats, else the input's), the result is rounded
-to that format too, by Lemma 1 there. An element of -inf has F_j = 0
+then the rounding to O. The bounds are one pass per row (`softmax.c`'s
+`softmax_backward_bounds`). y's interval is the row program's under the same
+tolerance arguments, rounded to the input's format (its lowest and highest
+stored values). t_j is the interval difference with Lemma 1 at C; F_j is
+[exp(t_lo), exp(t_hi)] from Lemma X (1 / exp(-t) for a positive end) with Lemma
+1 at C and u; grad_j is the interval product with g's interval and Lemma 1 at
+C; Lemma 3 gives the tolerance from the gradient's own reference, which the
+range holds (`foundations.md`, A chain's range holds the reference). Each of
+these steps always rounds, so its interval's ends are moved inward to values of
+C. Where the compute format holds more than the format a step's result is
+stored in (float32 for the 16-bit formats, else the input's), the result is
+rounded to that format too, by Lemma 1 there. An element of -inf has F_j = 0
 exactly. A row whose forward is NaN or -inf has NaN gradients; one whose
-forward is +inf has NaN at its +inf elements and 0 elsewhere; any other
-row with an input that is not a bounded finite number has no bound. In
-float16 and bfloat16 PyTorch's composite rounds each step to the dtype,
-which `compute=` the dtype describes.
+forward is +inf has NaN at its +inf elements and 0 elsewhere; any other row
+with an input that is not a bounded finite number has no bound. In float16 and
+bfloat16 PyTorch's composite rounds each step to the dtype, which `compute=`
+the dtype describes.
 
 **The normal answer** is that sequence on the forward's normal answer, the
 exponential correctly rounded and every step to nearest even
@@ -285,36 +285,37 @@ y); the row is its own mirror image where every group is, about that theta.
     S e**(-m - i theta) = X + i Y = (T_r + D_r) + i (T_i + D_i),
 
 T the sum over H of exp(i (y_j - theta)), real and not 0 where H is its own
-mirror image (T_i = 0; T_r, a sum of the exponentials of +-i (y_j - theta)
-with positive coefficients, does not vanish), and D the sum over the other elements L of
-exp(x_j - m + i (y_j - theta)). The sines of a group of L that is its own
-mirror image about theta cancel exactly, so D_i is taken over the other
-groups alone: zero where every group is its own mirror image, and otherwise
-not 0, by the argument above. A part of a row whose other elements lie
-11,000 or more below m may lie closer to an exactly known value than any
-precision at the cap resolves (e**-11000 is near 2**-15870), and one past
-2**21 below m has a weight the kernel does not enclose. So D_r and D_i are
-each held as an exactly known scale times an enclosure (`sval`):
-exp(m2 - m) times the sum with the weights exp(x_j - m2), m2 the largest real
-part in L, and exp(xg - m) times its own sum from its largest real part xg.
-A weight exp(d) with d <= -2**21 is below 2**(-1.44 * 2**21) < 2**(-2 LIMIT),
-and is enclosed by [0, 2**(-2 LIMIT)] (`weight`): the sum keeps its leading
-group, which is not 0, and the far ones widen it. A sum of such quantities is
-held at the larger scale, the other's enclosure times the weight of the
-scales' difference. The sign of a quantity is that of its enclosure; where
-its scale is far the quantity is below 2**(-2 LIMIT) times its enclosure's
-bound (a few n**2 at most, with n < 2**64, times g's magnitude in the
-backward), so below 2**-LIMIT, and an offset of that size is decided by its
-sign (`foundations.md`, Deciding a rounding by a sign, Tiny offsets).
+mirror image (T_i = 0; T_r, a sum of the exponentials of +-i (y_j - theta) with
+positive coefficients, does not vanish), and D the sum over the other elements
+L of exp(x_j - m + i (y_j - theta)). The sines of a group of L that is its own
+mirror image about theta cancel exactly, so D_i is taken over the other groups
+alone: zero where every group is its own mirror image, and otherwise not 0, by
+the argument above. A part of a row whose other elements lie 11,000 or more
+below m may lie closer to an exactly known value than any precision at the cap
+resolves (e**-11000 is near 2**-15870), and one past 2**21 below m has a weight
+the kernel does not enclose. So D_r and D_i are each held as an exactly known
+scale times an enclosure (`sval`): exp(m2 - m) times the sum with the weights
+exp(x_j - m2), m2 the largest real part in L, and exp(xg - m) times its own sum
+from its largest real part xg. A weight exp(d) with d <= -2**21 is below
+2**(-1.44 * 2**21) < 2**(-2 LIMIT), and is enclosed by [0, 2**(-2 LIMIT)]
+(`weight`): the sum keeps its leading group, which is not 0, and the far ones
+widen it. A sum of such quantities is held at the larger scale, the other's
+enclosure times the weight of the scales' difference. The sign of a quantity is
+that of its enclosure; where its scale is far the quantity is below 2**(-2
+LIMIT) times its enclosure's bound (a few n**2 at most, with n < 2**64, times
+g's magnitude in the backward), so below 2**-LIMIT, and an offset of that size
+is decided by its sign (`foundations.md`, Deciding a rounding by a sign, Tiny
+offsets).
 
-**One element of the largest real part.** Then T = 1, theta = y_t, and the
-real part is m plus the offset log(1 + u) / 2 with u = 2 D_r + D_r**2 + D_i**2
-= |1 + D|**2 - 1, which is not 0 (the real part is irrational) and is held at
-D_r's scale (a far scale leaves 2 D_r's enclosure deciding u's sign: the
-squares are at most exp(m2 - m) n**2 times the scale, below 2**-LIMIT). The
-offset is enclosed by log(1 + u) between u / (1 + u) and u where |u| is below
-2**-q, else by Lemma Y on the exact 1 + u, and decided in the offset form
-(`exp.md`, Forms) at m, an exact grid point of every format that holds it.
+**One element of the largest real part.** Then T = 1, theta = y_t, and the real
+part is m plus the offset log(1 + u) / 2 with u = 2 D_r + D_r**2 + D_i**2 = |1
++ D|**2 - 1, which is not 0 (the real part is irrational) and is held at D_r's
+scale (a far scale leaves 2 D_r's enclosure deciding u's sign: the squares are
+at most exp(m2 - m) n**2 times the scale, below 2**-LIMIT). The offset is
+enclosed by log(1 + u) between u / (1 + u) and u where |u| is below 2**-q, else
+by Lemma Y on the exact 1 + u, and decided in the offset form
+(`foundations.md`, Elementwise library functions, Complex inputs, Forms) at m,
+an exact grid point of every format that holds it.
 
 **The angle**, by cases on the turned sums, X's sign read from its enclosure:
 
@@ -340,9 +341,9 @@ offset is enclosed by log(1 + u) between u / (1 + u) and u where |u| is below
   sign; with theta = 0 the box's imaginary part is Y itself, of D_i's sign
   where its scale is far.
 
-The enclosures: the weights by Lemma X, cos and sin by Lemma Z (of
-y_j - theta, or of y_j with L's sums turned by -theta once), the products and sums as intervals at
-q + 64 bits, the logarithm by Lemma Y, and each part decided by
+The enclosures: the weights by Lemma X, cos and sin by Lemma Z (of y_j - theta,
+or of y_j with L's sums turned by -theta once), the products and sums as
+intervals at q + 64 bits, the logarithm by Lemma Y, and each part decided by
 `unit_rounding`, or in the offset form, once its sign is known. q doubles to
 the cap.
 
@@ -364,14 +365,14 @@ result's box (`log.md`, Complex inputs, Uncertain inputs): the hull of
 every branch a point of the box selects. `logsumexp_algorithm(hypot=True)`
 and `(sqrt_sum=True)` take log's methods of those names.
 
-**The normal answer** (`exp.md`, Complex inputs, The normal answer) is
-PyTorch's sequence on the rows' normal values: m the largest real part, NaN
-where one is (amax) and 0 where it is infinite; exp's normal sequence at
-(fl(x_j - m), fl(y_j - 0)), as PyTorch subtracts m + 0i; the parts summed
-from +0 in index order, every addition rounded; log's normal sequence at the
-sum; and (fl(L_r + m), fl(L_i + 0)), each part then rounded to O. Index order
-is one of the orders both standards take, so it lies within the tolerance.
-The named algorithms have no normal answer.
+**The normal answer** (`foundations.md`, Elementwise library functions, Complex
+inputs, The normal answer) is PyTorch's sequence on the rows' normal values: m
+the largest real part, NaN where one is (amax) and 0 where it is infinite;
+exp's normal sequence at (fl(x_j - m), fl(y_j - 0)), as PyTorch subtracts m +
+0i; the parts summed from +0 in index order, every addition rounded; log's
+normal sequence at the sum; and (fl(L_r + m), fl(L_i + 0)), each part then
+rounded to O. Index order is one of the orders both standards take, so it lies
+within the tolerance. The named algorithms have no normal answer.
 
 ### The backward
 

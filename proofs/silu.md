@@ -22,12 +22,13 @@ gives NaN. For a dyadic x != 0 the value is transcendental (Lindemann:
 e**-x is), never a grid point (`foundations.md`, Transcendental values).
 
 **The enclosure.** sigmoid(x) = 1 / (1 + e**-x) at Lemma X's ends of e**-x,
-each step rounded outward (`sigmoid.md`), then times x. For |x| >= 2**21: x
-< 0 gives a value below every format's smallest step, one point beyond every
-format, negative (as exp's, `exp.md`, Far outside the format); x > 0 gives a
-value within less than any precision of x below it, enclosed by [x -
-2**(top(x) - p), x] (`tanh.md`, Just inside 1). The value is rounded once
-from one unit interval as `exp.md` describes.
+each step rounded outward (`sigmoid.md`), then times x. For |x| >= 2**21: x < 0
+gives a value below every format's smallest step, one point beyond every
+format, negative (`foundations.md`, Elementwise library functions, Far outside
+the format); x > 0 gives a value within less than any precision of x below it,
+enclosed by [x - 2**(top(x) - p), x] (`tanh.md`, Just inside 1). The value is
+rounded once from one unit interval as `foundations.md`, Transcendental values,
+rounded from one unit interval, describes.
 
 **Integer and bool inputs.** The output is float32 unless `dtype` says
 otherwise (PyTorch rejects them). The reference is the function of the integer
@@ -36,7 +37,7 @@ Integers read in a floating-point format says. Integers have no gradient.
 
 ## The default model
 
-Choice 7:
+The formula's own chain:
 
     E~ = exp(-x) within c ulps of its exact value,  D = fl(1 + E~),  y = fl(x / D),
 
@@ -66,18 +67,18 @@ inf = -0 where E passes even that field).
 
 ## `formula`
 
-PyTorch's silu (`Activation.cpp`, `ActivationSiluKernel.cu`), in the
-default compute format D_C: fl(x / fl(1 + exp(fl(-x)))), exp within c ulps
-in D_C's range (inf past it), as a chain of this library's operations, its
-range measured from the reference and not joined with it. Where exp(-x) or
-fl(1 + exp(-x)) may overflow, the range is taken past it by IEEE rules
-(`foundations.md`, A chain past an infinite intermediate): 1 + inf = inf, and
-x / inf is a zero of x's sign. Elsewhere fl(1 + E) rises with E = exp(-x),
-and fl(x / D) moves one way with D for each x, so each is bounded at the
-ends of its input's finite range (`foundations.md`, A step at the corners of
-its inputs' ranges): E's range comes from exp's bounds over fl(-x), itself
-bounded at the ends of x's box, each end at its own binade (`exp.md`,
-Uncertain inputs). E taken as an earlier result,
+PyTorch's silu (`Activation.cpp`, `ActivationSiluKernel.cu`), in the default
+compute format D_C: fl(x / fl(1 + exp(fl(-x)))), exp within c ulps in D_C's
+range (inf past it), as a chain of this library's operations, its range
+measured from the reference and not joined with it. Where exp(-x) or fl(1 +
+exp(-x)) may overflow, the range is taken past it by IEEE rules
+(`foundations.md`, A chain past an infinite intermediate): 1 + inf = inf, and x
+/ inf is a zero of x's sign. Elsewhere fl(1 + E) rises with E = exp(-x), and
+fl(x / D) moves one way with D for each x, so each is bounded at the ends of
+its input's finite range (`foundations.md`, A step at the corners of its
+inputs' ranges): E's range comes from exp's bounds over fl(-x), itself bounded
+at the ends of x's box, each end at its own binade (`foundations.md`,
+Elementwise library functions, Uncertain inputs). E taken as an earlier result,
 its reference plus or minus its tolerance, would reach below -1 over a box
 across which e**-x varies more than about twofold, and D would hold 0.
 

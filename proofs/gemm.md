@@ -109,7 +109,7 @@ y = fma(alpha, block, y); or alpha folded into an operand; or the whole sum
 followed by fl(fl(alpha S) + fl(beta C)) or a fused form of it. PyTorch's
 `addbmm` rounds each batch's product to the dtype, which is a chain.
 
-## Lemma G: the error of the model
+## Lemma Gm: the error of the model
 
 Let kappa = 0 when alpha's application is exact, else J (the roundings in
 one application: 1, or 2 with two channels); kappa_c = 0 when beta c is
@@ -287,14 +287,32 @@ does not overflow.
 
 **Proof.** s, the masses, N, moved and Delta are exact integers per batch
 (the same quantities matmul's tolerance uses), and C,
-Cmoved and Dc are exact per element. Lemma G gives the interval
+Cmoved and Dc are exact per element. Lemma Gm gives the interval
 [s - B, s + B] and the overflow check its flags. Under the normal standard,
 where the check passes, no rounding of a normal implementation overflows; the
 any-order form holds for every implementation of the model in which no
-rounding overflows (Lemma G), so it covers the normal implementations too, and
+rounding overflows (Lemma Gm), so it covers the normal implementations too, and
 B is the smaller of the two forms (the intersection of two intervals centered
 on s). Lemma 3 turns the interval and the flags into
 the bounds, one per part for complex values. []
+
+## An identity epilogue
+
+**Claim.** An element with alpha = 1 (1 + 0i for complex values) and
+beta c = 0 (beta = 0, or every part of c stored as exactly 0, with a radius
+of 0 and no flags) has matmul's bounds for the same A, B, compute format,
+flush, rounding, and standard (`matmul.md`, The tolerance), the root's
+rounding included.
+
+**Proof.** alpha's one channel in part p is 1 on P's part p, so applying it
+is exact wherever it is placed (step 2), and beta c is absent or an exact 0
+(step 3). Adding an exact 0 to a value gives that value, its zero's sign
+aside, which no bound tells apart; with flush, where such an addition flushes
+a value below 2**emin, that value's own rounding may flush it too. So every
+output is the plain sum of matmul's model rounded to O, and matmul's bound
+holds. No step follows the sum's root, so where F is O and `rounding` is to
+nearest its rounding is the output's own (`foundations.md`, Lemma 3, The
+root's rounding). []
 
 ## Tensor cores
 
@@ -318,7 +336,7 @@ its flags, and Lemma 3 gives the bounds, also where the reference rounds past
 the output format's largest value. With alpha = 0, A and B are not
 read and the interval is beta c rounded once, so G' and H' still bound it.
 Earlier results as inputs widen d by alpha times the deviation and by beta
-times C's radius, and M' by the same, as in Lemma G. Float32 A and B are
+times C's radius, and M' by the same, as in Lemma Gm. Float32 A and B are
 arrays of tf32 values, never earlier results, as for `matmul_mma`; C may be
 any earlier result.
 
@@ -340,7 +358,7 @@ grad_B = conj(alpha) A^H @ grad and grad_C = conj(beta) grad, each summed
 over the copies that broadcasting (and `reduce_batch`) made of its operand.
 grad_A and grad_B are gemm with beta = 0 on matmul's backward operands
 (`matmul.md`, Backward): each element is one exact value rounded once, and
-its tolerance is Lemma G's with alpha replaced by conj(alpha). PyTorch
+its tolerance is Lemma Gm's with alpha replaced by conj(alpha). PyTorch
 computes the product and then scales it by conj(alpha), which is alpha
 applied to the whole sum. grad_C is one product whose rows are grad's
 copies and whose column holds conj(beta) (`add.md`, The backward).

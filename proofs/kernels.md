@@ -7,7 +7,7 @@ and in `foundations.md`; the kernels only have to compute their quantities
 exactly. Notation as in `foundations.md`: top(x) is the integer with
 2**(top - 1) <= |x| < 2**top.
 
-## Lemma R: the read kernel
+## Lemma Kr: the read kernel
 
 `read_operand` reads an operand's values, in a float format of at most 64 bits,
 for the product kernels: integers at one main exponent, with the values below
@@ -34,7 +34,7 @@ infinity.
 The kernel reports the largest bit length of an unflagged slot, at most W: the
 product kernels' domain checks take it as the operand's width.
 
-## Lemma P: the product kernel
+## Lemma Kp: the product kernel
 
 `product.c` computes, for each output element of a real product, the terms
 t_q = a_q b_q (q < K) of row i of A's operand and row j of B's (column j of
@@ -45,7 +45,7 @@ precision and with radii, the largest W with 2 W + 2 ceil(log2 K) + 1 <= 256,
 at most 126. Write c = ceil(log2 K), so K <= 2**c.
 
 **The fast path.** Where neither row holds a flagged slot, every factor is a
-slot's integer, below 2**W in magnitude (Lemma R), so |t_q| < 2**(2 W), and the
+slot's integer, below 2**W in magnitude (Lemma Kr), so |t_q| < 2**(2 W), and the
 product of the two words, each below 2**63, is exact in the signed 128-bit
 word. Each sum is then bounded by the mass, sum |t_q| < K 2**(2 W) <= 2**(2 W + c):
 - the exact sum and every running sum (index order's, each lane's) have
@@ -74,7 +74,7 @@ sig 2**e with sig odd or a slot's integer at its operand's exponent, so every
 term is an integer times 2**f, f the sum of the two rows' smallest such
 exponents (the lowest set bit of the row's values, or the operand's exponent
 where that is lower). Its magnitude is below 2**(t - f), t the sum of the two
-rows' top bits (Lemma R's top(v), over the row). The element's integers take
+rows' top bits (Lemma Kr's top(v), over the row). The element's integers take
 as many 64-bit words as hold t - f + 2 bits(K) + 3 bits, where bits(K) >= c:
 every sum above is bounded as on the fast path with t - f in place of 2 W,
 the signed ones with one bit more, so each fits, and the two's-complement
@@ -110,7 +110,7 @@ signs; otherwise the infinity).
 `sums.c` and `finish.c` take each element's integers as multi-word values,
 whose arithmetic is exact, so the bounds' quantities are exact as well.
 
-## Lemma K: the 16-slot order
+## Lemma Kk: the 16-slot order
 
 `slots.c` puts each nonzero rounded product t of an element in the slot
 min(15, floor(Delta / p)), Delta = floor(log2((T / |t|)**16)), T the largest
@@ -132,7 +132,7 @@ ties broken by the index), and the exact products, sums and node sums are
 multi-word integers at the element's lowest exponent, so Lemma S's quantities
 are exact.
 
-## Lemma J: the attention gradient kernel
+## Lemma Kj: the attention gradient kernel
 
 `attention_grad_tol.c` bounds the backward's sums
 (`scaled_dot_product_attention_backward.md`, The tolerance) from intervals

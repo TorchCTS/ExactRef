@@ -15,11 +15,11 @@ for 0 < x < 7, Laplace's continued fraction for x >= 7, and
 erfc(-inf) is 2, and erfc(NaN) is NaN. The value is rounded once as erf's
 is (`erf.md`, Rounding it once).
 
-**Past the format.** For x**2 >= 2**21 and x > 0, erfc(x) is below
-2**-LIMIT: the kernel takes one point beyond every format there, which
-stands for the value in every rounding (`exp.md`, Far outside the format);
-for x < 0 there it is within 2**-LIMIT of 2 and below it, and the kernel
-takes [2 - 2**(1 - p), 2] for it, as erf takes [1 - 2**-p, 1].
+**Past the format.** For x**2 >= 2**21 and x > 0, erfc(x) is below 2**-LIMIT:
+the kernel takes one point beyond every format there, which stands for the
+value in every rounding (`foundations.md`, Elementwise library functions, Far
+outside the format); for x < 0 there it is within 2**-LIMIT of 2 and below it,
+and the kernel takes [2 - 2**(1 - p), 2] for it, as erf takes [1 - 2**-p, 1].
 
 ## The model, uncertain inputs, and the normal answer
 

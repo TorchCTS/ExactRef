@@ -1,6 +1,6 @@
 /* attention_gref.c: the backward's reference (proofs/scaled_dot_product_attention_backward.md, The reference output).
    Per output row the exact analysis (kept keys, special values, equal-logit groups, the dS = 0 test) and the first
-   enclosure of P and dS from Lemma D's weights; per element of the gradients its special value, rational part, count
+   enclosure of P and dS from Lemma Dt's weights; per element of the gradients its special value, rational part, count
    of irrational terms and enclosure, decided at the end or left to the refinement. */
 #include <stdlib.h>
 #include <string.h>
@@ -282,7 +282,7 @@ int att_gref_tile_rows(att_gref_group *g, const att_gref_call *c, size_t r0, siz
     product_sums ps;
     product_sums_init(&ps);
     int rc = att_row_reserve(&w, S, g->Ev);
-    /* the weights from Lemma D's tables when the scores fit one-word slots, else from Lemma X */
+    /* the weights from Lemma Dt's tables when the scores fit one-word slots, else from Lemma X */
     int tabled = a->tables && !q->flagged_count && !q->slots_hi && !k->flagged_count && !k->slots_hi;
     unsigned char *dps = malloc(S ? S : 1), *brk = malloc(S ? S : 1);
     size_t *perm = malloc((S ? S : 1) * sizeof *perm);
@@ -366,7 +366,7 @@ int att_gref_tile_rows(att_gref_group *g, const att_gref_call *c, size_t r0, siz
         if (!n) continue; /* every P is 0, so every dS */
         /* the logits' order (groups of equal logits, as the forward's exact cases: equal scores, with a float mask equal
            (score, mask value) pairs for sigma = 1/sqrt(E), sigma s + b as rationals for a rational sigma, b for sigma 0)
-           and the weights' bounds p_j <= 2**F w_j <= p_j + h_j relative to the row's reference logit: from Lemma D's
+           and the weights' bounds p_j <= 2**F w_j <= p_j + h_j relative to the row's reference logit: from Lemma Dt's
            tables with one-word scores, else from the exact scores and Lemma X (The first enclosure) */
         int rational = a->mask_float && a->den.n && a->sign;
         dyad nn, dd;

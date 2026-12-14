@@ -1,4 +1,5 @@
-"""Matrix exponential ``exp(A) = sum_k A**k / k!``."""
+"""Matrix exponential ``exp(A) = sum_k A**k / k!``, and its Frechet derivative (``proofs/matrix_exp.md`` and
+``proofs/matrix_exp_frechet.md``)."""
 
 from __future__ import annotations
 

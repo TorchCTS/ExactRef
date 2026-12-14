@@ -6,7 +6,7 @@ bounds every correct implementation, for real, integer, bool, and complex inputs
 
 Every statement below is about one element, whose input is written x. The
 compute format is C and the output format is O. `ulps` is u, in units of C's
-last place; its default is 1, as exp's is (`exp.md`).
+last place; its default is 1 (`foundations.md`, Elementwise library functions).
 
 ## The reference output
 
@@ -45,9 +45,9 @@ and the kernel puts the same point in its place.
 
 ## The model, uncertain inputs, and the normal answer
 
-expm1 increases, and `exp.md`'s sections The model, Uncertain inputs, and
-The normal answer hold for it as written, with Lemma J in Lemma X's place.
-Three points are expm1's own.
+expm1 increases, and the sections of `foundations.md`, Elementwise library
+functions (The model, Uncertain inputs, and The normal answer), hold for it as
+written, with Lemma J in Lemma X's place. Three points are expm1's own.
 
 - expm1 takes both signs, so no value of S(v) is left out.
 - An uncertain input's range maps end to end; an end that is 0 gives 0, an
@@ -79,9 +79,9 @@ is the chain's.
 
 ## Complex inputs
 
-`exp.md`, Complex inputs, states the forms, the bounds, uncertain inputs, and
-the normal answer for all six functions. This section gives
-expm1's parts and sequences.
+`foundations.md`, Elementwise library functions, Complex inputs, states the
+forms, the bounds, uncertain inputs, and the normal answer for all six
+functions. This section gives expm1's parts and sequences.
 
 **The two parts.** expm1(z) = (e**x cos y - 1) + i e**x sin y. The
 imaginary part is exp's. The real part is the sum
@@ -107,26 +107,26 @@ expression and the normal answer runs the sequence; the imaginary part,
 +0 times sin y, is the reference's zero. `difference` gives
 fl(fl(+0 cos y) - 1) = -1 exactly there, its special value.
 
-**The standard model** is PyTorch's formula as its Linux CPU computes it:
-h = sin(y / 2); the real part <expm1(x) cos y - fl(fl(2 h) h)>, a two-term
-sum whose first product may be fused; the imaginary part
-fl(exp(x) sin y). The normal answer (`exp.md`, Complex inputs) is this
-formula with h = sin(fl(y / 2)) and both products rounded:
-(fl(fl(expm1(x) cos y) - fl(fl(2 h) h)), fl(exp(x) sin y)).
+**The standard model** is PyTorch's formula as its Linux CPU computes it: h =
+sin(y / 2); the real part <expm1(x) cos y - fl(fl(2 h) h)>, a two-term sum
+whose first product may be fused; the imaginary part fl(exp(x) sin y). The
+normal answer (`foundations.md`, Elementwise library functions, Complex inputs,
+The normal answer) is this formula with h = sin(fl(y / 2)) and both products
+rounded: (fl(fl(expm1(x) cos y) - fl(fl(2 h) h)), fl(exp(x) sin y)).
 
-**`difference`** is Metal's kernel. With an imaginary part of 0 it is the
-real kernel: the library function below 0.1 in magnitude and fl(exp(x) - 1)
-from there (the same for a real input; an input whose range holds the
-threshold takes both). Below 1e-2 in magnitude it is
-(expm1(fl(x + log(cos y))), fl(exp(x) sin y)), and elsewhere exp's model
-less 1. The comparisons with 1e-2 and 0.1 are taken both ways within a few
-percent of the threshold. Its special values are Metal's (`exp.md`, Metal's
-special values). MPS's own kernel computes otherwise on the real axis of a
-complex input: there it gives values up to thousands of units off (0.6487236
-for 0.5 + 0j in complex64, where the reference is 0.6487213, and about 1,475
-units at 88 + 0j), though its
-source names a routine within one unit and its real kernel gives 0.6487212.
-That is a defect in the kernel, which this model does not follow.
+**`difference`** is Metal's kernel. With an imaginary part of 0 it is the real
+kernel: the library function below 0.1 in magnitude and fl(exp(x) - 1) from
+there (the same for a real input; an input whose range holds the threshold
+takes both). Below 1e-2 in magnitude it is (expm1(fl(x + log(cos y))),
+fl(exp(x) sin y)), and elsewhere exp's model less 1. The comparisons with 1e-2
+and 0.1 are taken both ways within a few percent of the threshold. Its special
+values are Metal's (`foundations.md`, Elementwise library functions, Complex
+inputs, Metal's special values). MPS's own kernel computes otherwise on the
+real axis of a complex input: there it gives values up to thousands of units
+off (0.6487236 for 0.5 + 0j in complex64, where the reference is 0.6487213, and
+about 1,475 units at 88 + 0j), though its source names a routine within one
+unit and its real kernel gives 0.6487212. That is a defect in the kernel, which
+this model does not follow.
 
 **The backward.** grad_z = grad (conj(expm1(z)) + 1) = grad conj(exp(z)):
 exp's reference. On the real axis the multiplier's imaginary part is

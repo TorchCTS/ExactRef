@@ -71,6 +71,8 @@ from .elementary.power import pow, rsqrt, sqrt
 from .elementary.trig import cos, sin
 from .linalg.matrix_function import matrix_exp, matrix_exp_frechet
 from .linalg.products import gemm, matmul
+from .linalg.factorization.cholesky import cholesky
+from .linalg.solve import solve_triangular
 from .nn.activation import gelu, silu, softplus
 from .nn.attention import scaled_dot_product_attention
 from .nn.conv import convolution
@@ -169,8 +171,10 @@ __all__ = [
     "matmul",
     "gemm",
     "scaled_dot_product_attention",
+    "cholesky",
     "matrix_exp",
     "matrix_exp_frechet",
+    "solve_triangular",
     "any_of",
     "bool_",
     "int8",

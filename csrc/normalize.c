@@ -610,38 +610,11 @@ done:
     return rc;
 }
 
-/* The square root of x y for positive dyadics, where it is a dyadic: *square says whether. */
-static int exact_root_of_product(dyad *s, int *square, const dyad *x, const dyad *y) {
-    dyad pr;
-    bigint odd, r;
-    dyad_init(&pr);
-    big_init(&odd);
-    big_init(&r);
-    int rc = dyad_mul_exact(&pr, x, y);
-    *square = 0;
-    if (!rc) {
-        int64_t tz = big_trailing(&pr.m), e = pr.e + tz;
-        if (!(e & 1) && !(rc = big_shr(&odd, &pr.m, tz, 0)) && !(rc = big_isqrt(&r, square, &odd)) && *square) rc = dyad_from_big(s, &r, e / 2);
-    }
-    dyad_free(&pr);
-    big_free(&odd);
-    big_free(&r);
-    return rc;
-}
-
-/* What a product with x must share for the product to be a square: the parity of x's exponent and its odd part
-   modulo 8 (an odd square is 1 modulo 8, so two odd parts with a square product agree modulo 8). */
-static int square_key(const dyad *x) {
-    int64_t tz = big_trailing(&x->m);
-    return (int)((x->e + tz) & 1) | big_bit(&x->m, tz + 1) << 1 | big_bit(&x->m, tz + 2) << 2;
-}
-
 /* The weight's gradient for the columns j < n with only[j] set, which one enclosure left undecided: an output per
    such column, in order. The sum over the rows of c_r sqrt(K / V_r) is decided exactly by classes of roots
    (foundations.md, Sums of square roots): rows r and r' are in one class where V_r V_r' is the square of a rational,
    and then sqrt(K / V_r) = sqrt(K / V_0) sqrt(V_0 V_r) / V_r for the class's first row 0, so the class's terms sum
-   to a rational C times sqrt(K / V_0). Roots of different classes are linearly independent over the rationals, and
-   at most one class has a rational root. So the sum is 0 where every C is 0 (+0, or -0 rounding toward negative);
+   to a rational C times sqrt(K / V_0) (rootsum.c). So the sum is 0 where every C is 0 (+0, or -0 rounding toward negative);
    with one C not 0 it is the single root sign(C) sqrt(C**2 K / V_0), rounded as root_offset_store rounds one; with
    more it is irrational, and its enclosure is refined until it is decided, which always ends. The classes depend
    on the rows alone and are formed once. */
@@ -652,13 +625,12 @@ int norm_weight_gradient_exact(unsigned char *enc, unsigned char *fl, unsigned c
     big_init(&o.bits);
     big_init(&o.zero);
     columns k;
-    size_t rows = s->rows, slots = rows ? rows : 1, distinct = 0, classes = 0;
-    /* by row: its distinct denominator. By distinct denominator: a row that has it, its key, its class, and
-       sqrt(V_0 V) for its class's first. By class: its first distinct denominator. */
-    size_t *group = malloc(slots * sizeof *group), *row_of = malloc(slots * sizeof *row_of), *cls = malloc(slots * sizeof *cls),
-           *rep = malloc(slots * sizeof *rep);
-    int *key = malloc(slots * sizeof *key);
-    dyad *root = malloc(slots * sizeof *root), *A = malloc(slots * sizeof *A), *N = malloc(slots * sizeof *N), *D = malloc(slots * sizeof *D);
+    size_t rows = s->rows, slots = rows ? rows : 1, distinct = 0;
+    /* by row: its distinct denominator. By distinct denominator: a row that has it; their classes in rc_ */
+    size_t *group = malloc(slots * sizeof *group), *row_of = malloc(slots * sizeof *row_of);
+    rootclasses rc_;
+    rootclasses_init(&rc_);
+    dyad *A = malloc(slots * sizeof *A), *N = malloc(slots * sizeof *N), *D = malloc(slots * sizeof *D);
     dyad c, t, u, sl, sh, num, den;
     dyad *all[] = {&c, &t, &u, &sl, &sh, &num, &den};
     init_dyads(all, sizeof all / sizeof *all);
@@ -667,12 +639,11 @@ int norm_weight_gradient_exact(unsigned char *enc, unsigned char *fl, unsigned c
     dyad_init(&xv.v);
     entry e;
     int rc = 0, made = 0;
-    if (!group || !row_of || !cls || !rep || !key || !root || !A || !N || !D) {
+    if (!group || !row_of || !A || !N || !D) {
         rc = EXACTREF_NOMEM;
         goto done;
     }
     for (size_t i = 0; i < slots; i++) {
-        dyad_init(&root[i]);
         dyad_init(&A[i]);
         dyad_init(&N[i]);
         dyad_init(&D[i]);
@@ -685,22 +656,11 @@ int norm_weight_gradient_exact(unsigned char *enc, unsigned char *fl, unsigned c
         while (d < distinct && dyad_cmp(&k.den[r], &k.den[row_of[d]])) d++;
         group[r] = d;
         if (d < distinct) continue;
-        row_of[distinct] = r;
-        key[distinct] = square_key(&k.den[r]);
-        size_t q = 0;
-        int square = 0;
-        for (; !rc && q < classes; q++) {
-            if (key[rep[q]] != key[distinct]) continue;
-            if ((rc = exact_root_of_product(&root[distinct], &square, &k.den[row_of[rep[q]]], &k.den[r])) || square) break;
-        }
-        if (rc) break;
-        if (!square) {
-            rep[classes] = distinct;
-            q = classes++;
-            rc = dyad_copy(&root[distinct], &k.den[r]);
-        }
-        cls[distinct++] = q;
+        row_of[distinct++] = r;
+        size_t q;
+        rc = rootclasses_add(&rc_, &q, &k.den[r]);
     }
+    size_t classes = rc_.classes;
     int64_t first = (out->man_bits + 3 > 130 ? out->man_bits + 3 : 130) + 32;
     size_t at = 0;
     for (size_t j = 0; !rc && j < n / k.span; j++) {
@@ -723,9 +683,9 @@ int norm_weight_gradient_exact(unsigned char *enc, unsigned char *fl, unsigned c
         }
         for (size_t d = 0; !rc && d < distinct; d++) {
             if (!A[d].m.n) continue;
-            size_t q = cls[d];
-            const dyad *v = &k.den[row_of[d]];
-            if ((rc = dyad_mul_exact(&N[q], &N[q], v)) || (rc = dyad_mul_exact(&t, &A[d], &root[d])) || (rc = dyad_mul_exact(&t, &t, &D[q])) ||
+            size_t q = rc_.cls[d];
+            const dyad *v = &rc_.v[d];
+            if ((rc = dyad_mul_exact(&N[q], &N[q], v)) || (rc = dyad_mul_exact(&t, &A[d], &rc_.root[d])) || (rc = dyad_mul_exact(&t, &t, &D[q])) ||
                 (rc = dyad_add_exact(&N[q], &N[q], &t)))
                 break;
             rc = dyad_mul_exact(&D[q], &D[q], v);
@@ -743,7 +703,7 @@ int norm_weight_gradient_exact(unsigned char *enc, unsigned char *fl, unsigned c
         } else if (nonzero == 1) {
             /* sign(C) sqrt(N**2 K / (D**2 V_0)) */
             if ((rc = dyad_mul_exact(&num, &N[one], &N[one])) || (mode == NORM_RMS && (rc = dyad_mul_exact(&num, &num, &k.nd))) ||
-                (rc = dyad_mul_exact(&den, &D[one], &D[one])) || (rc = dyad_mul_exact(&den, &den, &k.den[row_of[rep[one]]])))
+                (rc = dyad_mul_exact(&den, &D[one], &D[one])) || (rc = dyad_mul_exact(&den, &den, &rc_.v[rc_.rep[one]])))
                 break;
             rc = root_offset_store(enc, fl, mid, at++, out, size, rnd, ovf, NULL, N[one].m.neg, &num, &den, 0);
         } else {
@@ -762,17 +722,13 @@ int norm_weight_gradient_exact(unsigned char *enc, unsigned char *fl, unsigned c
     dyad_free(&k.nd);
 done:
     for (size_t i = 0; made && i < slots; i++) {
-        dyad_free(&root[i]);
         dyad_free(&A[i]);
         dyad_free(&N[i]);
         dyad_free(&D[i]);
     }
     free(group);
     free(row_of);
-    free(cls);
-    free(rep);
-    free(key);
-    free(root);
+    rootclasses_free(&rc_);
     free(A);
     free(N);
     free(D);

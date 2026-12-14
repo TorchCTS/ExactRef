@@ -8,7 +8,7 @@ inputs.
 
 Every statement below is about one element, whose input is written x. The
 compute format is C and the output format is O. `ulps` is c, in units of C's
-last place (`exp.md`), default 1.
+last place (`foundations.md`, Elementwise library functions), default 1.
 
 ## The reference output
 
@@ -56,13 +56,13 @@ otherwise, and the reference is the function of the integer itself.
 
 ## The model, uncertain inputs, and the normal answer
 
-The model is one library function, log_gamma within c ulps of its exact
-value in C, then the rounding to O: `exp.md`'s sections The model and The
-normal answer hold for it as written, with Lemma G's enclosure in Lemma X's
-place. The function takes both signs, so no library value is clipped at
-zero. Each comparison of the value with a rational is decided from strict
-enclosures; a value equal to one would leave it undecided at the cap, and
-raise.
+The model is one library function, log_gamma within c ulps of its exact value
+in C, then the rounding to O: the sections of `foundations.md`, Elementwise
+library functions (The model and The normal answer), hold for it as written,
+with Lemma G's enclosure in Lemma X's place. The function takes both signs, so
+no library value is clipped at zero. Each comparison of the value with a
+rational is decided from strict enclosures; a value equal to one would leave it
+undecided at the cap, and raise.
 
 **Uncertain inputs.** An earlier result's box [a, b] = [x - r, x + r] (an
 integer input's box first widened by its conversion to float32, as exp's

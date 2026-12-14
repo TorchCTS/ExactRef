@@ -6,7 +6,7 @@
 
 #include "exactref.h"
 
-#define IG_WORK ((int64_t)1 << 22) /* the work cap: terms, head terms, and recurrence steps (the plan's Choice 5) */
+#define IG_WORK ((int64_t)1 << 22) /* the work cap: terms, head terms, and recurrence steps */
 #define IG_FRACTION 49             /* Q by Legendre's continued fraction from x = 49 (with x >= a + 1) */
 #define IG_FAR 726818              /* above LIMIT ln 2 = 726817.48: e**IG_FAR > 2**LIMIT */
 #define IG_TEMME_FROM 16            /* Temme's expansion is weighed against the series and the recurrence from a = 2**16 */

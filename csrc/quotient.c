@@ -2,7 +2,7 @@
    operands each element is the exact fraction x / y, so its rounding is decided by integers, and
    its model has one rounding before the output's (foundations.md, Lemma V). For complex operands
    each part is an exact fraction too, the special values are those of Smith's formulas by IEEE 754's
-   rules on exact values, and the model is Smith's method, bounded by Lemma D. */
+   rules on exact values, and the model is Smith's method, bounded by Lemma Sq. */
 #include <stdlib.h>
 
 #include "exactref.h"
@@ -732,7 +732,7 @@ int complex_quotient_normal(unsigned char *enc, const partfmt *px, const unsigne
     return rc;
 }
 
-/* Lemma D's quantities are evaluated on magnitudes, each rounded so that the bound is not
+/* Lemma Sq's quantities are evaluated on magnitudes, each rounded so that the bound is not
    understated: up, except the divisor's lower bounds. */
 typedef struct {
     const round_bound *cb; /* one rounding to nearest in the compute format (Lemma 1) */
@@ -746,7 +746,7 @@ static int rad(dyad *r, model *m, const dyad *mag) { return lean_error(r, &m->ze
 
 enum { BR_RR, BR_RMAX, BR_RHOD, BR_DMIN, BR_RS, BR_SMAX, BR_D2, BR_N0, BR_T0, BR_T1, BR_T2, BR_RHON, BR_NMAX, BR_RP, BR_K, BR_COUNT };
 
-/* One part's bound in a branch (Lemma D), from the branch's sizes in t:
+/* One part's bound in a branch (Lemma Sq), from the branch's sizes in t:
    B = K rR + (Nmax / Dmin^2) rhoD + Nmax rS + Smax rhoN + rP,
    K = (other + u rhoD + q rhoN) / Dmin^2 + u rS,
    where n0 bounds the part's numerator before its product with S, u the operand part that R
@@ -782,7 +782,7 @@ static int part_bound(dyad *B, model *m, dyad *t, const dyad *n0, const dyad *u,
     return dyad_add(B, B, &t[BR_RP], w, 1);
 }
 
-/* One branch of Smith's method (Lemma D): B[0] and B[1] bound how far the real and the imaginary
+/* One branch of Smith's method (Lemma Sq): B[0] and B[1] bound how far the real and the imaginary
    part before its final rounding are from the exact part. p is the divisor part the ratio divides
    by and q the other, with |p| in [pl, ph], pl > 0, and |q| in [ql, qh]; u and v bound the operand
    parts that R multiplies in the real and in the imaginary part; nn and mm bound |a c + b d| and

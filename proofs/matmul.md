@@ -5,14 +5,14 @@ exact product correctly rounded; `tolerance()` bounds normal accumulation and
 `tolerance(standard="any_order")` every implementation that rounds only at
 the required boundaries without overflowing; and `normal()` is the output of
 normal accumulation in index order. The notation, units and lemmas it cites
-(1 to 3, S, B, L, O, A, E and T) are in `foundations.md`; Lemmas R and P are
+(1 to 3, S, B, L, O, A, E and T) are in `foundations.md`; Lemmas Kr and Kp are
 in `kernels.md`.
 
 ## The reference output
 
 Every finite input is a dyadic rational m * 2**e. For real floating-point
 operands of at most 64 bits, the product kernel (`csrc/product.c`;
-`kernels.md`, Lemmas R and P) reads each operand's values as integers at one
+`kernels.md`, Lemmas Kr and Kp) reads each operand's values as integers at one
 main exponent, values below that range kept as flagged slots, and computes
 each output element's exact sum: in 128-bit words where every value it reads
 is a slot's integer, and otherwise in multi-word integers at the exponent of

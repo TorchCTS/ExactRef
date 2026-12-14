@@ -4,7 +4,7 @@
    index order and of lanes 2 and 4 with every node exact (proofs/foundations.md, The normal
    bound), and with flush to zero the magnitudes of the terms with a factor a flush may read as
    zero. An element whose row of A and column of B hold only main-range integers takes 128-bit
-   words (proofs/kernels.md, Lemma P); any other takes multi-word integers at its own exponent,
+   words (proofs/kernels.md, Lemma Kp); any other takes multi-word integers at its own exponent,
    or is a sum with a non-finite term, whose IEEE value it gets. */
 #include <stdlib.h>
 #include <string.h>
@@ -51,7 +51,7 @@ static int big_from_w128(bigint *x, w128 w, int is_signed) {
 }
 
 /* The main range, in bits per operand, of products of a given number of terms: the largest W
-   with 2 W + 2 ceil(log2 terms) + 1 <= 128, so that every accumulator fits 128 bits (Lemma P),
+   with 2 W + 2 ceil(log2 terms) + 1 <= 128, so that every accumulator fits 128 bits (Lemma Kp),
    and at most 62, the read kernel's one-word slots; wide (float64 operands, whose 53-bit values
    would mostly fall below that range): the same with 256 bits and two-word slots, at most 126. */
 int64_t product_main_bits(size_t terms, int wide) {
@@ -788,7 +788,7 @@ static int64_t run_count(int n, size_t q0, size_t q1) {
    running sum is held as a main part M on the main grid and a remainder 0 <= rem < u = 2**(E - f);
    in a clean block its node |M u + rem| is |M| u + rem where M >= 0 and |M| u - rem where M < 0,
    so the loop adds |M| to a 128-bit node sum and counts each sign, and rem times the difference
-   of the counts joins the node sum exactly whenever rem changes (proofs/kernels.md, Lemma P). */
+   of the counts joins the node sum exactly whenever rem changes (proofs/kernels.md, Lemma Kp). */
 static int mixed_terms(product_sums *r, const operand *a, size_t i, const operand *b, size_t j, size_t k, int what, int flush, int64_t emin,
                        size_t block) {
     const int64_t emin_a = flush ? part_flush_emin(&a->pf, emin) : 0, emin_b = flush ? part_flush_emin(&b->pf, emin) : 0; /* the read thresholds */
@@ -1685,6 +1685,26 @@ void epilogue_needs(int need[2], int need_c[2], const epilogue *x) {
     need[0] = need[1] = need_c[0] = need_c[1] = 0;
     for (int k = 0; k < x->ch.n_p[x->part]; k++) need[x->ch.p[x->part][k].q] = 1;
     for (int k = 0; k < x->ch.n_c[x->part]; k++) need_c[x->ch.c[x->part][k].q] = 1;
+}
+
+/* Whether alpha is exactly 1: a real alpha whose one channel in this call's part is +1 on P's same part. */
+static int epilogue_unit_alpha(const epilogue *x) {
+    if (!x->ch.alpha_real || x->ch.n_p[x->part] != 1) return 0;
+    const gemm_channel *s = &x->ch.p[x->part][0];
+    return s->q == x->part && !s->s.m.neg && s->s.m.n == 1 && s->s.m.w[0] == 1 && s->s.e == 0;
+}
+
+/* Whether beta c is exactly 0 at element o: beta 0, or every part of C's element stored as exactly 0, with a radius of 0
+   and no marks; v is scratch. */
+static int epilogue_c_zero(int *zero, const epilogue *x, size_t o, value *v) {
+    int rc = 0, unbounded;
+    *zero = 1;
+    for (int y = 0; !rc && *zero && epilogue_has_c(x) && y < x->ch.parts; y++) {
+        if (x->c_marks && x->c_marks[o * (size_t)x->ch.parts + (size_t)y]) *zero = 0;
+        else if (!(rc = epilogue_c(v, x, o, y))) *zero = v->kind == VALUE_FINITE && !v->v.m.n;
+        if (!rc && *zero && !(rc = epilogue_radius(v, &unbounded, x, o, y)) && x->c_radius) *zero = !unbounded && !v->v.m.n;
+    }
+    return rc;
 }
 
 /* The largest magnitude among rows r0 .. r0 + count - 1 of x, into W. */
@@ -3015,7 +3035,7 @@ static int batch_largest(dyad x[2], const operand *a, const operand *ra, const o
     return rc;
 }
 
-/* Lemma G's constants for a batch of gemm without mma, after freeing the last batch's (*ready): W, every factor's largest
+/* Lemma Gm's constants for a batch of gemm without mma, after freeing the last batch's (*ready): W, every factor's largest
    entry plus its largest radius where alpha's terms count, then g, and with the normal standard the any-order g_any;
    with gemm's accumulation alone (sb_acc), the batch's gate *may, every factor at most W, and its reach gr (gemm.md,
    Overflow): every value of one sign at most (1 + r)**(n + 2) (S + n M (a (3 + W) + a2)), n the part's leaves,
@@ -3217,8 +3237,15 @@ int product_bounds_run(unsigned char *t, unsigned char *lo_out, unsigned char *h
     /* the sum's root rounds to the output format itself, to nearest, with nothing after it: the default model or a named
        tree in the output's format, without an epilogue, a divisor or tensor cores; its rounding is then the final one
        (foundations.md, The root's rounding) */
-    int root = !epi->on && epi->divisor <= 1 && !mma->on && (order_kind == 0 || tree) && floatfmt_same(compute, f) &&
-               (rnd == ROUND_NEAREST_EVEN || rnd == ROUND_NEAREST_AWAY);
+    int root_rule = !mma->on && (order_kind == 0 || tree) && floatfmt_same(compute, f) && (rnd == ROUND_NEAREST_EVEN || rnd == ROUND_NEAREST_AWAY);
+    int root = !epi->on && epi->divisor <= 1 && root_rule;
+    /* gemm's elements whose epilogue is the identity, alpha exactly 1 and beta c exactly 0: every implementation outputs
+       the accumulation itself, so they take matmul's bound, with sb_acc and P's part as matmul's own call (gemm.md, An
+       identity epilogue); plain is the absent epilogue, plain_may matmul's batch gate */
+    int plain_ok = epi->on && !mma->on && order_kind != 4 && order_kind != 5 && epilogue_unit_alpha(epi), plain_may = MAY_TERM | MAY_SIDE;
+    size_t plain_batch = (size_t)-1;
+    epilogue plain = {0};
+    const operand *plain_b[2] = {bs[epi->on ? epi->part : 0], NULL}, *plain_rb[2] = {rbs[epi->on ? epi->part : 0], NULL};
     /* gemm's accumulation alone, for the infinities its terms may reach (infinities_meet) */
     sum_bounds sb_acc;
     int acc_ready = 0;
@@ -3274,7 +3301,21 @@ int product_bounds_run(unsigned char *t, unsigned char *lo_out, unsigned char *h
                 bounds_store(t, lo_out, hi_out, fl, at, itemsize, &tol, &low, &high, found);
             continue;
         }
-        if (epi->on && !mma->on && o / mn != batch) {
+        int plain_el = 0;
+        if (plain_ok && (rc = epilogue_c_zero(&plain_el, epi, o, &c[0]))) break;
+        if (plain_el && mn > 1 && o / mn != plain_batch) {
+            plain_batch = o / mn;
+            dyad x[2];
+            dyad_init(&x[0]);
+            dyad_init(&x[1]);
+            if (!(rc = batch_largest(x, a, ra, plain_b[0], plain_rb[0], where, plain_batch * mn)))
+                rc = terms_may(&plain_may, &x[0], &x[1], (int64_t)k, &plain, 0, 1, &sb_acc);
+            dyad_free(&x[0]);
+            dyad_free(&x[1]);
+            if (rc) break;
+        }
+        const epilogue *own = plain_el ? &plain : epi;
+        if (epi->on && !plain_el && !mma->on && o / mn != batch) {
             batch = o / mn;
             if ((rc = gemm_batch(&g, &g_any, &gemm_ready, &gr, &batch_may, a, ra, b, rbs[0], where, batch, epi, compute, flush, normal, has_p,
                                  acc_ready ? &sb_acc : NULL, w)))
@@ -3291,7 +3332,7 @@ int product_bounds_run(unsigned char *t, unsigned char *lo_out, unsigned char *h
             dyad_free(&x[1]);
             if (rc) break;
         }
-        int marks = has_p && (need[0] || need[1]) ? (row_marks ? row_marks[i] : 0) | (col_marks ? col_marks[j] : 0) : 0, possible = 0, bounded;
+        int marks = (has_p || plain_el) && (need[0] || need[1]) ? (row_marks ? row_marks[i] : 0) | (col_marks ? col_marks[j] : 0) : 0, possible = 0, bounded;
         /* through a data factor, of either sign or 0: NaN stays NaN, an infinity (or ANY) may give any of the three */
         if (marks) possible = (marks & (FLAG_PLUS_INF | FLAG_MINUS_INF | FLAG_ANY) ? FLAG_ALL : 0) | (marks & (FLAG_NAN | FLAG_ANY));
         int found, applied = 0;
@@ -3327,7 +3368,7 @@ int product_bounds_run(unsigned char *t, unsigned char *lo_out, unsigned char *h
         int what = (normal || (order_kind && order_kind != 4)) && !mma->on ? PRODUCT_NODES : PRODUCT_MASS, unbounded = 0, passed_inf = 0;
         for (int q = 0; !rc && q < 2; q++) {
             P[q] = NULL;
-            if (!has_p || !need[q]) continue;
+            if ((!has_p && !plain_el) || !need[q]) continue;
             int q_unbounded = 0;
             if ((rc = product_element(&r[q], a, i, bs[q], j, what, flush, compute->emin, order_kind && order_kind != 4 ? &order : NULL))) break;
             r[q].dev.n = 0;
@@ -3345,7 +3386,11 @@ int product_bounds_run(unsigned char *t, unsigned char *lo_out, unsigned char *h
         }
         if (rc) break;
         if (!epi->on) P[0] = &r[0];
-        if (epi->on) {
+        if (plain_el) {
+            P[0] = &r[epi->part];
+            P[1] = NULL;
+        }
+        if (epi->on && !plain_el) {
             for (int y = 0; !rc && y < 2; y++) {
                 int c_unbounded = 0;
                 if (need_c[y] && !(rc = epilogue_c(&c[y], epi, o, y))) rc = epilogue_radius(&c_radius[y], &c_unbounded, epi, o, y);
@@ -3368,17 +3413,18 @@ int product_bounds_run(unsigned char *t, unsigned char *lo_out, unsigned char *h
             if (rc) break;
             boxed = kind == VALUE_FINITE;
         }
-        if (!unbounded && boxed && (rc = element_box(&lo, &hi, &bounded, &possible, P, &sb, &g, &g_any, epi, cp, crp, a, normal, normal_flags,
-                                                     tree, mma, order_kind == 4, root, compute, w)))
+        if (!unbounded && boxed && (rc = element_box(&lo, &hi, &bounded, &possible, P, plain_el ? &sb_acc : &sb, &g, &g_any, own, cp, crp, a, normal,
+                                                     normal_flags, tree, mma, order_kind == 4, plain_el ? root_rule : root, compute, w)))
             break;
         /* the infinities the sum can meet (either standard; with products exact, mma's and exact accumulation's, only the
            inputs' and the exact value's) */
-        if (!unbounded && (rc = infinities_meet(&possible, passed_inf, P, epi, cp, crp, a, ra, i, bs, rbs, j, epi->on ? &sb_acc : &sb,
-                                                !mma->on && order_kind != 4, batch_may, order_kind, block > 0 ? (size_t)block : 1, &gr, mma->on ? mma : NULL)))
+        if (!unbounded && (rc = infinities_meet(&possible, passed_inf, P, own, cp, crp, a, ra, i, plain_el ? plain_b : bs, plain_el ? plain_rb : rbs, j,
+                                                epi->on ? &sb_acc : &sb, !mma->on && order_kind != 4, plain_el ? plain_may : batch_may, order_kind,
+                                                block > 0 ? (size_t)block : 1, &gr, mma->on ? mma : NULL)))
             break;
         /* an exact value that is not finite is an output itself: the reference, unless it is another expression's (a
            held-scalar algorithm's, proofs/multiply.md, Held scalars) */
-        if (!epi->on && r[0].kind != VALUE_FINITE) possible |= r[0].kind == VALUE_NAN ? FLAG_NAN : r[0].neg ? FLAG_MINUS_INF : FLAG_PLUS_INF;
+        if (!own->on && P[0]->kind != VALUE_FINITE) possible |= P[0]->kind == VALUE_NAN ? FLAG_NAN : P[0]->neg ? FLAG_MINUS_INF : FLAG_PLUS_INF;
         if (!rc && bounded && !epi->on && epi->divisor > 1 && !count_fits) {
             bounded = 0; /* the compute format holds the count as an infinity: nothing bounds the quotient */
             possible |= FLAG_ANY;
@@ -3440,8 +3486,8 @@ int product_bounds_run(unsigned char *t, unsigned char *lo_out, unsigned char *h
                 big_free(&dens[y]);
             }
         } else if (!rc) {
-            rc = (root ? final_bounds_root : final_bounds)(&tol, &low, &high, &found, f, f64, rnd, ovf, flush, compute->emin, bounded ? &lo : NULL,
-                                                           bounded ? &hi : NULL, &ref, w, possible);
+            rc = ((plain_el ? root_rule : root) ? final_bounds_root : final_bounds)(&tol, &low, &high, &found, f, f64, rnd, ovf, flush, compute->emin,
+                                                                                   bounded ? &lo : NULL, bounded ? &hi : NULL, &ref, w, possible);
         }
         if (rc) break;
         bounds_store(t, lo_out, hi_out, fl, at, itemsize, &tol, &low, &high, found);

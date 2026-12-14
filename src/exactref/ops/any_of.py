@@ -7,7 +7,7 @@ import functools
 from .. import _native
 from .._fenv import ieee
 from .._array import Array
-from ..formats import _part_format, complex128, float64, uint8
+from ..formats import _part_format, bool_, complex128, float64, uint8
 from ..result import Bounds, Result
 
 
@@ -43,7 +43,20 @@ def any_of(center: Result, *alternatives: Result) -> Result:
     def bounds(compute, ulps, flush, standard, workers=None):
         return _widest(first, [r._bounds_of(compute, ulps, flush, standard, workers) for r in results], workers)
 
-    return center._with_bounds(bounds)
+    covers = None
+    if any(r._covers is not None for r in results):
+        def checked(outputs, compute, ulps, flush, standard, workers=None, bounds=None):
+            # an output any member's own check accepts
+            (name,) = outputs
+            found = None
+            for r in results:
+                one = bytes(r.covers(outputs[name], compute, ulps=ulps, flush_to_zero=flush, standard=standard, workers=workers).buffer)
+                found = one if found is None else (int.from_bytes(found, "little") | int.from_bytes(one, "little")).to_bytes(len(one), "little")
+            return {name: Array(bool_, first.shape + ((2,) if first.dtype.kind == "complex" else ()), found)}
+
+        covers = checked
+
+    return center._with_bounds(bounds, covers=covers)
 
 
 _TILE = 1 << 16  # elements per call into the C, each on a worker

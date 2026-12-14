@@ -250,7 +250,7 @@ class _Stored:
 
 def _kernel_reference(grad_problem: GradProblem, out, options: dict, workers=None):
     """The gradients' encodings and exact entries by the reference kernel (``csrc/attention_gref.c``:
-    the exact analysis and the first enclosure, the weights from Lemma D's tables or Lemma X), as
+    the exact analysis and the first enclosure, the weights from Lemma Dt's tables or Lemma X), as
     ``_Stored`` per gradient, the elements it leaves undecided by gradient and block, and the call
     (``attention_gref_call``) that ``_kernel_refine`` continues."""
     p = grad_problem.problem
@@ -571,7 +571,7 @@ def kernel_bounds(grad_problem: GradProblem, out, settings: dict, compute, round
         return {name: Bounds(Array(float64, shapes[name], bytes(parts[name][0])), Array(out, shapes[name], bytes(parts[name][1])),
                              Array(out, shapes[name], bytes(parts[name][2])), Array(uint8, shapes[name], bytes(parts[name][3]))) for name in NAMES}
 
-    # a tile whose P' or dS' ends take more bits than its sums are sized for (kernels.md, Lemma J) has the call made again with ends that
+    # a tile whose P' or dS' ends take more bits than its sums are sized for (kernels.md, Lemma Kj) has the call made again with ends that
     # hold them
     ends = (0, 0)
     while True:
@@ -598,7 +598,7 @@ class _Kernel(NamedTuple):
 
 def _gtol_need(group, call) -> None:
     """A tile whose P' or dS' ends take more bits than its sums are sized for (``kernels.md``,
-    Lemma J): the call is made again with ends that hold them."""
+    Lemma Kj): the call is made again with ends that hold them."""
     need = _native.attention_gtol_tile_need(group)
     if need is not None:
         raise _Wider(need)

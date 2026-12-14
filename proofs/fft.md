@@ -484,10 +484,10 @@ and every flag.
 
 ## Backward
 
-`fft.backward(x, grad, n, axis, norm)` and the same for the other five return
-the gradient of the forward at x for the output gradient g = `grad`, with x's
-shape. x serves for its shape and format only: each forward is linear, so its
-gradient does not depend on x's values.
+`fft.backward(x, grad, n, axis, norm)` and the same for the other five (whose
+input ifft and irfft name X) return the gradient of the forward at x for the
+output gradient g = `grad`, with x's shape. x serves for its shape and format
+only: each forward is linear, so its gradient does not depend on x's values.
 
 **The gradient.** For a real-valued loss L of the forward's output y, take
 PyTorch's convention: an element's gradient is dL/dRe + i dL/dIm for a complex

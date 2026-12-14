@@ -142,7 +142,7 @@ static int ivl_exp_far(ivl *r, const ivl *y, int64_t p) {
     return rc ? rc : exp_far(&r->hi, &y->hi, p, 1);
 }
 
-/* key m's score distance from the reference key's, in units of 2**u for Lemma D's tables: *ok 0 where it is negative (a
+/* key m's score distance from the reference key's, in units of 2**u for Lemma Dt's tables: *ok 0 where it is negative (a
    key whose score passes the reference's, its mask lower) or no 128-bit integer there */
 static int score_distance(w128 *D, int *ok, const att_grow *r, const att_call *a, size_t m, dyad *t) {
     *ok = 0;
@@ -159,7 +159,7 @@ static int score_distance(w128 *D, int *ok, const att_grow *r, const att_call *a
     return 0;
 }
 
-/* e**-(|sigma| D 2**u) by Lemma D's tables: [p, p + h] 2**-F; *done 0 where it is below 2**-48 (Lemma X keeps the relative
+/* e**-(|sigma| D 2**u) by Lemma Dt's tables: [p, p + h] 2**-F; *done 0 where it is below 2**-48 (Lemma X keeps the relative
    precision there) */
 static int table_weight(ivl *w, int *done, w128 D, const att_tables *T) {
     uint64_t pw[3] = {0, 0, (uint64_t)1 << (ATT_F - 128)};
@@ -176,7 +176,7 @@ static int table_weight(ivl *w, int *done, w128 D, const att_tables *T) {
 }
 
 /* row r's intervals at precision p (Refinement), every operation's ends rounded outward at p + 64 bits: every key's
-   argument and weight (with tabled, in the first round, the weight from Lemma D's tables where they apply: a key with the
+   argument and weight (with tabled, in the first round, the weight from Lemma Dt's tables where they apply: a key with the
    reference key's mask value, so that x_m = |sigma| D 2**u, and a weight from 2**-48; else Lemma X), Z and D; the far keys' split
    (Far keys); and at the keys at need[0 .. nneed), or at every key with need NULL, P, dS, the cancellation-free dS2, and
    Delta P and Delta dS. The far keys' omega_m = e**(x_F - x_m) are enclosed by Lemma X where every key or a kept one is

@@ -1,5 +1,5 @@
 /* The attention forward's tolerance (proofs/scaled_dot_product_attention.md, The tolerance), per row of a tile:
-   the closed form, every quantity an interval of dyadics at its precision, the weights from Lemma D's tables (or
+   the closed form, every quantity an interval of dyadics at its precision, the weights from Lemma Dt's tables (or
    Lemma X without them) and exp(R) - 1 from Lemma W, a row whose validity conditions fail left to the caller
    (status 1); the step-by-step program, which bounds every row; and their constants from the call's settings. */
 #include <stdlib.h>
@@ -824,7 +824,7 @@ int att_soft_row(att_soft *sf, int *ok, att_row *w, const att_call *a, const att
         if (!rc && exp2) rc = ivl_mul(&Rs[j], &Rs[j], &ln2, p);
     }
     if (rc || fail) goto out;
-    /* the weights w_j = exp(x_j - m) from Lemma D's tables: [p_j, p_j + h_j] 2**-F, and W */
+    /* the weights w_j = exp(x_j - m) from Lemma Dt's tables: [p_j, p_j + h_j] 2**-F, and W */
     int tabled = a->tables != NULL;
     if (tabled) {
         w128 topv = scores[0];
@@ -2166,7 +2166,7 @@ static int own_key_cmp(const void *x, const void *y) {
    and at most their count, each held term being at most 1 relative to the running maximum (growth apart); own[i] is the
    largest over the split's distinct lower ends M. e**(top.lo - M) is at most 1 / R.lo of a key at M, R.lo being below
    e**(L.lo - top.hi). R.lo is 0 only where exp's clamp leaves the key 2**40 or more below the maximum (exp_clamped;
-   Lemma D's tables give positive ends) or for a key that may vanish (vanish), whose lower end is -inf (Keys that may
+   Lemma Dt's tables give positive ends) or for a key that may vanish (vanish), whose lower end is -inf (Keys that may
    vanish: it comes first, in every count), and there the count bounds. With weights, a held weight is at most 1 + rel_W
    times its weight plus abs_W growth (Rounded weights), so own[i] takes 1 + rel_W times that bound plus its key count
    times abs_W growth. */
@@ -2583,10 +2583,10 @@ int abs_sigma(dyad *lo, dyad *hi, const att_call *a, int64_t p) {
     return rc;
 }
 
-/* exp(y) rounded to the side for an end y of an interval of a computed shift of key j's logit, from Lemma D's tables
-   (attention_algorithms.md, The exponentials from Lemma D's tables): exp(y) = exp(delta) exp(c) exp(y - delta - c), with D key j's
+/* exp(y) rounded to the side for an end y of an interval of a computed shift of key j's logit, from Lemma Dt's tables
+   (attention_algorithms.md, The exponentials from Lemma Dt's tables): exp(y) = exp(delta) exp(c) exp(y - delta - c), with D key j's
    score distance from the top key's at 2**u, delta = -|sigma| D 2**u its exact logit shift, exp(delta) within [pw, pw + h] 2**-F
-   (Lemma D), c a row's exact constant (NULL: 0) with exp(c) at most ec's end on the side (NULL: 1), and the rest by Lemma W3.
+   (Lemma Dt), c a row's exact constant (NULL: 0) with exp(c) at most ec's end on the side (NULL: 1), and the rest by Lemma W3.
    sig: |sigma|'s end on the side, at p + 64 bits or more. *done 0, r unchanged, where the rest is not below 2**-4 or
    exp(delta) is below 2**-48 (there Lemma X keeps the relative precision). */
 int table_exp(dyad *r, int *done, const dyad *y, w128 D, const att_call *a, const dyad *sig, const dyad *c, const dyad *ec, int64_t p, int up) {
@@ -2679,7 +2679,7 @@ int att_prog_softmax(ivl *L, ivl *B, ivl *Y, ivl *Wt, ivl *R, unsigned char *V, 
     product_sums_init(&dev_ps);
     /* every key's score; the masked keys' logits are computed too, before the -inf, only to find an overflow */
     int masked_nan = 0, soft_unb = g->online_unbounded, pad_unb = !padded || g->online_unbounded;
-    /* the weights from Lemma D's tables where the call has them and the logits are sigma times exact scores */
+    /* the weights from Lemma Dt's tables where the call has them and the logits are sigma times exact scores */
     int tabled = a->tables && !a->mask_float && !a->uncertain && !g->flush && a->sign;
     w128 *scores = w->scores;
     if (n) memset(V, 0, n);

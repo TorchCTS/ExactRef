@@ -24,10 +24,10 @@ enclosed from Lemma D's steps (`foundations.md`), every enclosure strict:
    2**-4, so the difference loses at most 75 bits: e**(x x) and S are asked
    for 80 bits more.
 3. **x < 0.** erfcx(x) = 2 e**(x x) - erfcx(-x), with erfcx(-x) from 1 or 2;
-   erfcx(-x) <= 1 < e**(x x), so the difference is at least e**(x x), and
-   its relative width is within a factor 2 of its terms'. For x**2 >= 2**21, e**(x x) is above 2**LIMIT: the
-   kernel takes one point beyond every format above, as exp does
-   (`exp.md`, Far outside the format).
+   erfcx(-x) <= 1 < e**(x x), so the difference is at least e**(x x), and its
+   relative width is within a factor 2 of its terms'. For x**2 >= 2**21, e**(x
+   x) is above 2**LIMIT: the kernel takes one point beyond every format above,
+   (`foundations.md`, Elementwise library functions, Far outside the format).
 
 The value is rounded once from strict enclosures as erf's is (`erf.md`,
 Rounding it once): no transcendence is assumed, and an undecided element
@@ -40,12 +40,12 @@ an infinity to nearest. PyTorch's kernels return inf from about there.
 ## The model, uncertain inputs, and the normal answer
 
 As erf's: one library function within c ulps in C, then the rounding to O.
-erfcx decreases, so an earlier result's box [x - r, x + r] maps to
-[erfcx(x + r), erfcx(x - r)], each end enclosed and widened by c ulps.
-Where a library value of the upper end may pass the format's largest value
-(`exp.md`, Uncertain inputs), +inf is a possible output. A stored value
-that may be +inf may give 0, and one that may be -inf may give +inf: the
-range holds 0, and the infinity is a possible output.
+erfcx decreases, so an earlier result's box [x - r, x + r] maps to [erfcx(x +
+r), erfcx(x - r)], each end enclosed and widened by c ulps. Where a library
+value of the upper end may pass the format's largest value (`foundations.md`,
+Elementwise library functions, Uncertain inputs), +inf is a possible output. A
+stored value that may be +inf may give 0, and one that may be -inf may give
++inf: the range holds 0, and the infinity is a possible output.
 
 ## `squared`
 
@@ -55,20 +55,19 @@ x < 0
 
     2 E - F,    E = exp(fl(x x)),    F = erfcx(-x) by the fits,
 
-with x x rounded first, or 2 E alone below -6.1 where the kernel drops the
-fit (erfcx(-x) is below 2**-23 of 2 E there), and inf below -26.7 (both
-thresholds double literals compared with x). The method models it: for
-x >= 0, erfcx within `fit_ulps` (default 8 in float32, where the fits are
-within 7.86 ulps over every float32, and 9 in float64, where they reach
-8.25 ulps over 2.6 million samples and 8.5 on the GB10 fixture's 2**20
-inputs); for x < 0, fl(fl(2 E) - F) (or fl(2 E) below
--6.1) with E = exp(fl(x x)) within c ulps and F = erfcx(-x) within
-`fit_ulps`. fl(fl(2 E) - F) rises with E and falls with F, so the bounds
-are the sequence at their ends. Where a library value of E, or 2 E, may
-pass the format, inf is a possible output and the finite ones are bounded
-with the largest finite value in that end's place. An earlier result's box takes the union of the
-sequence's bounds at every value of C in it, up to 2**16 values, rounded to
-O at each end's own binade (`foundations.md`, Lemma 3).
+with x x rounded first, or 2 E alone below -6.1 where the kernel drops the fit
+(erfcx(-x) is below 2**-23 of 2 E there), and inf below -26.7 (both thresholds
+double literals compared with x). The method models it: for x >= 0, erfcx
+within `fit_ulps` (default 8 in float32, where the fits are within 7.86 ulps
+over every float32, and 9 in float64, where they reach 8.25 ulps over 2.6
+million samples and 8.5 on the GB10 fixture's 2**20 inputs); for x < 0, fl(fl(2
+E) - F) (or fl(2 E) below -6.1) with E = exp(fl(x x)) within c ulps and F =
+erfcx(-x) within `fit_ulps`. fl(fl(2 E) - F) rises with E and falls with F, so
+the bounds are the sequence at their ends. Where a library value of E, or 2 E,
+may pass the format, inf is a possible output and the finite ones are bounded
+with the largest finite value in that end's place. An earlier result's box
+takes the union of the sequence's bounds at every value of C in it, up to 2**16
+values, rounded to O at each end's own binade (`foundations.md`, Lemma 3).
 
 ## The backward
 
@@ -77,18 +76,17 @@ O at each end's own binade (`foundations.md`, Lemma 3).
 erfcx's derivative, negative everywhere, increasing (erfcx is convex), from
 -inf at -inf to 0 at +inf.
 
-**The reference.** For x >= 0, D cancels as x grows: 2 x erfcx(x) tends to
-2 / sqrt(pi), and D is about -1 / (sqrt(pi) x**2). erfcx(x) is asked for
-2 top(x) + 8 bits more than the value needs (2 / sqrt(pi) is at most about
-2 x**2 + 3 times |D|, which loses at most 2 top(x) + 2 bits), which keeps D's relative width
-(the fraction converges in few terms for large x). For x < 0 there is no
-cancellation: both terms are negative. At x = 0, D = -2 / sqrt(pi). For
-x**2 >= 2**21 and x < 0, |D| is past every format above, and the kernel takes
-one point beyond every format there. For x > 0, |D| is about
-1 / (sqrt(pi) x**2), above 2**-(2 emax + 3) for any x of a format with
-largest exponent emax, so it is always enclosed itself (for a format of
-very wide range that takes about 2 emax extra bits). D is rounded once from strict enclosures, and g D
-likewise.
+**The reference.** For x >= 0, D cancels as x grows: 2 x erfcx(x) tends to 2 /
+sqrt(pi), and D is about -1 / (sqrt(pi) x**2). erfcx(x) is asked for 2 top(x) +
+8 bits more than the value needs (2 / sqrt(pi) is at most about 2 x**2 + 3
+times |D|, which loses at most 2 top(x) + 2 bits), which keeps D's relative
+width (the fraction converges in few terms for large x). For x < 0 there is no
+cancellation: both terms are negative. At x = 0, D = -2 / sqrt(pi). For x**2 >=
+2**21 and x < 0, |D| is past every format above, and the kernel takes one point
+beyond every format there. For x > 0, |D| is about 1 / (sqrt(pi) x**2), above
+2**-(2 emax + 3) for any x of a format with largest exponent emax, so it is
+always enclosed itself (for a format of very wide range that takes about 2 emax
+extra bits). D is rounded once from strict enclosures, and g D likewise.
 
 **Special values.** At a point that is not finite there is no derivative,
 and the reference is PyTorch's formula, (2 x r - 2 / sqrt(pi)) g with r the

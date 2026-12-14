@@ -159,7 +159,7 @@ def fft(x, n: int | tuple | None = None, axis: int | tuple = -1, norm: str | Non
 
 
 @ieee
-def ifft(x, n: int | tuple | None = None, axis: int | tuple = -1, norm: str | None = None, *, dtype: Format | str | None = None,
+def ifft(X, n: int | tuple | None = None, axis: int | tuple = -1, norm: str | None = None, *, dtype: Format | str | None = None,
          rounding: Rounding = Rounding.NEAREST_EVEN, overflow: str | None = None, workers: int | None = None) -> Result:
     """Inverse discrete Fourier transform along ``axis``: ``x_k = s sum_{j<n} X_j exp(+2 pi i j k / n)``.
 
@@ -169,9 +169,9 @@ def ifft(x, n: int | tuple | None = None, axis: int | tuple = -1, norm: str | No
     JAX's forms that round where this tolerance does not budget (its ``1/n``, then its norm
     factor), as chains of calls whose tolerances bound them:
 
-    - ``jnp.fft.ifft``, ``jnp.fft.ifftn`` at "ortho" and "forward": ``multiply(ifft(x, n, axis, "backward"), c)``
+    - ``jnp.fft.ifft``, ``jnp.fft.ifftn`` at "ortho" and "forward": ``multiply(ifft(X, n, axis, "backward"), c)``
     """
-    return _transform("ifft", x, n, axis, norm, dtype, rounding, overflow, workers)
+    return _transform("ifft", X, n, axis, norm, dtype, rounding, overflow, workers)
 
 
 @ieee
@@ -206,13 +206,13 @@ def ihfft(x, n: int | tuple | None = None, axis: int | tuple = -1, norm: str | N
 
 
 @ieee
-def irfft(x, n: int | tuple | None = None, axis: int | tuple = -1, norm: str | None = None, *, dtype: Format | str | None = None,
+def irfft(X, n: int | tuple | None = None, axis: int | tuple = -1, norm: str | None = None, *, dtype: Format | str | None = None,
           rounding: Rounding = Rounding.NEAREST_EVEN, overflow: str | None = None, workers: int | None = None) -> Result:
-    """The n real values whose half spectrum is ``x``, along ``axis``:
+    """The n real values whose half spectrum is ``X``, along ``axis``:
     ``y_j = s Re(sum_{k <= n//2} c_k X_k exp(+2 pi i j k / n))``, with ``c_k = 1`` at ``k = 0``
     and (for even n) ``k = n/2``, and 2 otherwise.
 
-    ``x`` is trimmed, or padded with zeros at the end, to ``n//2 + 1`` entries along ``axis``;
+    ``X`` is trimmed, or padded with zeros at the end, to ``n//2 + 1`` entries along ``axis``;
     ``n`` defaults to ``2 (m - 1)`` for ``m`` entries. Over several axes this holds for the
     last entry of ``axis`` (the Hermitian axis), whose weight ``c_k`` applies, and the
     others transform in full, as ``fft``'s axes do. So along one axis the imaginary parts at
@@ -232,9 +232,9 @@ def irfft(x, n: int | tuple | None = None, axis: int | tuple = -1, norm: str | N
     JAX's forms that round where this tolerance does not budget (its ``1/n``, then its norm
     factor), as chains of calls whose tolerances bound them:
 
-    - ``jnp.fft.irfft``, ``jnp.fft.irfftn`` at "ortho" and "forward": ``multiply(irfft(x, n, axis, "backward"), c)``
+    - ``jnp.fft.irfft``, ``jnp.fft.irfftn`` at "ortho" and "forward": ``multiply(irfft(X, n, axis, "backward"), c)``
     """
-    return _transform("irfft", x, n, axis, norm, dtype, rounding, overflow, workers)
+    return _transform("irfft", X, n, axis, norm, dtype, rounding, overflow, workers)
 
 
 @ieee
@@ -271,11 +271,11 @@ _BACKWARD_FIRST = {
 }
 _BACKWARD_JAX = {
     "fft": '- ``jnp.fft.fft``, ``jnp.fft.fftn`` at "ortho" and "forward": ``fft.backward(x, multiply(g, c), n, axis)``',
-    "ifft": '- ``jnp.fft.ifft``, ``jnp.fft.ifftn`` at "ortho" and "forward": ``ifft.backward(x, multiply(g, c), n, axis)``',
+    "ifft": '- ``jnp.fft.ifft``, ``jnp.fft.ifftn`` at "ortho" and "forward": ``ifft.backward(X, multiply(g, c), n, axis)``',
     "rfft": '- ``jnp.fft.rfft``, ``jnp.fft.rfftn`` at every norm: ``multiply(irfft(multiply(multiply(g, c), w), n, axis), N)``; with four\n'
             '      axes or more: ``multiply(irfft(multiply(ifft(multiply(g, c), axis=outer, norm="forward"), w), n_inner, inner), N_inner)``',
     "ihfft": '- ``jnp.fft.ihfft`` at every norm: ``multiply(irfft(multiply(multiply(multiply(conj(g), inv_n), c), w), n, axis), n_r)``',
-    "irfft": '- ``jnp.fft.irfft``, ``jnp.fft.irfftn`` at "ortho" and "forward": ``irfft.backward(x, multiply(g, c), n, axis)``',
+    "irfft": '- ``jnp.fft.irfft``, ``jnp.fft.irfftn`` at "ortho" and "forward": ``irfft.backward(X, multiply(g, c), n, axis)``',
     "hfft": '- ``jnp.fft.hfft`` at every norm: ``hfft.backward(x, multiply(multiply(g, n_r), c), n, axis, "forward")``',
 }
 _JAX_NAMES = """
@@ -323,10 +323,16 @@ _BACKWARD_REST = """
 def _backward_function(op: str):
     """``op``'s standalone backward, ``op.backward``."""
 
-    @ieee
-    def backward(x, grad, n: int | tuple | None = None, axis: int | tuple = -1, norm: str | None = None, *, dtype: Format | str | None = None,
-                 rounding: Rounding = Rounding.NEAREST_EVEN, overflow: str | None = None, workers: int | None = None) -> Result:
-        return _backward(op, x, grad, n, axis, norm, dtype=dtype, rounding=rounding, overflow=overflow, workers=workers)
+    if _FORMS[op][3] == "grad_X":  # the input named X, as the registry names ifft's and irfft's
+        @ieee
+        def backward(X, grad, n: int | tuple | None = None, axis: int | tuple = -1, norm: str | None = None, *, dtype: Format | str | None = None,
+                     rounding: Rounding = Rounding.NEAREST_EVEN, overflow: str | None = None, workers: int | None = None) -> Result:
+            return _backward(op, X, grad, n, axis, norm, dtype=dtype, rounding=rounding, overflow=overflow, workers=workers)
+    else:
+        @ieee
+        def backward(x, grad, n: int | tuple | None = None, axis: int | tuple = -1, norm: str | None = None, *, dtype: Format | str | None = None,
+                     rounding: Rounding = Rounding.NEAREST_EVEN, overflow: str | None = None, workers: int | None = None) -> Result:
+            return _backward(op, x, grad, n, axis, norm, dtype=dtype, rounding=rounding, overflow=overflow, workers=workers)
 
     backward.__name__ = backward.__qualname__ = f"{op}_backward"
     backward.__doc__ = (_BACKWARD_FIRST[op] + _BACKWARD_REST.rstrip() + "\n\n    JAX's gradients in this convention, conj(vjp(conj(g))), "

@@ -50,7 +50,7 @@ exact.
 
 **Other outputs** are transcendental, so they are never a rounding boundary.
 The attention kernel encloses every such output first with the weight tables
-of Lemma D at F = 191 bits, and decides it when both ends round alike and the
+of Lemma Dt at F = 191 bits, and decides it when both ends round alike and the
 enclosure fits an exact entry. For a call without tables (the scores' span
 past 127 bits, a mask's past its tables, or an operand with flagged or
 two-word slots), and for a row whose tables' row sum is wider than 2**-20 of
@@ -103,7 +103,7 @@ p + 4 bits), rounded outward, gives |v|'s ends.
 
 Each end is a directed rounding of a value of v's sign, so it never crosses 0.
 
-**Lemma D: weights from digit tables.** Every product q_e k_je of a call is
+**Lemma Dt: weights from digit tables.** Every product q_e k_je of a call is
 a multiple of U = 2**u, u the sum of the lowest set bits of Q's and K's
 nonzero values, so every score is an integer S_j times U. In a row without
 mask values, with sigma > 0 the largest logit is at the largest kept score
@@ -317,7 +317,7 @@ Every quantity below is computed from the exact inputs as an enclosure that
 contains its formula's exact value, in the attention kernel
 (`csrc/attention_tol.c`) as intervals of dyadics rounded outward at 128 bits.
 A condition counts as true only when the enclosures prove it, and the bound
-uses their upper ends. The kernel takes the weights from Lemma D's tables: they give
+uses their upper ends. The kernel takes the weights from Lemma Dt's tables: they give
 w'_j = exp(l_j - m') with m' >= m (m' = m without mask values), and
 w_j = w'_j / exp(m - m') with exp(m - m') = max_j w'_j enclosed by the largest
 lower and the largest upper end of the w'_j (for any reference m'). Where the
@@ -737,7 +737,7 @@ vanishing combination of exponentials of algebraic numbers; by
 Lindemann-Weierstrass, if a differs from every s_g all coefficients are 0,
 which is false, and if a = s_h then 1 - n_h = 0 and every other n_g = 0, which
 leaves one key. So log(Z) is transcendental: never a rounding boundary and
-never 0. The attention kernel encloses it first from Lemma D's sums:
+never 0. The attention kernel encloses it first from Lemma Dt's sums:
 log(Z) = m + log(Z e**-m), with Z e**-m in [Zp, Zp + n h] 2**-F (with mask
 values, m' and its weights instead), m enclosed from S_top and sigma's
 enclosure, and the log of each end by Lemma Y (log is increasing). Values it

@@ -1,6 +1,6 @@
 # sqrt: proof
 
-`exactref.sqrt(z)` is the elementwise square root. This file proves that its
+`exactref.sqrt(x)` is the elementwise square root. This file proves that its
 reference output is the exact square root rounded once, and that
 `tolerance()` bounds every correct implementation, for real, integer, bool,
 and complex inputs, and that the named algorithm `sqrt_polar` bounds the
@@ -136,10 +136,10 @@ model's implementations, so it lies within the tolerance.
 
 ## The backward
 
-With the output gradient g, grad_z = g / (2 sqrt(x)). For finite g != 0 and
+With the output gradient g, grad_x = g / (2 sqrt(x)). For finite g != 0 and
 x > 0, with g = G 2**a and x = M 2**e,
 
-    grad_z = sign(g) sqrt(g**2 / (4 x)) = sign(g) sqrt(G**2 / M) 2**(a - 1 - e / 2),
+    grad_x = sign(g) sqrt(g**2 / (4 x)) = sign(g) sqrt(G**2 / M) 2**(a - 1 - e / 2),
 
 Lemma R's form with n = G**2 and d = M (and a factor of 2 moved into n or d
 when e is odd). The reference is its one rounding to O, in every rounding

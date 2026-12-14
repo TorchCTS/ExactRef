@@ -31,12 +31,13 @@ sigmoid(NaN) = NaN.
 **Integer and bool inputs.** As exp's: float32 unless `dtype` says
 otherwise, and the reference is the function of the integer itself.
 
-**Just inside 1, and far below.** For a large x the value is within less
-than any precision of 1 and below it, and is rounded from the unit interval
-that ends at 1, as tanh's is (`tanh.md`, Just inside 1); for x >= 2**21 the
-kernel takes [1 - 2**-p, 1] itself. For x <= -2**21 the value is below
-exp(x) and below every format's smallest step, and the kernel puts a point
-there in its place (`exp.md`, Far outside the format).
+**Just inside 1, and far below.** For a large x the value is within less than
+any precision of 1 and below it, and is rounded from the unit interval that
+ends at 1, as tanh's is (`tanh.md`, Just inside 1); for x >= 2**21 the kernel
+takes [1 - 2**-p, 1] itself. For x <= -2**21 the value is below exp(x) and
+below every format's smallest step, and the kernel puts a point there in its
+place (`foundations.md`, Elementwise library functions, Far outside the
+format).
 
 ## The model
 
@@ -55,23 +56,22 @@ the model's output is 0, though the exact value is a positive subnormal
 number, and PyTorch returns that 0.
 
 **The bounds.** y falls as s grows, s grows with t, and every rounding is
-monotone. So over the values t may take, a run of neighbouring values of C
-from t_lo to t_hi together with exp(-x) itself (`exp.md`, The model), the
-greatest output comes from the least t, the least of 1 + t and its
-rounding, and the greatest of the reciprocal and its rounding; the least
-output from the greatest of each. The kernel forms those two sums
-(`sum_end`) and gives each reciprocal, as it is and as C rounds it with
-either tie rule, to the final rounding (`add_reciprocals`). Where t is
+monotone. So over the values t may take, a run of neighbouring values of C from
+t_lo to t_hi together with exp(-x) itself (`foundations.md`, Elementwise
+library functions, The model), the greatest output comes from the least t, the
+least of 1 + t and its rounding, and the greatest of the reciprocal and its
+rounding; the least output from the greatest of each. The kernel forms those
+two sums (`sum_end`) and gives each reciprocal, as it is and as C rounds it
+with either tie rule, to the final rounding (`add_reciprocals`). Where t is
 exp(-x) itself and its sum is left unrounded, that reciprocal is sigmoid(x)
 itself, given as the dyadic that rounds as sigmoid(x) does in C and in O
 (`add_sigmoid`): the kernel holds exp(-x) only as such a dyadic for exp's
 roundings, and 1 over one plus it need not round as sigmoid(x) does, so the
-range would miss the reference where u < 1 puts every library value on one
-side of exp(-x). The finite range
-is the hull of their roundings to O, and the tolerance the larger distance
-from the reference to its ends, both exact. It is the exact worst case over
-the model's implementations. No exponential is below zero, so a t_lo that
-u ulp_C puts at or below zero gives t = 0 and y = 1.
+range would miss the reference where u < 1 puts every library value on one side
+of exp(-x). The finite range is the hull of their roundings to O, and the
+tolerance the larger distance from the reference to its ends, both exact. It is
+the exact worst case over the model's implementations. No exponential is below
+zero, so a t_lo that u ulp_C puts at or below zero gives t = 0 and y = 1.
 
 **Overflow and flush.** Where t_hi, or a value past C's largest one within
 u units of exp(-x), is not finite, y = +0 is added (NaN in a C without an
@@ -83,21 +83,20 @@ out.
 
 ## Uncertain inputs
 
-An input that is an earlier result is any value in [x_lo, x_hi]. exp(-x)
-then lies in [exp(-x_hi), exp(-x_lo)], each end by Lemma X rounded outward,
-and the library function's values within u units of it, each end widened at
-its own binade as exp's are (`exp.md`, Uncertain inputs), cut at zero.
-Where a library value may pass C's largest value it is an infinity, whose
-reciprocal is +0: the lower end of the output is 0, and the finite values
-of t end at C's largest value. The sum 1 + t and the reciprocal are taken
-on intervals, each end widened by Lemma 1 for a correct rounding at its own
-binade, the rounding being monotone (`foundations.md`, Lemma 1, One
-rounding at each end), and Lemma 3 gives the bounds. Each end is widened at
-its own binade because the interval of t may span many: at the larger end's
-binade alone, the overflow of the upper end would leave the lower end
-without its widening, and sigmoid over [-140, -60] in float32 would miss
-the value one step above sigmoid(-60) that an exponential one step below
-exp(60) gives.
+An input that is an earlier result is any value in [x_lo, x_hi]. exp(-x) then
+lies in [exp(-x_hi), exp(-x_lo)], each end by Lemma X rounded outward, and the
+library function's values within u units of it, each end widened at its own
+binade (`foundations.md`, Elementwise library functions, Uncertain inputs), cut
+at zero. Where a library value may pass C's largest value it is an infinity,
+whose reciprocal is +0: the lower end of the output is 0, and the finite values
+of t end at C's largest value. The sum 1 + t and the reciprocal are taken on
+intervals, each end widened by Lemma 1 for a correct rounding at its own
+binade, the rounding being monotone (`foundations.md`, Lemma 1, One rounding at
+each end), and Lemma 3 gives the bounds. Each end is widened at its own binade
+because the interval of t may span many: at the larger end's binade alone, the
+overflow of the upper end would leave the lower end without its widening, and
+sigmoid over [-140, -60] in float32 would miss the value one step above
+sigmoid(-60) that an exponential one step below exp(60) gives.
 
 Every value the model gives lies in [0, 1], and the range is held there:
 t >= 0, so 1 + t >= 1, and its rounding to C is at least 1, 1 being a value
@@ -154,7 +153,8 @@ is the chain's.
 
 ## Complex inputs
 
-`exp.md`, Complex inputs, states what the six functions share.
+`foundations.md`, Elementwise library functions, Complex inputs, states what
+the six functions share.
 
 **The two parts.** With e = exp(-z) = E (cos y - i sin y), E = e**-x,
 X = 1 + E cos y, and D = X**2 + (E sin y)**2 = 1 + 2 E cos y + E**2,
@@ -178,32 +178,34 @@ signs.
 sigmoid(+inf + i y) = 1 + i 0 for every y; sigmoid(-inf +- i 0) = +0 + i 0;
 every other point with a part that is not finite gives NaN + i NaN.
 
-**The standard model**: w = exp's model at -z; s = (fl(1 + w_re), w_im);
-1 / s by c10's division, Smith's method: with P the larger and q the smaller
-part of s, rat = fl(q / P), den = <q rat + P>, and the parts 1 / den and
--rat / den, the second as a product with the rounded reciprocal. Where
-either part may be the larger, both branches are taken. The normal answer
-(`exp.md`, Complex inputs) is exp's normal sequence at -z, s =
-(fl(1 + w_re), fl(0 + w_im)), and c10's division of 1 + 0i by s with every
-step rounded, as `log1p.md` writes it.
+**The standard model**: w = exp's model at -z; s = (fl(1 + w_re), w_im); 1 / s
+by c10's division, Smith's method: with P the larger and q the smaller part of
+s, rat = fl(q / P), den = <q rat + P>, and the parts 1 / den and -rat / den,
+the second as a product with the rounded reciprocal. Where either part may be
+the larger, both branches are taken. The normal answer (`foundations.md`,
+Elementwise library functions, Complex inputs, The normal answer) is exp's
+normal sequence at -z, s = (fl(1 + w_re), fl(0 + w_im)), and c10's division of
+1 + 0i by s with every step rounded, as `log1p.md` writes it.
 
 **`scaled`** has (c, -d) / <c c + d d> for s = (c, d), CUDA's (libc++'s
 division scaled by a power of two, which is exact). **`divided`** is Smith's
 method with the second part by a division, MPS's, over Metal's exp (`exp.md`,
-products) and with Metal's special values (`exp.md`, Metal's special values). **`fused`** is the
+products) and with Metal's special values (`foundations.md`, Elementwise
+library functions, Complex inputs, Metal's special values). **`fused`** is the
 standard sequence over `exp.md`'s `fused` exponential, the Windows CPU's.
 
 **Past exp's overflow.** Where a part of w is certainly an infinity
-(`exp.md`, Infinities), so is that part of s, and 1 + inf stays one. c10's
-division and Smith's method then give (0, 0) where the other part is finite
-(the ratio is a zero, the denominator an infinity), and NaN where both parts
-are infinite: no bound there. `scaled` gives NaN for an infinite part (an
-infinity over an infinity): no bound; for finite parts where c c, d d, or
-their sum is certainly past the format the denominator is an infinity and
-the parts are (0, 0). Smith's method likewise gives (0, 0) where its
-denominator <q rat + P> is certainly past the format with both parts of s
-finite (x near -88.5 in float32, -709 in float64, with both parts of w
-large); where a step may pass the format and may not, there is no bound.
+(`foundations.md`, Elementwise library functions, Complex inputs, Infinities),
+so is that part of s, and 1 + inf stays one. c10's division and Smith's method
+then give (0, 0) where the other part is finite (the ratio is a zero, the
+denominator an infinity), and NaN where both parts are infinite: no bound
+there. `scaled` gives NaN for an infinite part (an infinity over an infinity):
+no bound; for finite parts where c c, d d, or their sum is certainly past the
+format the denominator is an infinity and the parts are (0, 0). Smith's method
+likewise gives (0, 0) where its denominator <q rat + P> is certainly past the
+format with both parts of s finite (x near -88.5 in float32, -709 in float64,
+with both parts of w large); where a step may pass the format and may not,
+there is no bound.
 
 **The backward.** grad_z = grad conj((1 - s) s) with s = sigmoid(z). The
 factor (1 - s) s is e / (1 + e)**2 with e = exp(-z), even in z, and is

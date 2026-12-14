@@ -7,7 +7,7 @@ bool, and complex inputs.
 
 Every statement below is about one element, whose input is written x. The
 compute format is C and the output format is O. `ulps` is u, in units of C's
-last place; its default is 1, as exp's is (`exp.md`).
+last place; its default is 1 (`foundations.md`, Elementwise library functions).
 
 ## The reference output
 
@@ -33,9 +33,9 @@ narrower than the input's format.
 
 ## The model, uncertain inputs, and the normal answer
 
-log increases on (0, inf), and `exp.md`'s sections The model, Uncertain
-inputs, and The normal answer hold for it as written, with Lemma Y in Lemma
-X's place. Three points are log's own.
+log increases on (0, inf), and the sections of `foundations.md`, Elementwise
+library functions (The model, Uncertain inputs, and The normal answer), hold
+for it as written, with Lemma Y in Lemma X's place. Three points are log's own.
 
 - log takes both signs, so no value of S(v) is left out: where u ulp_C(v)
   reaches past zero, the values of the other sign are in S(v).
@@ -61,8 +61,9 @@ quotient's sign at an infinite x. Integer inputs have no gradient.
 
 ## Complex inputs
 
-`exp.md`, Complex inputs, states what the six functions share. For
-z = x + i y not zero, log(z) = log|z| + i atan2(y, x).
+`foundations.md`, Elementwise library functions, Complex inputs, states what
+the six functions share. For z = x + i y not zero, log(z) = log|z| + i atan2(y,
+x).
 
 **The two parts.** The real part is log(x**2 + y**2) / 2, with the sum of
 squares formed exactly (a dyadic), by Lemma Y: transcendental unless
@@ -90,31 +91,32 @@ of |x| and |y|, the real part is fl(log1p(d) / 2), where
 - d = a**2 + b**2 - 1 rounded once if a is in [1/2, 1) and <a a + b b> is at
   least 1/2;
 
-and elsewhere log(hypot(a, b)); where glibc scales the parts first, by
-2**-1 past half of C's largest value (b to 0 below twice the smallest normal
-number) or by 2**p (p the precision) with both parts below the smallest
-normal number, fl(log(hypot(a', b')) - fl(scale ln 2)) of the scaled parts,
-with ln 2 as C holds it (M_LN2), the logarithm within its `ulps` of
-log(hypot(a', b')). The branches are decided on the exact a a + b b, which
-the comparison's 2**-20 margin covers, so a sum past C's range only selects
-a branch. The imaginary part is
-atan2(y, x). Over a box, the real part's bound is the hull of every branch
-some point of the box selects (`clog_branches`), each over the box; d grows
-with a and with b, so each branch's range comes from the box's ends, and the
-comparison with 1/2 is taken both ways within 2**-20 of it. Next to the unit
-circle this model is a few units wide. The normal answer (`exp.md`, Complex
-inputs) is glibc's branch at the point, with <a a + b b> compared with 1/2
-as fl(fl(a a) + fl(b b)), and with the scaled step as glibc computes it,
-fl(log(hypot(a, b)) - fl(scale fl(ln 2))) for the power of two 2**-scale;
-at a zero z it is -inf with an imaginary part of pi or 0 by x's sign bit,
-taking y's sign.
+and elsewhere log(hypot(a, b)); where glibc scales the parts first, by 2**-1
+past half of C's largest value (b to 0 below twice the smallest normal number)
+or by 2**p (p the precision) with both parts below the smallest normal number,
+fl(log(hypot(a', b')) - fl(scale ln 2)) of the scaled parts, with ln 2 as C
+holds it (M_LN2), the logarithm within its `ulps` of log(hypot(a', b')). The
+branches are decided on the exact a a + b b, which the comparison's 2**-20
+margin covers, so a sum past C's range only selects a branch. The imaginary
+part is atan2(y, x). Over a box, the real part's bound is the hull of every
+branch some point of the box selects (`clog_branches`), each over the box; d
+grows with a and with b, so each branch's range comes from the box's ends, and
+the comparison with 1/2 is taken both ways within 2**-20 of it. Next to the
+unit circle this model is a few units wide. The normal answer
+(`foundations.md`, Elementwise library functions, Complex inputs, The normal
+answer) is glibc's branch at the point, with <a a + b b> compared with 1/2 as
+fl(fl(a a) + fl(b b)), and with the scaled step as glibc computes it,
+fl(log(hypot(a, b)) - fl(scale fl(ln 2))) for the power of two 2**-scale; at a
+zero z it is -inf with an imaginary part of pi or 0 by x's sign bit, taking y's
+sign.
 
-**`hypot`** is (log(hypot(x, y)), atan2(y, x)) everywhere, the macOS CPU's
-and CUDA's sequence. Next to the unit circle hypot's one rounding is a large
-part of |z| - 1, so the real part loses its value there (errors past ten
-million units were measured), and this model's bound is that wide.
-**`sqrt_sum`** has log(sqrt(<x x + y y>)) for the real part, MPS's, with
-Metal's special values (`exp.md`, Metal's special values).
+**`hypot`** is (log(hypot(x, y)), atan2(y, x)) everywhere, the macOS CPU's and
+CUDA's sequence. Next to the unit circle hypot's one rounding is a large part
+of |z| - 1, so the real part loses its value there (errors past ten million
+units were measured), and this model's bound is that wide. **`sqrt_sum`** has
+log(sqrt(<x x + y y>)) for the real part, MPS's, with Metal's special values
+(`foundations.md`, Elementwise library functions, Complex inputs, Metal's
+special values).
 
 **`norm_log1p`** is MSVC's sequence, the Windows CPU's: the imaginary part
 atan2(y, x), and the real part `_Log_hypot` of a >= b, the parts'

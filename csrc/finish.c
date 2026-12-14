@@ -392,7 +392,7 @@ int final_bounds(bigint *tol, bigint *low, bigint *high, int *flags, const float
 }
 
 /* final_bounds with each end of x widened by the final rounding's error at its own binade (widened), for an x that
-   spans many binades (the exponentials' ranges, proofs/exp.md, Uncertain inputs) */
+   spans many binades (the exponentials' ranges, proofs/foundations.md, Elementwise library functions, Uncertain inputs) */
 int final_bounds_each(bigint *tol, bigint *low, bigint *high, int *flags, const floatfmt *out, const floatfmt *f64, int rnd, int ovf, int flush,
                       int64_t compute_emin, const dyad *x_lo, const dyad *x_hi, const bigint *reference, int64_t w, int possible) {
     return bounds_of(tol, low, high, flags, out, f64, rnd, ovf, flush, compute_emin, x_lo, x_hi, reference, w, possible, 1, 0);

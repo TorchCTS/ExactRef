@@ -1,10 +1,10 @@
 /* The elementary functions of a complex argument: the reference of exp, expm1, log, log1p, sigmoid and tanh
-   (internal; the Complex inputs sections of proofs/exp.md to proofs/tanh.md). Each part of a value is one of four
-   forms: a special value or a zero; an exactly known dyadic; a value inside a dyadic interval; or an exactly known
-   dyadic plus an offset inside an interval, for the values that lie closer to -1 or 1 than any precision resolves
-   (foundations.md, Deciding a rounding by a sign). A part that is not exactly known is irrational
-   (foundations.md, Transcendental values), so refining its enclosure decides its rounding; past the cap the
-   kernel gives EXACTREF_UNDECIDED. */
+   (internal; proofs/foundations.md, Elementwise library functions, Complex inputs, and the Complex inputs sections
+   of proofs/exp.md to proofs/tanh.md). Each part of a value is one of four forms: a special value or a zero; an
+   exactly known dyadic; a value inside a dyadic interval; or an exactly known dyadic plus an offset inside an
+   interval, for the values that lie closer to -1 or 1 than any precision resolves (foundations.md, Deciding a
+   rounding by a sign). A part that is not exactly known is irrational (foundations.md, Transcendental values), so
+   refining its enclosure decides its rounding; past the cap the kernel gives EXACTREF_UNDECIDED. */
 #include <stdlib.h>
 #include <string.h>
 
@@ -79,8 +79,8 @@ static int iv_shift(ivl *x, int64_t s) {
 }
 
 /* A part beyond every format: past the largest value (far > 0) or below the smallest step, with the sign given.
-   It stands for the value in every rounding and in the exact entry, and is not the value (exp.md, Far outside
-   the format). */
+   It stands for the value in every rounding and in the exact entry, and is not the value (proofs/foundations.md, Elementwise library functions,
+   Far outside the format). */
 static int set_beyond(cpart *p, int far, int sign) {
     p->form = P_INTERVAL;
     return iv_set(&p->x, sign < 0 ? -1 : 1, far > 0 ? 4 * EXACT_LIMIT : -4 * EXACT_LIMIT);
@@ -821,8 +821,9 @@ static int part_join(cmodel *m, ivl *r, int *have, int *state, const ivl *v, int
     return rc;
 }
 
-/* x as a library function receives it (exp.md, The model: the library rule): a value of C, so an operation's result
-   (rounded, or left unrounded) or a library value is snapped inward to C's grid, which keeps every rounded value in it.
+/* x as a library function receives it (proofs/foundations.md, Elementwise library functions, Complex inputs, The
+   library rule): a value of C, so an operation's result (rounded, or left unrounded) or a library value is snapped
+   inward to C's grid, which keeps every rounded value in it.
    The model's inputs are read as given, not through this. An interval with no value of C inside is left as it is. */
 static int as_argument(cmodel *m, ivl *x) {
     dyad a, c;

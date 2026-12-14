@@ -360,7 +360,7 @@ static int in_reach(int *in, library_cmp cmp, const void *v, const value *g, con
 }
 
 /* found = library_values' value on one side where the bounds a and b of |v| +- delta round to different values,
-   outer and inner, outer the one further out (proofs/exp.md, Finding c_lo and c_hi): going from outer toward inner
+   outer and inner, outer the one further out (proofs/foundations.md, Elementwise library functions, Finding c_lo and c_hi): going from outer toward inner
    the values are out of reach up to a point and in reach from there on, and found is the first in reach, on the
    format's grid at its own binade. Where delta reaches a binade or more below |v| many values may lie between outer
    and inner, so the search halves the run of positions; an inner past the largest value (the lowest side only) is
@@ -417,7 +417,7 @@ done:
 }
 
 /* The values of the compute format a library function within ulps_num / ulps_den units of
-   the exact |v| may return (proofs/sqrt.md, The model; proofs/exp.md, The model): the lowest and the highest, as values
+   the exact |v| may return (proofs/sqrt.md, The model; proofs/foundations.md, Elementwise library functions, The model): the lowest and the highest, as values
    (the lowest can be a zero or negative for a large ulps), and *over where one past the largest
    finite value is within reach. With ulps 1/2 the function is correctly rounded: the nearest
    value, or both neighbours at a tie, either of which is not finite where the root overflows. pt is |v|'s point (the dyadic that rounds as |v| does at a precision of at least the

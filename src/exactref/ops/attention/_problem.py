@@ -206,7 +206,7 @@ class Problem:
         return found
 
     def kernel_tables(self, q, k, v) -> tuple[object | None, int]:
-        """Lemma D's tables and their unit for the kernels, ``(tables, u)``, from the operands
+        """Lemma Dt's tables and their unit for the kernels, ``(tables, u)``, from the operands
         (``_native.attention_tables``); ``(None, 0)`` where the call has none, and the kernels then
         take each weight from Lemma X."""
         found = _native.attention_tables(q, k, v, self.kernel_scale, self.E, *self.kernel_mask_args())

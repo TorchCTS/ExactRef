@@ -9,8 +9,9 @@ enclosures and decides a rounding by a sign, directed dyadic arithmetic and
 the enclosures of ln 2, exp, log, pi, cos, sin, and the arctangent (Lemmas
 Q, X, W, W3, Y, M, Z, and K), the normal standard (Lemmas S, B, L, O and A, exact terms in Lemma U,
 few terms in Lemma F, and one rounded value in Lemma V), the normal answer
-(Lemma E), a sum divided by a count (Lemma P), results as inputs, and the
-square root of a fraction rounded by integers (Lemma R).
+(Lemma E), a sum divided by a count (Lemma P), results as inputs, the
+square root of a fraction rounded by integers (Lemma R), and the model,
+uncertain inputs, and normal answer the elementwise library functions share.
 
 ## Notation
 
@@ -2408,9 +2409,8 @@ real for every a when x > 0 and for an integer a when x < 0). Intervals are
 rounded outward at w = p + 72 + 2 top(|a|) + top(|x|) bits (room for the
 logarithms' magnitudes and up to 2**22 terms); log Gamma by Lemma G, logs by
 Lemma Y, exponentials by Lemma X. Every step counts terms, head terms, and
-recurrence steps against the work cap of 2**22 (the plan's Choice 5), and
-no finite element reaches it: steps 1 and 2 (a > 0) hand an element to
-step 6 where Temme's expansion costs less than their own work, estimated
+recurrence steps against the work cap of 2**22, and no finite element
+reaches it: steps 1 and 2 (a > 0) hand an element to step 6 where Temme's expansion costs less than their own work, estimated
 before any (`temme_cost`), and wherever they would pass the cap; steps 3
 and 4 decide by their far bounds every element that would pass it (shown
 in each). The count stays as a guard: past it an element would raise
@@ -2602,7 +2602,7 @@ y != 0, `pow_classify` (`power.c`) puts |x|**y in one of four classes, with
    (Lemma Y) refined from 64 bits until it is on one side of
    +-2 LIMIT log 2 (Lemma Q). It never equals either: that would make |x|**y
    a power of two with m >= 3. The value then stands as a point beyond
-   every format on its side, as exp's far values do (`exp.md`, Far outside
+   every format on its side (Elementwise library functions, Far outside
    the format); twice LIMIT keeps it there after any factor a format holds
    (the derivatives' y and log |x|).
 2. **An exact dyadic.** For m = 1, 2**(e y) where e y is an integer. For
@@ -3197,6 +3197,269 @@ The division is by the count. An implementation that multiplies by a
 rounded reciprocal of n computes another value, which this lemma does not
 cover: it is a chain of a sum and a product (`mean.md`).
 
+## Recurrences checked by their steps
+
+A triangular solve and a Cholesky factorization compute their outputs one
+after another, each from values computed before it. Write every output
+element as one **step**:
+
+    y = last( s0 - sum_{k=1..m} f_k g_k ),
+
+with a start value s0 (an input), m products of values the implementation
+holds (inputs, or outputs of earlier steps), and a last operation:
+
+- *quotient*: y = s' / d, by a division or by a product with a rounded
+  reciprocal fl(1 / d), d an input (a triangular solve's diagonal) or an
+  earlier output (a Cholesky diagonal);
+- *root*: y = sqrt(s') (a Cholesky diagonal);
+- *unit*: y = s' (a unit diagonal).
+
+Here s' is the implementation's computed value of the sum. Its **residual**
+compares the step's output with the exact equation the step solves, on the
+implementation's own values:
+
+    quotient:  rho = d y - (s0 - sum f_k g_k)
+    root:      rho = y^2 - (s0 - sum f_k g_k)
+    unit:      rho = y - (s0 - sum f_k g_k)
+
+with f_k, g_k, d, and y the values the implementation stored. Every one of
+them is an output or an input, so the residual is computed exactly from the
+inputs and the outputs alone (`product.c`'s exact sums).
+
+The rounding model is Lemma 2's: each rounding in the compute format C is
+fl(x) = x (1 + delta) + h, |delta| <= u, |h| <= eta (u = 2**-p, eta =
+2**(emin - p), or eta = 2**emin with flush). gamma(k) = k u / (1 - k u).
+
+### Lemma Rc: a step's residual
+
+**Statement.** Let E bound |s' - s| for the sum s = s0 - sum f_k g_k with its
+m + 1 terms t_0 = s0, t_k = -f_k g_k: Lemma S with Lemma L (normal standard)
+or Lemma A (any order), each with its eta terms. Then:
+
+- quotient by division: |rho| <= E + (u |d y| + (1 + u) |d| eta) / (1 - u);
+- quotient by a rounded reciprocal, where |1 / d| >= 2**emin (the reciprocal
+  is normal): |rho| <= E + (gamma(2) |d y| + (1 + gamma(2)) |d| eta) / (1 - gamma(2));
+- quotient by a reciprocal root (Cholesky), where d = fl(sqrt(p)) is the
+  correctly rounded root of a pivot sum p and y = fl(s' w) with a normal w,
+  |w sqrt(p) - 1| <= 2 c u (within c ulps of 1 / sqrt(p)): with
+  k = (1 + 2 c u)(1 + u)^2 - 1 < 1, |rho| <= E + (k |d y| + (1 + k) |d| eta) / (1 - k);
+- any of these quotients: the largest of the bounds;
+- root: |rho| <= E + (2u + u^2) / (1 - u)^2 y^2 (no eta: a root of a
+  subnormal or normal value is not subnormal unless it is 0; with flush, a
+  subnormal s' read as 0 gives y = 0 and |rho| = |s| <= E + 2**emin, which
+  the bound takes as its flush term);
+- unit: |rho| <= E.
+
+**Proof.** Quotient by division: y = (s' / d)(1 + delta) + h, so
+d y = s' (1 + delta) + d h and rho = (s' - s) + s' delta + d h. From
+s' (1 + delta) = d y - d h, |s'| <= (|d y| + |d| eta) / (1 - u). So
+|s' delta| <= u (|d y| + |d| eta) / (1 - u), and with |d h| <= |d| eta the
+bound follows. By a reciprocal: w = fl(1 / d) = (1 / d)(1 + delta_1) (no h:
+the reciprocal is normal), y = s' w (1 + delta_2) + h_2, so
+d y = s' (1 + theta) + d h_2 with |theta| <= gamma(2) (Higham, Lemma 3.1),
+and the same steps give the bound with gamma(2) for u. By a reciprocal root:
+d = sqrt(p)(1 + delta_1), so w = (1 + epsilon)(1 + delta_1) / d with
+|epsilon| <= 2 c u, and y = s' w (1 + delta_2) + h_2 gives
+d y = s' (1 + theta) + d h_2 with |theta| <= (1 + 2 c u)(1 + u)^2 - 1 = k;
+the same steps give the bound with k for u. Root:
+y = sqrt(s') (1 + delta) (a correctly rounded root has no absolute part away
+from 0), so y^2 = s' (1 + delta)^2 and rho = (s' - s) + s' ((1 + delta)^2 - 1),
+with |s'| = y^2 / (1 + delta)^2 <= y^2 / (1 - u)^2 and
+|(1 + delta)^2 - 1| <= 2u + u^2. Unit: rho = s' - s. []
+
+A reciprocal below 2**emin (|d| > 2**-emin) gives the step no finite bound
+by this lemma; the check then judges the element by its flags alone (it is
+covered when `may_be()` allows its value). A fused multiply-add is a term of
+the sum's tree with no product rounding, which Lemma S and Lemma A already
+cover.
+
+**Complex values.** A complex step's real and imaginary parts are real sums:
+each product f g contributes the two real products of its part (Re: fr gr and
+-fi gi; Im: fr gi and fi gr), so a part's sum has 2m + 1 terms in index order
+(the start part, then each product's two terms), as matmul's normal standard
+takes complex products. Lemma S, L, or A bounds each part's sum. An
+implementation that rounds a complex product before adding it rounds a tree
+of these same terms, so the bounds hold for it too; one that computes a
+complex product from three real products (Gauss's form) adds other terms and
+is outside the model. A real diagonal (Cholesky's) scales each part as a
+real quotient. A complex quotient is bounded normwise:
+
+### Lemma Rq: a complex quotient, normwise
+
+**Statement.** Let q = x / t for complex x and t != 0, and let q' be its
+value computed in C by Smith's method (divide.md, A complex quotient), by
+the textbook formula x conj(t) / |t|^2, or as the product of x with a
+reciprocal fl(1 / t) computed by either. Away from underflow and overflow
+(each step's magnitude between 2**emin and C's largest finite value),
+
+    |q' - q| <= kappa u |q|,   kappa u = gamma(7) + gamma(2) (1 + gamma(7)) / sqrt(2)  (Smith's),
+                               kappa u = sqrt(2) gamma(4)                           (the textbook formula),
+                               kappa u = kappa_1 u + sqrt(2) gamma(2) (1 + kappa_1 u) (a reciprocal by either, kappa_1 its own)
+
+and the step's residual |t y - s| has the quotient part kappa u (|t y|) / (1 - kappa u)
+in place of Lemma Rc's, by the same argument with |s'| <= |t y| / (1 - kappa u).
+
+**Proof.** Smith's method, |c| >= |d| (the other branch exchanges c and d), with
+r = d / c (|r| <= 1) and |t|^2 = c^2 (1 + r^2): its steps (divide.md) are
+R = r (1 + e1); D = (c + d R (1 + e2))(1 + e3); S = (1 / D)(1 + e4);
+N = (a + b R (1 + e5))(1 + e6); Re = N S (1 + e7), and M, Im likewise; a fused
+product has its e2 or e5 equal to 0. Then d R (1 + e2) = (d^2 / c)(1 + t2) with
+|t2| <= gamma(2), so c + d R (1 + e2) = (|t|^2 / c)(1 + t2 r^2 / (1 + r^2)), and
+S = (c / |t|^2)(1 + f_S) with |f_S| <= gamma(4) (the factors e3, e4, and the
+inverse of 1 + t2 r^2 / (1 + r^2), whose size is at most gamma(2) / 2 <= gamma(2)).
+N = (a + b r + b r t5)(1 + e6) with |t5| <= gamma(2). So, with the exact real
+part re = (a + b r) c / |t|^2,
+
+    |Re - re| <= (|c| / |t|^2) ( |a + b r| gamma(6) + |b| |r| gamma(2) (1 + gamma(6)) ),
+
+and the imaginary part the same with |b - a r| and |a| |r|. Since
+(a + b r)^2 + (b - a r)^2 = |x|^2 (1 + r^2) and (|b| |r|)^2 + (|a| |r|)^2 = |x|^2 r^2,
+the triangle inequality on the vector of the two parts' errors gives
+
+    |q' - q| <= (|c| / |t|^2) ( gamma(6) |x| sqrt(1 + r^2) + gamma(2) (1 + gamma(6)) |x| |r| )
+             =  (|x| / |t|) ( gamma(6) + gamma(2) (1 + gamma(6)) |r| / sqrt(1 + r^2) ),
+
+which is at most the stated bound (|r| / sqrt(1 + r^2) <= 1 / sqrt(2), and
+gamma(6) <= gamma(7) leaves room for a division in place of S's reciprocal
+and product). The textbook formula's bound is Higham's (Accuracy and
+Stability of Numerical Algorithms, 2nd ed., Lemma 3.5). A reciprocal and a
+product: fl(1 / t) = (1 / t)(1 + z1) with |z1| <= kappa_1 u, and a complex
+product's normwise error is at most sqrt(2) gamma(2) (Higham, Lemma 3.5), so
+the errors compose. The residual: t q' = x (1 + z) with |z| <= kappa u, so
+t y - s = (s' - s) + s' z, and |s'| = |t y| / |1 + z| <= |t y| / (1 - kappa u). []
+
+**Below the normal range.** The bound above is relative; each rounding also loses up to eta absolutely
+(fl(x) = x (1 + delta) + h, |h| <= eta), which matters where the parts reach the subnormals. With
+|.| = |re| + |im| throughout, s' the step's computed sum, d the divisor and y the stored quotient, write
+y = (s' / d)(1 + theta) + H; the step's residual then takes |d| |H| more:
+
+- Smith's method (either branch: |c| >= |d_im|, or the parts swapped), its roundings r = fl(d_im / c) (h1),
+  den = fl(c + fl(d_im r)) (h2, h3), the numerators fl(a + fl(b r)) and fl(b - fl(a r)) (h4 to h7), and the two
+  quotients by den (h8, h9). With |d| <= sqrt 2 |den| and |den| >= max(|c|, |d_im|): h1 changes the numerators by at
+  most eta |s'| / |c| and so the quotient by sqrt 2 eta |s'| / |d| times |d|; h2 and h3 change den by 2 eta, the
+  quotient by 2 eta |y| / |den|, so |d| times that is at most 2 sqrt 2 eta |y|; h4 to h7, four absolute losses in
+  the numerators, divided by den, give 4 sqrt 2 eta; h8 and h9 give 2 |d| eta. So
+  |d| |H| <= eta (4 sqrt 2 + 2 |d| + sqrt 2 |s'| + 2 sqrt 2 |y|)(1 + gamma(4)), the products of the h with the
+  relative errors bounded by the factor.
+- The rounded reciprocal's product: w = fl(1 / d) by Smith's method on (1, 0) has, by the line above with s' = 1
+  and y = w, |d| |H_w| <= eta (5 sqrt 2 + 2 |d| + 2 sqrt 2 |w|), and |w| <= 2 (1 + gamma(4)) / |d| + |H_w|
+  (|w| |d| reaches 2 at d = a (1 + i) under this norm); then y = fl(s' w) by two products and a sum per part, six
+  roundings in all (fewer fused), so |H| <= |s'| |H_w| (1 + gamma(2)) + 6 eta and
+  |d| |H| <= eta (6 |d| + |s'| (5 sqrt 2 + 2 |d| + 4 sqrt 2 / |d| + 2 sqrt 2 |H_w|))(1 + gamma(10)).
+- The textbook formula y = (a c + b d_im, b c - a d_im) / (c**2 + d_im**2): the denominator's three roundings
+  lose at most 3 eta, relative 6 eta / |d|**2 at most (|t|**2 >= |d|**2 / 2), giving 6 eta |y| / |d|; the
+  numerators' six roundings lose at most 6 eta, divided by |t|**2: 12 eta / |d|; the two divisions 2 |d| eta. So
+  |d| |H| <= eta (2 |d| + 12 / |d| + 6 |y| / |d|)(1 + gamma(6)). A divisor with |d|**2 / 2 below 2**(emin + p)
+  may make the denominator itself subnormal or zero, with no relative bound: no step bound there.
+
+The check takes the largest of the three (an implementation may use any), with |s'| <= |s| + E + X (s the exact sum
+from the outputs and the inputs' centers, E the step's sum bound, X the inputs' radii's and a wider format's shift of
+the step). A divisor given with a radius rho_d is read anywhere in |d| -+ rho_d: the terms that grow with |d| (2 |d|,
+6 |d|, and the relative part's kq |d| |y|) take |d| + rho_d, the terms in 1 / |d| and the cutoff take |d| - rho_d,
+and where that is not positive there is no step bound. []
+
+### The step's terms for inputs given as results, and for a wider compute format
+
+**Inputs given as results.** Where an input is an earlier result, its
+values c are that result's rounded and its radius rho_c its tolerance, and the
+implementation read values within rho_c of c (Results as inputs). The
+residual is computed from c. For the implementation's own values, it differs
+by at most the sum of the start value's radius, |g_k| rho_f + |f_k| rho_g +
+rho_f rho_g over the products whose factors are inputs with radii, and
+|y| rho_d where d is an input with a radius; these are added to the bound.
+Lemma S's and Lemma A's masses take |c| + rho_c for such terms (their radii
+join moved, as Lemma S's interval terms do). A radius that is not finite
+leaves the step no finite bound.
+
+**A wider compute format.** Where C is wider than the output format O, each
+stored output y' is the rounding to O of the value y the implementation held
+in C: |y - y'| <= delta(y') = u_O |y'| / (1 - u_O) + eta_O (Lemma 1, with
+eta_O = 2**emin_O with flush), and a later step may read y or y'. The
+residual from the stored values then differs from the one from the held
+values by at most:
+
+- a quotient's or a unit's own output: |d| delta(y') (1 for a unit diagonal);
+- a root's own output: 2 |y'| delta(y') + delta(y')^2;
+- each product f g with outputs among its factors: |g| delta(f) + |f| delta(g)
+  + delta(f) delta(g), with delta = 0 for an input;
+- an earlier output used as d: |y| delta(d).
+
+These are added to the bound only where C differs from O; where they are
+equal, y' = y.
+
+### Lemma Fb: the forward bound from the steps' residuals
+
+**Triangular systems.** Let T be lower triangular with a nonzero diagonal
+(unit, or with every t_ii != 0), x = T^-1 b exact, and x' an output whose
+every step satisfies Lemma Rc: |T x' - b| <= R(|x'|), where R is the vector
+of the steps' bounds. R is affine and nondecreasing in |x'|: R(v) = r0 + G v
+with r0 >= 0 and G >= 0 (the terms in |b|, eta, and the radii, and the
+coefficients of the |x'_j|). Let Z >= |T^-1| entrywise and M = Z G. If the
+spectral radius of M is below 1,
+
+    |x' - x| <= e = (I - M)^-1 Z (r0 + G |x|).
+
+*Proof.* x' - x = T^-1 (T x' - b), so |x' - x| <= Z R(|x'|) <= Z (r0 + G |x|
++ G |x' - x|) = c + M |x' - x| with c = Z (r0 + G |x|). With rho(M) < 1,
+(I - M)^-1 = sum_k M^k >= 0, and (I - M) |x' - x| <= c gives the bound. []
+
+The code takes Z from an enclosure of T^-1, tests rho(M) < 1 by a vector
+v > 0 with M v < v (computed, then checked with upward rounding), and solves
+for e by upward-rounded iteration from that test; where no such v is found,
+the bound is infinite.
+
+**Cholesky.** Let A be Hermitian positive definite with exact factor L, and
+L' an output with a positive diagonal whose every step satisfies Lemma Rc:
+L' L'^H = A + R with |R| <= B(|L'|), B nondecreasing in |L'|. Let Z >= |L^-1|
+and Phi(K) keep the strictly lower part of K and half its diagonal. First,
+an a priori bound: the diagonal steps give
+sum_k |l'_ik|^2 <= (a_ii + B_ii) and B_ii is at most gamma(i + 2) times that
+sum plus its eta terms, so sum_k |l'_ik|^2 <= w_i with
+w_i = (a_ii + eta terms) / (1 - gamma(i + 2) - (2u + u^2) / (1 - u)^2); every
+|l'_ik| <= sqrt(w_i), and so |R| <= B0, B0 = B evaluated at |l'_ik| = sqrt(w_i).
+Let h(W) = Phi(Z B0 Z^H + W W^H). If W* = h(W*) is found by iteration from 0
+and h((1 + e) W*) < (1 + e) W* entrywise for some e > 0, then
+
+    |L' - L| <= (1 + e) |L| W*.
+
+*Proof.* For t in [0, 1], A + t R = (1 - t) A + t L' L'^H is positive
+definite (both are: L' has a positive diagonal), so L_t = chol(A + t R) exists
+and is continuous in t, with L_0 = L and L_1 = L' (the factor with a positive
+diagonal is unique). X_t = L^-1 (L_t - L) is lower triangular and
+(L + L X_t)(L + L X_t)^H = A + t R gives X_t + X_t^H + X_t X_t^H = t L^-1 R L^-H,
+so X_t = Phi(t L^-1 R L^-H - X_t X_t^H) and
+|X_t| <= Phi(Z B0 Z^H + |X_t| |X_t|^H) = h(|X_t|), since |Phi(K)| <= Phi(|K|).
+Let W+ = (1 + e) W*. The set of t in [0, 1] with |X_s| <= W+ for every
+s <= t contains 0 and is closed (continuity). If it holds at t < 1, then
+|X_t| <= h(|X_t|) <= h(W+) < W+ entrywise, so it holds a little beyond t:
+the set is open in [0, 1], hence all of it, and |X_1| <= W+. Then
+|L' - L| = |L X_1| <= |L| W+. []
+
+The a priori bound is coarse where rows of L have large entries next to small
+ones; a second pass with B evaluated at |L| + |L| W+ (a bound already proven)
+in place of B0 gives a tighter W and is again a proof, as is every further
+pass. The code makes two passes. With the inputs given as results or a wider
+compute format, B carries the terms above, and the bound holds unchanged.
+
+### Exact zeros by structure
+
+In exact arithmetic, an element of L (Cholesky) or of x (a triangular solve)
+is exactly zero where the symbolic elimination finds no path to it: for a
+triangular solve, x_ij = 0 for every j whose column of B has a zero in row i
+and in every row k < i from which T reaches row i (t_ik != 0 links k to i);
+for Cholesky, l_ij = 0 where no fill path joins i and j through earlier
+columns (the elimination graph of A's nonzero pattern), which includes every
+l_ij left of row i's first nonzero a_ik. The same holds for a product of
+matrices with such patterns (an element is zero where every product term has
+a structural zero factor) and for L^-1 (lower, (L^-1)_ic reached from c
+through L's pattern), so Cholesky's gradient L^-H M2 L^-1 is zero outside
+the pattern of those products; and a function of real values only, stored as
+complex, has exactly zero imaginary parts. *Proof:* by induction over the
+steps, each such element's step sums only products that are exactly zero
+(a factor is a structural zero) and a start value that is zero. [] The
+exact references mark these zeros without arithmetic; zeros by cancellation,
+beyond the pattern, are decided exactly by the exact paths.
+
 ## Results as inputs
 
 An operand may be an earlier result. Its values x are that result's
@@ -3269,3 +3532,279 @@ later reference is not finite. Operations whose exp or division can turn a
 non-finite value back into a finite one (attention, matrix_exp) give no bound
 where a stored value may be non-finite, and so also every finite value and
 every flag there.
+
+## Elementwise library functions
+
+The model, uncertain inputs, and normal answer of an elementwise function
+whose implementation calls one library function f, written for an f that
+increases; each function's proof cites them and states what is its own. They
+take the enclosure of v = f(x) from the function's lemma, which for exp is
+Lemma X; a function's proof names its own lemma in Lemma X's place. The
+compute format is C and the output format is O. `ulps` is u, the library
+function's accuracy in units of C's last place (Notation); its default is 1
+unless the function's proof says otherwise: the functions that PyTorch's CPU
+kernels call are within 1 unit in the last place of the exact value.
+
+### The model
+
+The model has one step before the output's rounding: a library function f
+in C, within u units in the last place of the exact value,
+
+    Q in C,    |Q - v| <= u ulp_C(v),    v = f(x).
+
+With u = 1/2 the step is a correct rounding, as `sqrt.md`, The model, takes
+it. An implementation may also leave the rounding to C out, as with every
+model rounding (Notation and Lemma V). So its value before
+the final rounding is v itself or a value of the set
+
+    S(v) = { c in C : |c - v| <= u ulp_C(v) },
+
+and its output is fl_O of that value.
+
+**The bounds.** S(v) is a run of neighbouring values of C, from a lowest
+c_lo to a highest c_hi. Rounding to O is monotone, so the outputs run from
+fl_O(min(v, c_lo)) to fl_O(max(v, c_hi)), both attained, and the reference
+fl_O(v) is among them. The finite range is those two ends, and the tolerance
+is the larger distance from the reference to them: differences of values of
+O, so exact. This is the exact worst case over the model's implementations.
+
+*Finding c_lo and c_hi* (`errors.c`'s `library_values`). A value c of C is
+in S(v) exactly when |v| <= |c| + u ulp_C(v) and |v| >= |c| - u ulp_C(v).
+ulp_C(v) is a power of two fixed by v's binade, which v's unit interval
+gives, and each side is a comparison of |v| with a rational: exact by
+Transcendental values (Comparing with a rational), and by
+exact arithmetic at the function's exact cases. The search starts from the
+unit interval's ends shifted by u ulp_C(v), rounded toward the value: where
+both ends give one value of C it is the answer. Otherwise, going from the
+outer value toward the inner one, the values of C are out of reach up to a
+point and in reach from there on, so halving that run with the comparison
+finds the first in reach, a value on C's grid at its own binade. Where
+u ulp_C(v) reaches a binade or more below v, C's grid there is finer than
+the unit interval, and the run may be many values long.
+
+**A function that is never negative.** Where f is never negative, as an
+exponential is, and u ulp_C(v) reaches below zero (a v within u of C's
+smallest steps), the values of S(v) below zero are left out and zero is the
+lowest: an implementation whose value is negative is not within the model.
+
+**Overflow of C.** Where v is past C's overflow threshold, or a value past
+C's largest one is within u units of v, the case is an infinity (NaN in a C
+without one), and its flag is set (Lemma 3).
+
+**Values far outside both formats.** A v more than 256 binary places beyond
+the larger of C's and O's largest values, or below the smaller of their
+smallest steps, is replaced by the point 256 places beyond (`stand_in`).
+u is a ratio of two integers below 2**63, so every rational the bounds
+compare v with (a value of C or O, plus or minus u ulp_C, and the thresholds
+between them) lies within 2**64 of the formats' ranges: v and the point are
+on the same side of each. The point is the middle of a unit interval that
+lies wholly beyond as well: above, 3 2**(H - 1), the middle of
+[2**H, 2**(H + 1)] for H the larger largest exponent plus 256; below, 2**L,
+the middle of [0, 2**(L + 1)] for L the smaller smallest step's exponent
+less 256. Shifted by u ulp_C, 2**(H - (p - 1)) u for C's precision p, the
+interval's ends stay at least 2**(H - (p - 1)), beyond every format, for
+u <= 2**(p - 1) - 1, as v's own do at v's binade, so each end rounds to the one value v's own ends give, and
+the search finds c_lo and c_hi at once. A larger u, a library error of the
+value's own size, is measured at the point's binade.
+
+**Integer inputs.** PyTorch first converts an integer input to float32, to
+nearest even. That conversion is a model rounding, made or left out: x is x
+itself or fl_32(x), and the outputs are those above for each of the two,
+their ranges joined (`quotient_operand_readings`).
+
+**Flush to zero.** With `flush_to_zero`, an x that is subnormal in C may be
+read as a zero of its sign, and a value below C's smallest normal number, or
+a library value that is, may be produced as zero. Each adds its case.
+
+### Far outside the format
+
+A function of a finite input can have a value far past every format: e**x
+for |x| >= 2**21 (`exp.md`, Far outside the format), and the functions built
+on it. A value beyond 2**LIMIT, or below 2**-LIMIT (LIMIT = 2**20), rounds
+to every accepted format by its sign and the rounding direction alone, and
+is stored in `exact` with its out-of-range mark (The exact output). Where
+the value is known to lie far enough beyond that bound that every factor a
+format holds keeps it there, the kernel puts a point beyond the bound in the
+value's place (`enclose`): it rounds as the value does, compares as the
+value does with every rational below 2**LIMIT and above 2**-LIMIT in
+magnitude, and gets the same entry.
+
+### Uncertain inputs
+
+An input that is an earlier result is any value within its radius of its
+midpoint: x in [x_lo, x_hi] (Results as inputs).
+
+- f is increasing, so the exact value lies in [f(x_lo), f(x_hi)], each end
+  taken by the function's lemma, rounded outward. Lemma 1 with u widens that
+  interval for the library function, and Lemma 3 gives the bounds. Where f
+  is never negative, a lower end that the widening puts below 0 is 0.
+- An exponential's interval may span many binades, so for exp and expm1
+  each end is widened at its own binade instead (A library
+  value over a positive range, In a format's range): a library
+  value of a v there lies within u ulp_C(v) of v, so the upper end becomes
+  f(x_hi) + u ulp_C(f(x_hi)), clipped to C's largest value L, and the lower
+  end the lowest of v - u ulp_C(|v|) over the interval, f(x_lo)'s or that at
+  a power of two the interval holds (the one above f(x_lo), or the largest
+  at most f(x_hi)). With flush, a lower end that is positive and below C's
+  smallest normal number is 0. Where that lowest value is above C's largest
+  value L, every v of the interval is more than u ulp_C(v) past L, so no
+  library value of it is finite: the finite values are the v themselves
+  (the rounding left out), and the lower end stays f(x_lo). Each end is
+  narrowed to C's grid and joined with the interval, which holds the values
+  with the rounding left out.
+  Lemma 3 then widens each end by the final rounding's error at that end's
+  own binade (Lemma 3).
+- v + u ulp_C(v) rises with v, so where f(x_hi) + u ulp_C(f(x_hi)) reaches
+  L + ulp_C(L), the value past L, a library value may be +inf (The model,
+  Overflow of C), and +inf is among the flags (NaN in a C without
+  infinities); where it does not, no v of the interval reaches it.
+- Where f(x_hi) is past what Lemma 1 bounds (L, or C's threshold for
+  u = 1/2), exp and expm1 overflow only to +inf: f(x) is finite and above
+  -1 for every finite x. Each v in [f(x_lo), f(x_hi)] gives +inf, v itself
+  (the rounding left out), or a value c of C with
+  v - u ulp_C(v) <= c <= L. So every value before the final rounding lies
+  in [lower end, f(x_hi)], the lower end as above, or is +inf. Lemma 3
+  gives the bounds, with +inf among the flags and no finite range where the
+  lower end rounds past O's largest value.
+- An upper end past 2**(e_O + 1), O's largest value in
+  [2**e_O, 2**(e_O + 1)), is held there: every value from there up rounds
+  to O alike, so the outputs are unchanged and Lemma 3's error is taken
+  within O's range.
+- A stored value that its flags allow to be +inf may give +inf, and one
+  that may be NaN may give NaN.
+- Where the reference is not finite but a finite value may have been
+  stored, there is no bound (Results as inputs).
+
+The reference uses the midpoint, as every operation does.
+
+### The normal answer
+
+The function is not a sum, so its normal answer is the model with every
+rounding made, each to nearest with ties to even, on the input's normal
+value (the scope's term, Normal answer):
+
+    fl_O(fl_C(f(x))),
+
+with an integer x converted to float32 first, and with flush a subnormal x
+read as zero. fl_C(f(x)) is the rounding of v's unit interval at C's
+precision plus 2 bits, or of the exact value at an exact case. It is one of
+the model's implementations, so it lies within the tolerance.
+
+### Complex inputs
+
+What the complex functions share; each function's proof states its parts,
+its sequence, and its special values.
+
+**Forms.** Each part of a value is held in one of four forms
+(`elementary_complex.c`): a special value or a zero with its sign; an
+exactly known dyadic; a value inside a dyadic interval; or an exactly known
+dyadic plus an offset inside an interval. A part in the third form is
+rounded once its interval's two ends round alike and the interval is on one
+side of zero; one in the fourth form by the sign of its offset
+(Deciding a rounding by a sign), which holds a value closer
+to -1 or 1 than any precision resolves. Until then the precision doubles,
+from 144 bits to the cap. Every part that is not exactly known is irrational
+(each function's proof shows it), so no part sits where a rounding changes and the refinement ends
+unless the cap comes first, where the operation raises
+`ReferenceUnavailableError`. The enclosures come from Lemma X (exp), Lemma J
+(exp - 1), Lemma Z (cos and sin), Lemma Y (log), and Lemma K (atan2), joined
+by interval arithmetic rounded outward.
+
+**Infinities.** A rounding or a library value whose every point is past the
+largest finite value by more than Lemma 1's error there is certainly an
+infinity of its sign; one that may reach past it and may not has no bound.
+An infinity times a factor of one sign that is never zero is an infinity of
+the product's sign (a zero factor would give NaN: no bound). A part that is
+certainly an infinity has that infinity as its only output, where the
+reference is one too (a finite reference there gives no bound); an infinity
+beside a finite value, from two branches, gives no bound.
+
+**Bounds.** The sequence is evaluated on intervals (`program`). A library
+function's value over an interval of arguments lies within Lemma 1, at that
+function's `ulps`, of the function's exact range there (exp, exp - 1, log,
+sinh, tanh, and tan between two poles grow, so their ranges come from the
+ends; cos, sin, and atan2 over a box by Lemma Z and Lemma K; cosh from the
+least and greatest |x|; hypot from the parts' magnitudes). An operation's
+value lies within Lemma 1 of a correct rounding, or is left unrounded, which
+also holds a product fused into the sum that follows it. Lemma 1's interval
+is cut to C's grid, so with `ulps` 1 a function of an exact argument is one
+of the two values of C next to its exact value.
+
+**The library rule.** A library function receives a value of C: where its
+argument is an operation's result (which the model holds rounded or left
+unrounded) or another library value, the argument's interval is cut to C's
+grid first, which keeps every rounded value in it and drops the unrounded
+ones between grid values. The inputs are read as given. Where an argument is
+exactly 0, C's Annex F fixes the value: exp, cos, and cosh give 1, hypot the
+other part's magnitude, and sin, tan, sinh, tanh, log1p, expm1, and atan2 at
+a positive x give 0, which is their exact value there and so has no
+library error. Without the rule a library within `ulps` of a value far below
+C's smallest subnormal step may be a full step from it, and a formula that
+multiplies that value by a large factor (log1p's quotient by y next to the
+axis) carries the step into the result. The final rounding and the
+tolerance are Lemma 3's, per part. The bounds are upper bounds on the
+model's outputs: interval arithmetic does not track that two uses of one
+value agree.
+
+**No bound.** Where a step may overflow C, divide by an interval that holds
+zero, or leave a function's domain, the element has no bound: an infinite
+tolerance and every flag.
+
+**Special values.** At a point with a part that is not finite, the bounds are
+the special value itself; an angle among them (log's) is a library value of
+atan2. A sequence that takes a special value through rounded steps has the
+model's range there instead: the standard expm1 at -inf + i y (`expm1.md`)
+and `tanh_algorithm(quotient=True)` at +-inf + i y (`tanh.md`).
+
+**Uncertain inputs.** An input that is an earlier result is a box: each part within its radius of
+its midpoint. The same program runs on the box. Where the sequence branches
+on its input, every branch a point of the box selects is evaluated and their
+hull taken. A stored part that may be an infinity or NaN gives no bound.
+
+**The normal answer.** The standard sequence run once at the input's normal value, read as the real
+functions read theirs, with every real library function (exp, expm1, log,
+log1p, cos, sin, sinh, cosh, atan2, and hypot) correctly rounded to C and
+every operation rounded to nearest with ties to even in C; then each part
+rounded to O as the real normal answer rounds its last step, with the
+result's rounding and overflow and O's flush threshold. This holds for all
+six functions; each one's section names its sequence. Where the model holds a
+choice the normal answer takes one:
+
+- a product inside a two-term sum is rounded, not fused;
+- log1p's u = fl(z + 1) is the rounded sum;
+- glibc's branches are the ones the point selects, and glibc's x2y2m1 is the
+  exact a**2 + b**2 - 1 rounded once.
+
+Every step follows IEEE 754 in C, also where the model has no bound: a result
+past C's largest value is the infinity of its sign, with flush a result below
+C's smallest normal value is a zero of its sign, a division by zero gives the
+IEEE quotient (an infinity, or NaN for 0 / 0), log of 0 is -inf, and later
+steps take those values by IEEE rules. A library function is rounded from the
+enclosure the reference uses, refined until both ends round alike; past the
+precision cap the operation raises `ReferenceUnavailableError`. At an input
+with a part that is not finite the normal answer is the reference's special
+value, but where the standard sequence takes it through rounded steps
+(expm1's at -inf + i y, `expm1.md`), which the normal answer runs. The named algorithms have no normal answer: `normal()` raises
+`NotImplementedError`.
+
+It lies within the tolerance: each library value is within half a unit of its
+exact value, inside its `ulps`, each operation is a correct rounding, and each
+branch is the point's, so it is one of the model's executions.
+
+**Metal's special values.** Metal's kernels (PyTorch's `UnaryKernel.metal`:
+exp's `products`, expm1's `difference`, log's `sqrt_sum`, sigmoid's
+`divided`, and tanh's `quotient`) take no special case but y = 0, so at an
+input with an infinite or NaN part each part is what IEEE 754 makes of the
+formula. A part the formula takes through a NaN may be NaN: both parts of
+exp, sigmoid (through exp(-z)), and tanh (through tan y) where y is infinite
+or NaN, and of tanh where x is NaN; both parts of log where a part is NaN,
+whose magnitude sqrt(x x + y y) is then NaN; and expm1's imaginary part at
+y = 0 is 0, from its short cut. Elsewhere at such inputs the formula gives
+C's special value. Each such part's bounds are NaN beside the reference,
+which is always among the outputs (Lemma 3). Measured on
+MPS (PyTorch 2.15, complex64) at every input with parts from +-0, +-1, 0.5,
+-3, +-1e30, +-inf, and NaN and one of them infinite or NaN: these are the
+only parts that differ from the reference, and each is covered. Metal runs a
+complex32 kernel in float16 (its exp, products, and division), so for complex32
+C is float16 (`compute="float16"`): at float32, the default, MPS's complex32
+expm1, log, log1p, sigmoid, and tanh fall outside on many inputs.

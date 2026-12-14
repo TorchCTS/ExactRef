@@ -94,8 +94,8 @@ exactly 0.
 from integer bounds on the weights. For a row with kept keys K, let
 w_j = exp(l_j - m') for a reference logit m' of the row (the forward's: its
 extreme score with its largest mask value, `scaled_dot_product_attention.md`,
-Lemma D), W = sum_K w_j, and let integers p_j and h_j >= 0 satisfy
-p_j <= 2**F w_j <= p_j + h_j, with F = 191. Lemma D's digit tables give them:
+Lemma Dt), W = sum_K w_j, and let integers p_j and h_j >= 0 satisfy
+p_j <= 2**F w_j <= p_j + h_j, with F = 191. Lemma Dt's digit tables give them:
 h_j = 3 z_j - 1 for z_j >= 1 nonzero digits, 0 for none, and p_j = 0, h_j = 1
 for a key whose mask value lies 133 or more below the row's largest (a capped
 key, weight below 2**-F). A call without tables takes them from Lemma X at
@@ -151,7 +151,7 @@ w_j = e**-(x_j) by Lemma X at both ends (an argument past
 2**40 gets [0, e**-(2**40)]), except in the first round for a key with the
 reference key's mask value and a score on the reference's side of it, whose
 argument is then |sigma| D_j 2**u for its exact score distance D_j >= 0:
-Lemma D's tables give its weight in [p_j, p_j + h_j] 2**-F, as in the first
+Lemma Dt's tables give its weight in [p_j, p_j + h_j] 2**-F, as in the first
 enclosure, where that is at least 2**-48 (h_j <= 23, so within 2**-138 of the
 weight, finer than the round's 2**-64);
 Z and D = (sum_j w_j dP_j) / Z; and P, dS and the forms below only at the keys
@@ -571,7 +571,7 @@ order, and the tiles in order, so its exact sums and node sums are those of
 the model's order. A query row that appears in several groups (broadcast
 copies) keeps its grad_query sums from one group to the next, in the groups'
 order. The kernel's words hold every integer above exactly (`kernels.md`,
-Lemma J).
+Lemma Kj).
 
 **The probability step in closed form.** In the notation of the forward's
 closed form (`scaled_dot_product_attention.md`), steps 1 to 8 give
@@ -595,7 +595,7 @@ overflow), so w'_j fl(1 / Z') lies in [Y_lo - wh_j d_r, Y_hi + wh_j d_r],
 where wh_j = exp(Lam_lo) w_j exp(R_j) + eps_j is w'_j's largest value. A fused backward's P is in
 `attention_algorithms.md` (The backward of fused kernels). The kernel
 evaluates these bounds as the forward's closed form does: intervals of
-dyadics rounded outward at 128 bits, the weights from Lemma D's tables or
+dyadics rounded outward at 128 bits, the weights from Lemma Dt's tables or
 Lemma X, exp(R_j) - 1 by Lemma W or X, and exp(-R_j) as the reciprocal of
 exp(R_j)'s upper end, rounded down.
 

@@ -230,7 +230,7 @@ def kernel_bounds(problem: Problem, out, settings: dict, compute, rounding, refe
 
 class _KernelInputs(NamedTuple):
     """What the tolerance kernels read for the whole call or a group of heads: the operands (``vt``, V transposed, only
-    where the closed form runs), Lemma D's tables and their unit ``u`` (None and 0 without tables: the kernels then take
+    where the closed form runs), Lemma Dt's tables and their unit ``u`` (None and 0 without tables: the kernels then take
     each weight from Lemma X), and the exact scale (``Problem.kernel_scale``)."""
 
     q: object
@@ -404,7 +404,7 @@ def _reference(problem: Problem, out, options: dict, lse_format, lse_options: di
 
 
 def _scanned_tables(problem: Problem, scans: dict) -> tuple:
-    """Lemma D's tables from the operands' scans, as ``attention_tables`` gives them from the operands: ``(tables, u, sigma)``."""
+    """Lemma Dt's tables from the operands' scans, as ``attention_tables`` gives them from the operands: ``(tables, u, sigma)``."""
     q, k, v = scans["q"], scans["k"], scans["v"]
     tables, u = problem.kernel_tables((q[1], q[0], k[1], k[0], q[2] and k[2], q[3] or k[3] or v[3]), None, None)
     return tables, u, problem.kernel_scale
@@ -484,7 +484,7 @@ def _group_operands(problem: Problem, scans: dict, group, transposed: bool = Tru
 
 def _kernel_reference(problem: Problem, out, options: dict, lse_format, lse_options: dict, workers: int | None = None) -> tuple:
     """The outputs' and logsumexp's encodings and entries as bytes, by the attention kernel
-    (``csrc/attention.c``; without Lemma D's tables it takes each weight from Lemma X), which
+    (``csrc/attention.c``; without Lemma Dt's tables it takes each weight from Lemma X), which
     refines what its first enclosures leave undecided up to the precision cap."""
     E, Ev = problem.E, problem.Ev
     mask, mask_layout = problem.kernel_mask_args()

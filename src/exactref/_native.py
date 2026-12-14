@@ -138,7 +138,10 @@ class Tiled:
 
 def take_records(data: bytes, width: int, positions: Sequence[int] | Tiled) -> bytes:
     """The ``width``-byte records of ``data`` at ``positions``: a ``range``, a ``Tiled``, an ``array("q")``, or any
-    sequence of ints (converted once). A position outside the records raises IndexError."""
+    sequence of ints (converted once). A position outside the records raises IndexError. No positions take no
+    records, whatever the width."""
+    if len(positions) == 0:
+        return b""
     if isinstance(positions, Tiled):
         return _c.take_tiled(data, width, positions.base, positions.stride, positions.repeats)
     if isinstance(positions, range):
@@ -149,6 +152,15 @@ def take_records(data: bytes, width: int, positions: Sequence[int] | Tiled) -> b
 
 
 is_permutation = _c.is_permutation
+
+
+def inverse_positions(positions) -> _pyarray:
+    """The inverse of a permutation (an ``array("q")`` or a sequence of ints): the slot of each position."""
+    if not isinstance(positions, _pyarray) or positions.typecode != "q":
+        positions = _pyarray("q", positions)
+    found = _pyarray("q")
+    found.frombytes(_c.inverse_positions(positions.tobytes()))
+    return found
 
 
 def strided_positions(sizes: Sequence[int], strides: Sequence[int], start: int = 0) -> _pyarray:
@@ -163,7 +175,7 @@ product_int_bounds = _c.product_int_bounds
 product_run = _c.product_run
 order_depth = _c.order_depth
 
-# The attention forward's reference (csrc/attention.c): Lemma D's weight tables, and per tile the
+# The attention forward's reference (csrc/attention.c): Lemma Dt's weight tables, and per tile the
 # rows' outputs and logsumexp, decided or left to refine.
 attention_tables = _c.attention_tables
 attention_reference = _c.attention_reference
@@ -226,6 +238,74 @@ attention_gref_refine_result = _c.attention_gref_refine_result
 
 # matrix_exp's reference and tolerance (csrc/matrix_exp.c): a batch built from an array's bytes, run
 # phase by phase in tiles on the caller's threads (`run`).
+triangular_check = _c.triangular_check
+triangular_check_tile = _c.triangular_check_tile
+triangular_check_result = _c.triangular_check_result
+triangular_bounds = _c.triangular_bounds
+triangular_bounds_tile = _c.triangular_bounds_tile
+triangular_bounds_result = _c.triangular_bounds_result
+triangular_emulate = _c.triangular_emulate
+triangular_emulate_tile = _c.triangular_emulate_tile
+triangular_emulate_result = _c.triangular_emulate_result
+triangular_backward_reference = _c.triangular_backward_reference
+triangular_backward_reference_tile = _c.triangular_backward_reference_tile
+triangular_backward_reference_result = _c.triangular_backward_reference_result
+triangular_grad_a_check = _c.triangular_grad_a_check
+triangular_grad_a_check_tile = _c.triangular_grad_a_check_tile
+triangular_grad_a_check_result = _c.triangular_grad_a_check_result
+triangular_grad_a_bounds = _c.triangular_grad_a_bounds
+exact_conjugated = _c.exact_conjugated
+cholesky_check = _c.cholesky_check
+cholesky_check_tile = _c.cholesky_check_tile
+cholesky_check_result = _c.cholesky_check_result
+cholesky_bounds = _c.cholesky_bounds
+cholesky_bounds_tile = _c.cholesky_bounds_tile
+cholesky_bounds_result = _c.cholesky_bounds_result
+cholesky_emulate = _c.cholesky_emulate
+cholesky_emulate_tile = _c.cholesky_emulate_tile
+cholesky_emulate_result = _c.cholesky_emulate_result
+cholesky_reference = _c.cholesky_reference
+cholesky_grad_bounds = _c.cholesky_grad_bounds
+cholesky_grad_bounds_tile = _c.cholesky_grad_bounds_tile
+cholesky_grad_bounds_result = _c.cholesky_grad_bounds_result
+cholesky_grad_check = _c.cholesky_grad_check
+cholesky_grad_check_tile = _c.cholesky_grad_check_tile
+cholesky_grad_check_result = _c.cholesky_grad_check_result
+cholesky_backward_reference = _c.cholesky_backward_reference
+cholesky_backward_reference_tile = _c.cholesky_backward_reference_tile
+cholesky_backward_reference_result = _c.cholesky_backward_reference_result
+cholesky_reference_tile = _c.cholesky_reference_tile
+cholesky_reference_result = _c.cholesky_reference_result
+triangular_reference = _c.triangular_reference
+triangular_reference_next = _c.triangular_reference_next
+triangular_bounds_z = _c.triangular_bounds_z
+triangular_bounds_sources = _c.triangular_bounds_sources
+triangular_reference_sources = _c.triangular_reference_sources
+padic_solve = _c.padic_solve
+
+
+def block_positions(starts, span: int) -> _pyarray:
+    """start + e for each of starts and e in 0 .. span - 1, as int64 positions"""
+    out = _pyarray("q")
+    out.frombytes(_c.block_positions(bytes(_pyarray("q", starts)), span))
+    return out
+
+
+def grouped_columns(gather, count: int, width: int, n: int, k: int) -> _pyarray:
+    """each slot (input, row, copy, column) of count inputs' copies' columns side by side, as the copy's
+    (copy, row, column) slot: int64 positions"""
+    out = _pyarray("q")
+    out.frombytes(_c.grouped_columns(bytes(_pyarray("q", gather)), count, width, n, k))
+    return out
+triangular_backward_sum = _c.triangular_backward_sum
+triangular_backward_sum_tile = _c.triangular_backward_sum_tile
+triangular_backward_sum_result = _c.triangular_backward_sum_result
+triangular_sum_bounds = _c.triangular_sum_bounds
+triangular_reference_z = _c.triangular_reference_z
+triangular_bounds_matrix = _c.triangular_bounds_matrix
+triangular_bounds_set_z = _c.triangular_bounds_set_z
+triangular_reference_tile = _c.triangular_reference_tile
+triangular_reference_result = _c.triangular_reference_result
 matrix_exp_reference = _c.matrix_exp_reference
 matrix_exp_reference_next = _c.matrix_exp_reference_next
 matrix_exp_reference_tile = _c.matrix_exp_reference_tile

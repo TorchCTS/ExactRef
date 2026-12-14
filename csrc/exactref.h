@@ -196,6 +196,7 @@ typedef struct {           /* a factor's rows (or columns), each on one exponent
     unsigned char *lost;   /* whether the entry was truncated */
     int64_t *E, *U, *UR;   /* per line: band 0's exponents */
     unsigned char *banded, *bvmax, *brmax; /* per line: banded, its largest bands */
+    unsigned char *zr;     /* per line: no entry has a radius */
 } imat_lines;
 
 void imat_clear(imat *M);
@@ -211,6 +212,17 @@ void imat_lines_free(imat_lines *F);
 void imat_lines_prepare(imat_lines *F, const imat *M, int by_cols, size_t l0, size_t l1);
 int imat_product_fits(size_t n, int L, int parts);
 void imat_product_rows(imat *C, const imat_lines *A, const imat_lines *B, size_t i0, size_t i1);
+int imat_mul(imat *C, const imat *X, const imat *Y);
+void imat_copy_block(imat *dst, size_t dr, size_t dc, const imat *src, size_t sr, size_t sc, size_t rows, size_t cols, int h, int neg);
+void imat_add(imat *C, const imat *A, const imat *B, int s);
+void imat_points(imat *M);
+int imat_relimbed(imat *R, const imat *M, int L2);
+int imat_magnitudes(ub *r, const imat *M);
+int imat_adjoint(imat *H, const imat *M);
+int imat_product(imat *C, const imat *X, const imat *Y);
+int imat_tri_inverse(imat *W, const imat *L);
+int imat_tri_inverse_bound(ub *Z, int *ok, const imat *L, const imat *W, const ub *box);
+int ub_matmul(ub *C, const ub *X, int xt, const ub *Y, int yt, size_t n);
 
 typedef struct {
     int kind, arg;
@@ -495,6 +507,7 @@ typedef struct {
 
 int entry_value(entry *x, int kind, int neg, const bigint *a, int64_t e);
 int entry_ratio(entry *x, int neg, const bigint *num, const bigint *den);
+void entries_conjugate(unsigned char *mids, const unsigned char *flags, size_t count);
 int entry_interval(entry *x, int *wide, const dyad *lo, const dyad *hi);
 int entry_read(int *kind, int *neg, bigint *m, int64_t *e, bigint *rm, int64_t *re, int *out_of_range, const entry *x);
 int entry_bounds(dyad *lo, dyad *hi, int *none, const entry *x);
@@ -866,6 +879,20 @@ int softmax_backward_normal(unsigned char *enc, int kind, const partfmt *px, con
 int softmax_reference(unsigned char *enc, unsigned char *flags, unsigned char *mids, int kind, const partfmt *px, const unsigned char *x, int x_big,
                       const partfmt *pg, const unsigned char *g, int g_big, size_t r0, size_t r1, size_t n, const floatfmt *out, size_t size, int rnd,
                       int ovf, int64_t cap, size_t *at);
+/* rootsum.c: classes of square roots (foundations.md, Sums of square roots) */
+typedef struct {
+    size_t count, classes, cap;
+    size_t *cls;           /* per value: its class */
+    size_t *rep;           /* per class: its first value */
+    int *key;              /* per value: what a square product must share */
+    dyad *v;               /* the values */
+    dyad *root;            /* per value: sqrt(v_0 v) exactly, v_0 its class's first (v itself for the first) */
+} rootclasses;
+
+void rootclasses_init(rootclasses *x);
+void rootclasses_free(rootclasses *x);
+int rootclasses_add(rootclasses *x, size_t *cls, const dyad *v);
+
 /* normalize.c: rms_norm, layer_norm and batch_norm (proofs/rms_norm.md, proofs/layer_norm.md, proofs/batch_norm.md) */
 enum { NORM_RMS, NORM_CENTERED, NORM_GIVEN, NORM_MODES };
 int norm_reference(unsigned char *enc, unsigned char *fl, unsigned char *mid, int mode, const partfmt *px, const unsigned char *x, int x_big,
@@ -1000,6 +1027,171 @@ int fft_tolerance_blocks(unsigned char *tol, unsigned char *low, unsigned char *
 int fft_error_model(dyad *relative, dyad *absolute, int d, const size_t *n, int kind, int real_in, int norm, const floatfmt *F, int flush,
                     int64_t ulps_num, int64_t ulps_den, const int64_t *plan, size_t plan_len);
 
+/* triangular.c: solve_triangular's reference for lower-triangular systems, in phases of tiles (tref_next) */
+typedef struct {
+    size_t count, n, k;          /* count systems, n x n, k columns each */
+    int parts, unit, rnd, ovf, t_big, b_big;
+    partfmt in, out;             /* the inputs' and the output's part formats */
+    unsigned char *T, *B;        /* copies of the inputs' bytes: T count x n x n, B count x n x k, parts interleaved */
+    unsigned char *enc;          /* the output's encodings, count x n x k x parts */
+    entry *entries;
+    size_t size;                 /* bytes per output part */
+    int phase;                   /* tref_next's: 0 before the first */
+    unsigned char *open;         /* per column: 0 decided, 1 open, 2 for the exact substitution alone */
+    size_t *list, listn;         /* the current phase's columns or matrices */
+    ub **Z;                      /* per matrix: Z >= |T^-1| (n x n), or NULL; held at each distinct A's first copy */
+    size_t *zsrc;                /* per copy: the copy holding its A's Z */
+} tref;
+
+/* triangular.c: the backward's reference, one batch per tile */
+typedef struct {
+    size_t count, n, k;
+    int parts, unit, rnd, ovf, t_big, b_big, g_big;
+    partfmt in, out;
+    unsigned char *T, *B, *G;          /* lower systems' T and b, and the output gradient g, in the kernel's order */
+    unsigned char *enc_b, *enc_a;      /* grad_B (count x n x k x parts) and grad_A (count x n x n x parts) */
+    entry *ent_b, *ent_a;
+    size_t size;
+    int keep;                          /* keep y's enclosures and states for the sum over B's copies */
+    dyad *kl, *kh;                     /* y's BW-bit enclosure per slot (count x n x k x parts) */
+    unsigned char *ks;                 /* y's state per element (count x n x k) */
+    size_t nb, k0, copies;             /* the sum: B indices, columns per copy, copies */
+    int64_t *cp;                       /* per copy: its tile, its first column there, its B index */
+    unsigned char *enc_s;              /* the sum's grad_B (nb x n x k0 x parts) */
+    entry *ent_s;
+} tback;
+
+int tback_init(tback *x, size_t count, size_t n, size_t k, int parts, int unit, const partfmt *in, const partfmt *out, int rnd, int ovf,
+               const unsigned char *T, int t_big, const unsigned char *B, int b_big, const unsigned char *G, int g_big, int keep);
+int tback_tile(tback *x, size_t m);
+int tback_sum_init(tback *x, size_t nb, size_t k0, size_t copies, const int64_t *tile, const int64_t *col, const int64_t *bidx);
+int tback_sum_tile(tback *x, size_t t);
+
+/* padic.c: M y = b exactly for an integer N x N matrix M and N x K right-hand sides b, y = num / den per column
+   (num N x K, den K, initialized by the caller), verified; *singular where M is singular */
+int padic_solve(bigint *num, bigint *den, int *singular, const bigint *M, const bigint *b, size_t N, size_t K);
+
+/* triangular.c: the forward bound of grad_B summed over broadcast copies of B */
+int tsum_bounds(unsigned char *tol, unsigned char *low, unsigned char *high, unsigned char *flags, size_t count, size_t nb, size_t cells,
+                const int64_t *of, const partfmt *out, const partfmt *f64, const floatfmt *compute, int flush, int rnd, int ovf, const unsigned char *R,
+                int r_big, const unsigned char *Tl, int t_big, const unsigned char *F, const unsigned char *ref, int ref_big, size_t e0, size_t e1);
+void tback_free(tback *x);
+
+/* triangular.c: solve_triangular's forward bound (Lemma Fb), one column per tile */
+typedef struct {
+    size_t count, n, k;
+    int parts, unit, flush, rnd, ovf, t_big, b_big, r_big, rt_big, rb_big;
+    partfmt in, out, f64;
+    floatfmt c;
+    unsigned char *T, *B, *R;    /* lower systems' T and b, and the reference's encodings */
+    unsigned char *rt, *rb;      /* the inputs' radii (float64 parts), or NULL */
+    unsigned char *tol, *low, *high, *flags;
+    struct sum_bounds *bounds;
+    dyad kq, rcp, eta;
+    ub **Z;                      /* per matrix: Z >= |T^-1| (n x n, only its lower triangle used), or NULL: <T> instead;
+                                    held at each distinct A's first copy */
+    size_t *zsrc;                /* per copy: the copy holding its A's Z */
+    unsigned char *zrev;         /* per holder: Z given for the reversed adjoint system (read Z[n-1-j][n-1-i]) */
+} ttol;
+
+int ttol_init(ttol *x, size_t count, size_t n, size_t k, int parts, int unit, const partfmt *in, const partfmt *out, const partfmt *f64,
+              const floatfmt *compute, int flush, int rnd, int ovf, const unsigned char *T, int t_big, const unsigned char *B, int b_big,
+              const unsigned char *R, int r_big, const unsigned char *rt, int rt_big, const unsigned char *rb, int rb_big);
+int ttol_tile(ttol *x, size_t t);
+int ttol_matrix(ttol *x, size_t m);
+int ttol_set_z(ttol *x, size_t m, const unsigned char *z, int rev);
+int ttol_sources(ttol *x, const int64_t *src);
+int tref_sources(tref *x, const int64_t *src);
+const ub *ttol_z(const ttol *x, size_t m);
+int tref_z(const tref *x, size_t m, const ub **z);
+void ttol_free(ttol *x);
+int tref_init(tref *x, size_t count, size_t n, size_t k, int parts, int unit, const partfmt *in, const partfmt *out, int rnd, int ovf,
+              const unsigned char *T, int t_big, const unsigned char *B, int b_big);
+size_t tref_next(tref *x);
+int tref_tile(tref *x, size_t t);
+int holds_short(const dyad *lo, const dyad *hi, dyad *t);
+void tref_free(tref *x);
+
+/* steps.c: the residual check of recurrences, step by step (foundations.md, Lemma Rc) */
+#define STEP_OUTSIDE 0
+#define STEP_COVERED 1
+#define STEP_FLAGS 2 /* the check does not apply: judged by the forward bounds' flags */
+typedef struct {
+    size_t count, n, k;
+    int parts, unit, flush, standard, t_big, b_big, x_big; /* standard: 0 normal, 1 any order, 2 and 3 index order (3 fused) */
+    partfmt in, out;
+    floatfmt c;                  /* the compute format */
+    unsigned char *T, *B, *X;    /* lower systems' T and b (the inputs' format) and the output x' (the output's) */
+    unsigned char *status;       /* a STEP_ status per element, count x n x k */
+    struct sum_bounds *bounds;   /* per row i: the bounds' constants for its sum */
+    dyad kq, rcp, eta;           /* the quotient's part: kq (gamma(2), or kappa u), 1 / (1 - kq), eta */
+    partfmt f64;                 /* the radii's format */
+    unsigned char *rt, *rb;      /* the inputs' radii (float64 parts), or NULL: inputs given as results */
+    int rt_big, rb_big, wide;    /* wide: the compute format differs from the output's (its rounding's terms) */
+    dyad du, deta;               /* the output's rounding: delta(v) = du |v| + deta */
+} tcheck;
+
+int tcheck_init(tcheck *x, size_t count, size_t n, size_t k, int parts, int unit, const partfmt *in, const partfmt *out, const floatfmt *compute,
+                int flush, int standard, const unsigned char *T, int t_big, const unsigned char *B, int b_big, const unsigned char *X, int x_big,
+                const partfmt *f64, const unsigned char *rt, int rt_big, const unsigned char *rb, int rb_big);
+int tcheck_tile(tcheck *x, size_t t);
+void tcheck_free(tcheck *x);
+int tcheck_quotient(dyad *kq, dyad *rcp, dyad *eta, const floatfmt *compute, int flush, int parts);
+
+/* steps.c: the triangular backward's grad_A check, one row per tile */
+typedef struct {
+    size_t count, n, k, group;   /* group: the columns of one broadcast copy (k for one copy) */
+    int parts, unit, flush, standard, y_big, x_big, a_big, wide;
+    partfmt out;
+    floatfmt c;
+    unsigned char *Y, *X, *A;    /* grad_B and X (count x n x k), grad_A (count x n x n), the output's format, kernel order */
+    unsigned char *status;       /* count x n x n */
+    struct sum_bounds *bounds;   /* the k-term sums' constants */
+    dyad du, deta;
+} pcheck;
+
+int pcheck_init(pcheck *x, size_t count, size_t n, size_t k, size_t group, int parts, int unit, const partfmt *out, const floatfmt *compute, int flush, int standard,
+                const unsigned char *Y, int y_big, const unsigned char *X, int x_big, const unsigned char *A, int a_big);
+int pcheck_tile(pcheck *x, size_t t);
+void pcheck_free(pcheck *x);
+/* steps.c: the Cholesky backward's check, one batch per tile */
+typedef struct {
+    size_t count, n;
+    int parts, flush, l_big, g_big, d_big, rg_big, wide;
+    partfmt out, gin, f64;                /* L's and grad_A's format, gL's, and the radii's */
+    floatfmt c;                           /* the compute format */
+    unsigned char *L, *G, *D, *rg, *status; /* L (lower form), grad_A, gL (lower form), gL's radii or NULL; per element */
+} bcheck;
+
+int bcheck_init(bcheck *x, size_t count, size_t n, int parts, const partfmt *out, const partfmt *gin, const partfmt *f64, const floatfmt *compute, int flush,
+                const unsigned char *L, int l_big, const unsigned char *G, int g_big, const unsigned char *D, int d_big, const unsigned char *rg, int rg_big);
+int bcheck_tile(bcheck *x, size_t m);
+int grad_bound(ub *B, int *bounded, const ub *aL, const ub *aG, const ub *agL, const ub *aM2, const ub *arg, size_t n, int parts, const floatfmt *compute,
+               const floatfmt *out, int flush);
+void bcheck_free(bcheck *x);
+/* steps.c: the Cholesky check, one row per tile */
+typedef struct {
+    size_t count, n;
+    int parts, flush, standard, a_big, l_big, ra_big, wide;
+    partfmt in, out, f64;
+    floatfmt c;
+    unsigned char *A, *L, *ra, *status;   /* A and the implementation's lower L' (count x n x n), A's radii or NULL */
+    struct sum_bounds *bounds;            /* per column j: its sums' constants */
+    dyad kq, rcp, eta, root, du, deta;
+} ccheck;
+
+int ccheck_init(ccheck *x, size_t count, size_t n, int parts, const partfmt *in, const partfmt *out, const floatfmt *compute, int flush, int standard,
+                const unsigned char *A, int a_big, const unsigned char *L, int l_big, const partfmt *f64, const unsigned char *ra, int ra_big, int64_t ulps_num,
+                int64_t ulps_den);
+int ccheck_quotient(dyad *kq, dyad *rcp, const floatfmt *compute, int64_t ulps_num, int64_t ulps_den);
+int quotient_absolute(dyad *r, int *flags, const dyad *lo, const dyad *ad, const dyad *as, const dyad *ay, const dyad *eta, const floatfmt *f);
+int ccheck_tile(ccheck *x, size_t t);
+void ccheck_free(ccheck *x);
+int ptol_run(unsigned char *tol, unsigned char *low, unsigned char *high, unsigned char *flags, size_t count, size_t n, size_t k, size_t group, int parts, int unit,
+             const partfmt *out, const partfmt *f64, const floatfmt *compute, int flush, int rnd, int ovf, const unsigned char *ry, int ry_big,
+             const unsigned char *ty, int ty_big, const unsigned char *rx, int rx_big, const unsigned char *tx, int tx_big, const unsigned char *ra,
+             int ra_big, size_t t0, size_t t1);
+
 /* sums.c: bounds on sums accumulated in a float format (Lemmas S, O and A) */
 typedef struct {
     int bounded;              /* Lemma 2's form applies */
@@ -1008,7 +1200,7 @@ typedef struct {
     dyad cap_r, cap_g, cap_c; /* Lemma A, capped: mass cap_r + moved cap_g + cap_c */
 } sum_units;
 
-typedef struct {
+typedef struct sum_bounds {
     int64_t n, emin;             /* emin: with flush, a factor below 2**emin reads as zero (the moved terms) */
     int exact_terms, has_infinity, flush;
     sum_units units[2];          /* Lemmas S and A with every rounding, and without the root's (foundations.md, The root's rounding) */
@@ -1087,7 +1279,7 @@ int product_term_parts(dyad *pos, dyad *neg, unsigned char *leaf, const operand 
 #define PRODUCT_FEW_MAX (3 * 3 * 3)
 int product_few_terms(size_t *count, value *out, const operand *a, size_t i, const operand *b, size_t j, const floatfmt *f, int exact_terms);
 
-/* gemm.c: gemm's epilogue (proofs/gemm.md, Lemma G) */
+/* gemm.c: gemm's epilogue (proofs/gemm.md, Lemma Gm) */
 typedef struct {
     dyad s; /* a nonzero coefficient */
     int q;  /* the source part it scales */
@@ -1269,6 +1461,110 @@ int value_flush(value *v, int flush, int64_t emin);
 void femu_flush(fvalue *v, const femu *x, int64_t emin);
 void femu_slot_sum(fvalue *r, const femu *x, fvalue *v, size_t n);
 
+/* cholesky.c: cholesky's reference, one batch per tile */
+typedef struct {
+    size_t count, n;
+    int parts, rnd, ovf, a_big;
+    partfmt in, out;
+    unsigned char *A, *enc;      /* the inputs (count x n x n), the lower factor's encodings */
+    entry *entries;
+    int *status;                 /* per batch: -1, or the first leading minor (1-based) that is not positive */
+    size_t size;
+    int upper; /* A is the upper triangle conjugated, and L is U^H of U's own recurrence (its zeros' signs) */
+} cref;
+
+/* cholesky.c: cholesky's backward reference (grad_A from A and gL), one batch per tile */
+typedef struct {
+    size_t count, n;
+    int parts, rnd, ovf, a_big, g_big;
+    partfmt in, out;
+    unsigned char *A, *G, *enc;  /* A and the output gradient (count x n x n, lower form), grad_A's encodings */
+    entry *entries;
+    int *status;                 /* per batch: -1, or the first leading minor (1-based) that is not positive */
+    size_t size;
+} cbref;
+
+int cref_init(cref *x, size_t count, size_t n, int parts, const partfmt *in, const partfmt *out, int rnd, int ovf, const unsigned char *A, int a_big);
+int cref_tile(cref *x, size_t m);
+int cbref_init(cbref *x, size_t count, size_t n, int parts, const partfmt *in, const partfmt *out, int rnd, int ovf, const unsigned char *A, int a_big,
+               const unsigned char *G, int g_big);
+void cbref_free(cbref *x);
+int cbref_tile(cbref *x, size_t m);
+
+/* cholesky.c: the backward's forward bound, one batch per tile */
+typedef struct {
+    size_t count, n;
+    int parts, flush, rnd, ovf, r_big, t_big, d_big, rg_big, gr_big;
+    partfmt in, out, f64;
+    floatfmt c;
+    unsigned char *R, *T, *D, *rg, *Gr;  /* Lr (lower form), its tolerance, gL (lower form), gL's radii or NULL, the reference */
+    unsigned char *tol, *low, *high, *flags;
+} cbtol;
+
+int cbtol_init(cbtol *x, size_t count, size_t n, int parts, const partfmt *in, const partfmt *out, const partfmt *f64, const floatfmt *compute, int flush,
+               int rnd, int ovf, const unsigned char *R, int r_big, const unsigned char *T, int t_big, const unsigned char *D, int d_big,
+               const unsigned char *rg, int rg_big, const unsigned char *Gr, int gr_big);
+int cbtol_tile(cbtol *x, size_t m);
+void cbtol_free(cbtol *x);
+void cref_free(cref *x);
+
+/* cholesky.c: cholesky's forward bound (Lemma Fb), one batch per tile */
+typedef struct {
+    size_t count, n;
+    int parts, flush, rnd, ovf, a_big, r_big, ra_big;
+    partfmt in, out, f64;
+    floatfmt c;
+    unsigned char *A, *R, *ra;         /* A, the reference's factor (kernel lower order), A's radii or NULL */
+    unsigned char *tol, *low, *high, *flags;
+    dyad kq;                           /* the last step's relative part (ccheck_quotient) */
+} ctol;
+
+int ctol_init(ctol *x, size_t count, size_t n, int parts, const partfmt *in, const partfmt *out, const partfmt *f64, const floatfmt *compute, int flush,
+              int rnd, int ovf, const unsigned char *A, int a_big, const unsigned char *R, int r_big, const unsigned char *ra, int ra_big, int64_t ulps_num,
+              int64_t ulps_den);
+int ctol_tile(ctol *x, size_t m);
+void ctol_free(ctol *x);
+
+/* triangular.c: one sequence of the triangular solve emulated (normal() and the named algorithm substitution) */
+typedef struct {
+    size_t count, n, k;
+    int parts, unit, fma, reciprocal, rnd, ovf, t_big, b_big;
+    partfmt in, out;
+    floatfmt cf;
+    femu fe;
+    unsigned char *T, *B, *enc;
+    size_t size;
+    int normal; /* the normal answer: inputs read by R1, the last rounding flushed by R2 (proofs/foundations.md, R3) */
+} temu;
+
+int temu_init(temu *x, size_t count, size_t n, size_t k, int parts, int unit, const partfmt *in, const partfmt *out, const floatfmt *compute, int flush,
+              int fma, int reciprocal, int rnd, int ovf, const unsigned char *T, int t_big, const unsigned char *B, int b_big);
+int temu_tile(temu *x, size_t t);
+void temu_free(temu *x);
+void fv_of(fvalue *r, const femu *fe, const value *v, int64_t read_emin);
+int fv_div(fvalue *r, const femu *fe, const floatfmt *f, const fvalue *a, const fvalue *b);
+void fv_sub_prod(fvalue *s, const femu *fe, const fvalue *a, const fvalue *b, int fma);
+void fv_add_prod(fvalue *s, const femu *fe, const fvalue *a, const fvalue *b, int fma);
+
+/* cholesky.c: one Cholesky sequence emulated (normal() and cholesky_unblocked), one batch per tile */
+typedef struct {
+    size_t count, n;
+    int parts, fma, reciprocal, rnd, ovf, a_big;
+    partfmt in, out;
+    floatfmt cf;
+    femu fe;
+    unsigned char *A, *enc;
+    size_t size;
+    int normal; /* the normal answer: inputs read by R1, the last rounding flushed by R2 (proofs/foundations.md, R3) */
+    int upper;  /* A is the upper triangle conjugated, and L is U^H of U's own recurrence */
+} cemu;
+
+int cemu_init(cemu *x, size_t count, size_t n, int parts, const partfmt *in, const partfmt *out, const floatfmt *compute, int flush, int fma,
+              int reciprocal, int rnd, int ovf, const unsigned char *A, int a_big);
+int cemu_tile(cemu *x, size_t m);
+void cemu_free(cemu *x);
+
+
 /* onednn.c: oneDNN's gelu kernels as PyTorch's CPUs run them, per element in float32 (proofs/gelu.md) */
 #define ONEDNN_SVE_ERF 0
 #define ONEDNN_SVE_ERF_BACKWARD 1
@@ -1303,7 +1599,7 @@ void slots16_run(fvalue *r, const slots16 *x, const femu *acc);
 int slots16_tree(bigint *s, bigint *mass, bigint *N, bigint *largest, int64_t *e, int64_t *depth, slots16 *x, const operand *a, size_t i,
                  const operand *b, size_t j);
 
-/* attention.c: the attention forward's reference (proofs/scaled_dot_product_attention.md, Lemma D) */
+/* attention.c: the attention forward's reference (proofs/scaled_dot_product_attention.md, Lemma Dt) */
 #define ATT_F 191 /* the weights' fractional bits: 2**ATT_F is a weight of 1 */
 #define ATT_B 16  /* bits per table digit */
 #define ATT_ZW 4  /* words of a row sum */
@@ -1318,7 +1614,7 @@ typedef struct {
     const operand *q, *k, *v;  /* Q's and K's rows of E terms, V's rows of Ev values: no flagged slot, one-word slots */
     const operand *vt;         /* V transposed, a head's Ev rows of S terms (the tolerance's value nodes), or NULL */
     const unsigned char *mask; /* a bool mask's bytes (1 keeps a key), or a float mask's (-inf masks a key), or NULL */
-    const att_tables *mtables; /* a float mask's tables (Lemma D, Masks) */
+    const att_tables *mtables; /* a float mask's tables (Lemma Dt, Masks) */
     int mask_float, mask_big; /* a float mask's, and its bytes big-endian */
     floatfmt mask_fmt;
     size_t mask_size;
@@ -1363,7 +1659,7 @@ void att_tables_free(att_tables *t);
 int att_tables_build(att_tables *t, const bigint *num, const bigint *den, int64_t E, int64_t u, int digits);
 int att_mask_read(int *kind, int *neg, uint64_t *sig, int64_t *e, const att_call *a, size_t at);
 int att_digits_mul(uint64_t p[3], int *z, w128 d, const att_tables *T);
-/* the exponentials of computed shifts from Lemma D's tables (attention_tol.c) */
+/* the exponentials of computed shifts from Lemma Dt's tables (attention_tol.c) */
 int abs_sigma(dyad *lo, dyad *hi, const att_call *a, int64_t p);
 int table_exp(dyad *r, int *done, const dyad *y, w128 D, const att_call *a, const dyad *sig, const dyad *c, const dyad *ec, int64_t p, int up);
 w128 table_top(const w128 *scores, size_t n, int sign);
@@ -1626,7 +1922,7 @@ typedef struct {
     int normal;              /* the normal standard, else any order */
     int sums_normal;         /* the gradients' sums under the normal standard (not with backward_blocks) */
     int closed;              /* the closed form's constants apply */
-    int tables;              /* its weights may come from Lemma D's tables */
+    int tables;              /* its weights may come from Lemma Dt's tables */
     int64_t query_block, key_block; /* backward_blocks, 0 without */
     att_carry carry[3];      /* ... Lemma C's constants per gradient (grad_query, grad_key, grad_value) */
     int methods;             /* ATT_GM_* */
@@ -1762,7 +2058,7 @@ void operand_extent(int64_t *top, int64_t *low, int *any, const operand *x);
 enum { ATT_RF_NAN = 1, ATT_RF_DS_SPECIAL = 2, ATT_RF_NO_ENCLOSURE = 4, ATT_RF_EQUAL = 8, ATT_RF_UNIFORM = 16 }; /* a tile row's flags */
 
 typedef struct {             /* a call of the backward's reference: its operands, units and words */
-    att_call a;              /* Q's and K's rows for the scores, Lemma D's tables, the mask, S, Ev, E, u, the scale */
+    att_call a;              /* Q's and K's rows for the scores, Lemma Dt's tables, the mask, S, Ev, E, u, the scale */
     const operand *gd, *vd;  /* the output gradient's and V's rows for dP */
     const operand *gs, *qs, *ks; /* the output gradient's, Q's and K's rows for the gradient sums */
     uint64_t *x[3];          /* their finite values as integers at 2**ux, wx words each (grad_value's, grad_key's, grad_query's factors) */

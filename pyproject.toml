@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "exactref"
-version = "0.2.3"
+version = "0.2.4"
 description = "Exact reference answers, with proven error bounds, for testing numerical code."
 readme = "README.md"
 license = "MIT"

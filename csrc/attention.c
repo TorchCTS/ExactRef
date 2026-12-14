@@ -1,5 +1,5 @@
 /* The attention forward's reference (proofs/scaled_dot_product_attention.md, The reference output
-   and Lemma D): the weights from digit tables, and per row the exact scores, the row and value
+   and Lemma Dt): the weights from digit tables, and per row the exact scores, the row and value
    sums, the exact cases and the first enclosures of the outputs and of logsumexp. Outputs it
    leaves undecided are refined by the caller. */
 #include <stdlib.h>
@@ -8,7 +8,7 @@
 #include "exactref.h"
 #include "words.h"
 
-#define ATT_G (ATT_F + ATT_B + 8) /* the tables' working bits (Lemma D) */
+#define ATT_G (ATT_F + ATT_B + 8) /* the tables' working bits (Lemma Dt) */
 #define ATT_GW 4                  /* words holding a value up to 2**ATT_G */
 
 /* r (na + nb words) = a b: nat_mul's product, kept in this unit so that the compiler can inline it at
@@ -126,7 +126,7 @@ static int scale_up(dyad *c, const bigint *num, const bigint *den, int64_t E, in
     return rc;
 }
 
-/* Lemma D's tables for c = |sigma| 2**u, k digits of ATT_B bits: T_i[d] <= 2**F exp(-c d 2**(B i))
+/* Lemma Dt's tables for c = |sigma| 2**u, k digits of ATT_B bits: T_i[d] <= 2**F exp(-c d 2**(B i))
    < T_i[d] + 2, T_i[0] = 2**F, at entries[((i << B) + d) * 3]. */
 int att_tables_build(att_tables *t, const bigint *num, const bigint *den, int64_t E, int64_t u, int digits) {
     att_tables_init(t);
@@ -226,7 +226,7 @@ int keyed_order(const void *x, const void *y) {
     return a->j < b->j ? -1 : a->j > b->j;
 }
 
-/* p (3 words, a weight at 2**-F) times the entries of d's nonzero digits in T (Lemma D), z counting them */
+/* p (3 words, a weight at 2**-F) times the entries of d's nonzero digits in T (Lemma Dt), z counting them */
 int att_digits_mul(uint64_t p[3], int *z, w128 d, const att_tables *T) {
     size_t per = (size_t)1 << ATT_B;
     uint64_t dw[2] = {w128_lo(d), w128_hi(d)}, prod[6];
@@ -1052,7 +1052,7 @@ static int reference_general(att_row *w, const att_call *a, size_t qr, size_t kr
     return rc;
 }
 
-/* the first round: the row's logits, then Lemma D's tables (or, without them, reference_general at the first
+/* the first round: the row's logits, then Lemma Dt's tables (or, without them, reference_general at the first
    precision); *kept is the number of kept keys, -1 for a NaN row */
 static int reference_first(att_row *w, const att_call *a, size_t qr, size_t i, size_t moff, size_t mstep, size_t kr0, size_t vr0, unsigned char *enc,
                            entry *entries, unsigned char *status, unsigned char *lse_enc, entry *lse_entry, unsigned char *lse_status, int *kept_keys) {
@@ -1112,7 +1112,7 @@ static int reference_first(att_row *w, const att_call *a, size_t qr, size_t i, s
     w128 top = scores[0];
     for (size_t j = 1; j < n; j++)
         if (a->sign > 0 ? s128_less(top, scores[j]) : s128_less(scores[j], top)) top = scores[j];
-    /* weights (Lemma D), and the row's sums */
+    /* weights (Lemma Dt), and the row's sums */
     uint64_t Z[ATT_ZW] = {0}, pmax[3] = {0};
     memset(w->acc, 0, Ev * ATT_ACC * sizeof *w->acc);
     for (size_t c = 0; c < 2 * Ev; c++) sums[c] = w128_zero();

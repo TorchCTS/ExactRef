@@ -6,9 +6,10 @@ scalar. This file proves that its reference outputs are the exact values
 rounded once, and that `tolerance()` bounds every implementation of its
 model.
 
-Every statement below is about one element, whose inputs are written x and
-y (z and w for complex ones). The compute format is C and the output format
-is O. `ulps` is c, in units of C's last place (`exp.md`), default 1.
+Every statement below is about one element, whose inputs are written x and y (z
+and w for complex ones). The compute format is C and the output format is O.
+`ulps` is c, in units of C's last place (`foundations.md`, Elementwise library
+functions), default 1.
 
 ## The reference output
 
@@ -23,7 +24,7 @@ from strict enclosures refined until both ends round alike, as erf's is
 (`erf.md`, Rounding it once). pow(4097, 2) is a float32 tie, rounded to
 even; pow(66049, 1.5) = 257**3 exactly.
 
-**Special values** (the plan's Choice 3): the mathematics where it decides,
+**Special values**: the mathematics where it decides,
 and C's pow (Annex F) where it does not.
 
 | x | y | x**y |
@@ -84,14 +85,14 @@ int that none holds (2**62 + 1). PyTorch takes every int in
 
 ## The model, uncertain inputs, and the normal answer
 
-The model is one library function of the pair: x**y within c ulps of its
-exact value in C, then the rounding to O. `exp.md`'s sections The model and
-The normal answer hold for it as written, with Lemma P2's classes in Lemma
-X's place (an exact value is its own point; a class-1 value a point past
-every format), and each operand's readings (an integer operand converted to
-the floating-point format first or not, as Mixed operands says, with flush
-a subnormal one read as zero) taken in every combination. SLEEF's and the C
-libraries' powf are within c = 1.
+The model is one library function of the pair: x**y within c ulps of its exact
+value in C, then the rounding to O. The sections of `foundations.md`,
+Elementwise library functions (The model and The normal answer), hold for it as
+written, with Lemma P2's classes in Lemma X's place (an exact value is its own
+point; a class-1 value a point past every format), and each operand's readings
+(an integer operand converted to the floating-point format first or not, as
+Mixed operands says, with flush a subnormal one read as zero) taken in every
+combination. SLEEF's and the C libraries' powf are within c = 1.
 
 **An exponent +-0.** x**+-0 = 1 is a special value (the table's first row),
 and C's pow returns it exactly for every x, the infinities and NaN
@@ -109,17 +110,18 @@ and +inf. These are signs of a zero and an infinity, as divide's bounds
 allow the other infinity's sign at a negative-zero divisor, so the bounds
 take both. With a tensor exponent PyTorch follows C's pow, and they do not.
 
-**Uncertain inputs.** Earlier results' boxes [x] and [y] (an integer
-operand's box first widened by its conversion, below) are bounded where [x]
-lies in x > 0. There x**y is monotone in x for each y (rising for y > 0) and in y for
-each x (rising for x > 1), so its least and greatest values over the boxes
-lie at their four corners: each corner is enclosed (a corner past every
-format above gives no bound; one below is (0, 2**-(2 LIMIT))), and the hull
-is widened by c ulps, each end at its own binade: the library's values over
-the hull lie between the lowest of v - c ulp_C(|v|) there and the highest
-of v + c ulp_C(|v|) (`foundations.md`, A library value over a positive
-range, In a format's range), each snapped inward to C's grid (Lemma 1). Every range below is widened the same way, so a box's lower
-end is not moved by an ulp of its upper end's binade.
+**Uncertain inputs.** Earlier results' boxes [x] and [y] (an integer operand's
+box first widened by its conversion, below) are bounded where [x] lies in x >
+0. There x**y is monotone in x for each y (rising for y > 0) and in y for each
+x (rising for x > 1), so its least and greatest values over the boxes lie at
+their four corners: each corner is enclosed (a corner past every format above
+gives no bound; one below is (0, 2**-(2 LIMIT))), and the hull is widened by c
+ulps, each end at its own binade: the library's values over the hull lie
+between the lowest of v - c ulp_C(|v|) there and the highest of v + c
+ulp_C(|v|) (`foundations.md`, A library value over a positive range, In a
+format's range), each snapped inward to C's grid (Lemma 1). Every range below
+is widened the same way, so a box's lower end is not moved by an ulp of its
+upper end's binade.
 
 A fixed y = 0 (a point: no radius and no mark) gives 1 alone at every
 base, with no widening: x**0 = 1 is a special value for every x, NaN and the
@@ -214,17 +216,16 @@ rsqrt's models, -1 by reciprocal's); CUDA and MPS dispatch 2, 0.5, -0.5, and
 ## Complex operands
 
 **The reference.** z**w = exp(w Log z) on the principal branch, each part
-rounded once. Lemma P2 (`foundations.md`, Gaussian powers and Complex
-powers) decides the exact cases: an integer w gives the Gaussian rational
-z**n, formed exactly within 12288 bits (past them a part is enclosed: for
-n < 0 it is never a dyadic, and for n > 0 one the first precision leaves
-undecided is formed exactly within 2**16 bits), and at any size the parts of
-a z on an axis or a diagonal through real powers; a real dyadic w = k / 2**j gives r**k for the
-j-th successive principal square root r of z where each root is exact; a
-part is exactly 0 where w Log z's angle is an exact multiple of pi / 2. Every
-other part is enclosed strictly and refined, through exp(R + log |cos F|)
-(or sin), so that a power past every format is decided without a huge
-exponential.
+rounded once. Lemma P2 (`foundations.md`, Gaussian powers and Complex powers)
+decides the exact cases: an integer w gives the Gaussian rational z**n, formed
+exactly within 12288 bits (past them a part is enclosed: for n < 0 it is never
+a dyadic, and for n > 0 one the first precision leaves undecided is formed
+exactly within 2**16 bits), and at any size the parts of a z on an axis or a
+diagonal through real powers; a real dyadic w = k / 2**j gives r**k for the
+j-th successive principal square root r of z where each root is exact; a part
+is exactly 0 where w Log z's angle is an exact multiple of pi / 2. Every other
+part is enclosed strictly and refined, through exp(R + log |cos F|) (or sin),
+so that a power past every format is decided without a huge exponential.
 
 **Special values.** In order:
 
@@ -303,25 +304,25 @@ per format, by the C codec. So the implementation is this file's model on
 the operands x and fl_H(s) (for complex operands, the sequence exp(w log z)
 on them), and the range its outputs lie in comes from them alone.
 
-As in `multiply.md`, Lemma 3 (`foundations.md`) holds for any reference:
-the finite range [lo', hi'] comes from the held operands, and |output - ref|
-<= max(hi' - ref, ref - lo') for every finite output, whether or not ref
-lies in the range. The bounds are measured from pow's reference with s as
-given, so the tolerance holds the scalar's rounding, and the range is not
-joined with that reference, which the implementation need not reach: the
-bounds kernel takes it in place of the held operands' own, and its cases
-(Lemma P2's classes, the special values, the 0.5 and -0.5 signs at x = -0
-where s itself is 0.5 or -0.5) are the held operands'. A held value that
-changes the class (an integer exponent held to an even one, a tiny exponent
-held to 0, a non-integer exponent held to an integer beside a negative base)
-gives the held operands' value, which the bounds hold. For real operands,
-where the reference is not finite it joins the flags as Lemma 3 adds it
-(the bounds kernel's rule, as in `multiply.md`), which can make them wider
-than needed, never narrower; for complex operands the flags are the held
-sequence's alone. For complex operands
-the special values' elements are those of the held operands, where the
-only output is the held operands' reference (a part that is not finite by
-its flag), computed at those elements alone. The normal answer is the model's on x and fl_H(s).
+As in `multiply.md`, Lemma 3 (`foundations.md`) holds for any reference: the
+finite range [lo', hi'] comes from the held operands, and |output - ref| <=
+max(hi' - ref, ref - lo') for every finite output, whether or not ref lies in
+the range. The bounds are measured from pow's reference with s as given, so the
+tolerance holds the scalar's rounding, and the range is not joined with that
+reference, which the implementation need not reach: the bounds kernel takes it
+in place of the held operands' own, and its cases (Lemma P2's classes, the
+special values, the 0.5 and -0.5 signs at x = -0 where s itself is 0.5 or -0.5)
+are the held operands'. A held value that changes the class (an integer
+exponent held to an even one, a tiny exponent held to 0, a non-integer exponent
+held to an integer beside a negative base) gives the held operands' value,
+which the bounds hold. For real operands, where the reference is not finite it
+joins the flags as Lemma 3 adds it (the bounds kernel's rule, as in
+`multiply.md`), which can make them wider than needed, never narrower; for
+complex operands the flags are the held sequence's alone. For complex operands
+the special values' elements are those of the held operands, where the only
+output is the held operands' reference (a part that is not finite by its flag),
+computed at those elements alone. The normal answer is the model's on x and
+fl_H(s).
 
 With `scalar_exponents`, PyTorch decides 0.5, -0.5, and -1 on s as given
 (`Scalar::equal`), and 2, 3, and -2 on the held value in CUDA's kernel and
@@ -348,11 +349,11 @@ transcendental terms this operation does not take. Integer and complex
 operands have no gradient.
 
 **The reference.** g D rounded once from |g| times D's enclosure: D_x is y
-times Lemma P2's class of |x|**(y - 1) (an exact value times y, or y times
-its enclosure; an exact rational times y and g is rounded exactly, a dyadic
-where they cancel its denominator); D_y is Lemma P2's class of |x|**y times |log x|, a nonzero
-algebraic number times a transcendental one (Lindemann), so never a grid
-point. A power past every format stays past it after either factor.
+times Lemma P2's class of |x|**(y - 1) (an exact value times y, or y times its
+enclosure; an exact rational times y and g is rounded exactly, a dyadic where
+they cancel its denominator); D_y is Lemma P2's class of |x|**y times |log x|,
+a nonzero algebraic number times a transcendental one (Lindemann), so never a
+grid point. A power past every format stays past it after either factor.
 
 **Special values.** The derivative where it exists, at every finite point:
 D_x = 0 at y = 0 (PyTorch's `where`), D_y = 0 at x = 0 with y > 0 (the

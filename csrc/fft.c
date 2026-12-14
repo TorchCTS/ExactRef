@@ -2003,7 +2003,7 @@ static int real_radix_defaults(int64_t *D, int64_t *C, int64_t *mass, uint64_t f
     }
 }
 
-/* The backward real passes' defaults (proofs/fft.md, Real outputs; pocketfft's radb, traced in scratch): their complex
+/* The backward real passes' defaults (proofs/fft.md, Real outputs; pocketfft's radb): their complex
    columns' D_f, C_f, and mass_f (num / 10000), which bound column 0 and the even column too; radices 2, 3, 4, and 5, and
    the generic pass for primes of 7 or more. Radix 3 counts its product by -1/2 as a rounding (exact but for subnormal
    results). */

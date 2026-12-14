@@ -48,7 +48,7 @@ enclosure may be 1 itself). A difference below -2**40 has its weight
 enclosed from 0 to exp(-2**40), and a value enclosed from 0 is decided where
 its upper end is below a quarter of O's smallest step: every such value
 rounds alike in every mode, and a point there stands for it in the entry
-(`exp.md`, Far outside the format).
+(`foundations.md`, Elementwise library functions, Far outside the format).
 
 ## The model
 

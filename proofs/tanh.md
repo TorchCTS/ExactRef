@@ -7,11 +7,11 @@ bool, and complex inputs.
 
 Every statement below is about one element, whose input is written x. The
 compute format is C and the output format is O. `ulps` is u, in units of C's
-last place (`exp.md`). Its default is 1.0001: SLEEF, which PyTorch's CPU
-kernels call, documents 1.0001 for its float32 tanh, and on the 2,097,152
-float32 inputs with |x| in [2**-24, 1.25 * 2**-24) it returns the value one
-step from x on the far side of the exact value, 1.00000002 units from it.
-No other float32 input is past 1 unit.
+last place (`foundations.md`, Elementwise library functions). Its default is
+1.0001: SLEEF, which PyTorch's CPU kernels call, documents 1.0001 for its
+float32 tanh, and on the 2,097,152 float32 inputs with |x| in [2**-24, 1.25 *
+2**-24) it returns the value one step from x on the far side of the exact
+value, 1.00000002 units from it. No other float32 input is past 1 unit.
 
 ## The reference output
 
@@ -51,22 +51,22 @@ value below 1 toward zero.
 
 ## The model, uncertain inputs, and the normal answer
 
-tanh increases, and `exp.md`'s sections The model, Uncertain inputs, and
-The normal answer hold for it as written, with the enclosure above in Lemma
-X's place. Its own points:
+tanh increases, and the sections of `foundations.md`, Elementwise library
+functions (The model, Uncertain inputs, and The normal answer), hold for it as
+written, with the enclosure above in Lemma X's place. Its own points:
 
 - tanh takes both signs, so no value of S(v) is left out.
 - Over a box, tanh's interval may cross 0 and span binades, so each end is
-  widened at its own binade, as the exponentials' are (`exp.md`, Uncertain
-  inputs; `foundations.md`, A library value over a positive range, In a
-  format's range): the lower end to the lowest of v - u ulp_C(|v|) over the
-  interval, the upper end to the highest of v + u ulp_C(|v|); and Lemma 3
-  rounds each end to O at its own binade. Every exact value v lies in
-  (-1, 1), where ulp_C(v) <= ulp_C(1/2), so a library value Q, a value of C,
-  has |Q| <= |v| + u ulp_C(v) < 1 + u ulp_C(1/2): both ends are held inside
-  [-B, B], B the largest value of C below 1 + u ulp_C(1/2), which is 1 for
-  u <= 2 (the value of C after 1 is 1 + 2 ulp_C(1/2)). v itself, the
-  rounding left out, is inside (-1, 1).
+  widened at its own binade, as the exponentials' are (`foundations.md`,
+  Elementwise library functions, Uncertain inputs; `foundations.md`, A library
+  value over a positive range, In a format's range): the lower end to the
+  lowest of v - u ulp_C(|v|) over the interval, the upper end to the highest of
+  v + u ulp_C(|v|); and Lemma 3 rounds each end to O at its own binade. Every
+  exact value v lies in (-1, 1), where ulp_C(v) <= ulp_C(1/2), so a library
+  value Q, a value of C, has |Q| <= |v| + u ulp_C(v) < 1 + u ulp_C(1/2): both
+  ends are held inside [-B, B], B the largest value of C below 1 + u
+  ulp_C(1/2), which is 1 for u <= 2 (the value of C after 1 is 1 + 2
+  ulp_C(1/2)). v itself, the rounding left out, is inside (-1, 1).
 - An enclosure of tanh's value at an end of the box may reach 1 in
   magnitude, where the value is closer to 1 than its precision resolves
   (Just inside 1). The values stay below 1 in magnitude, so that end of the
@@ -86,12 +86,13 @@ With the output gradient g,
 
 For finite g != 0 and x != 0 it is a nonzero rational times a nonconstant
 rational function of the transcendental e, so it is transcendental, and the
-reference is its one rounding from one unit interval. e / (1 + e)**2 grows
-with e on (0, 1), so Lemma X's ends of e give its ends, each operation
-rounded outward. At x = 0 the factor is 1 and the gradient is g exactly.
-For 2 |x| >= 2**21 the factor is positive and below every format's smallest
-step with any g of a format, and the kernel puts a point there in its place
-(`exp.md`, Far outside the format). Integer inputs have no gradient.
+reference is its one rounding from one unit interval. e / (1 + e)**2 grows with
+e on (0, 1), so Lemma X's ends of e give its ends, each operation rounded
+outward. At x = 0 the factor is 1 and the gradient is g exactly. For 2 |x| >=
+2**21 the factor is positive and below every format's smallest step with any g
+of a format, and the kernel puts a point there in its place (`foundations.md`,
+Elementwise library functions, Far outside the format). Integer inputs have no
+gradient.
 
 **Special values.** PyTorch's formula, grad * (1 - result * result), by
 IEEE rules on exact values, with result = tanh(x): the factor is positive
@@ -124,7 +125,8 @@ answer is the chain's.
 
 ## Complex inputs
 
-`exp.md`, Complex inputs, states what the six functions share.
+`foundations.md`, Elementwise library functions, Complex inputs, states what
+the six functions share.
 
 **The two parts.**
 
@@ -158,7 +160,7 @@ for |x| > t the real part is 1 with x's sign and the imaginary part
 fl(fl(4 sin y) cos y) divided by fl(exp(2 t)), then again by it where
 fl(|x| - t) passes t, or else by fl(exp(2 fl(|x| - t))). A box that reaches
 both sides of t, or both cases of fl(|x| - t), takes the hull of each case's
-parts. The normal answer (`exp.md`, Complex inputs) follows the source with
+parts. The normal answer (`foundations.md`, Elementwise library functions, Complex inputs, The normal answer) follows the source with
 both products in den rounded: where |y| is at most C's smallest normal
 value, sin y is y and cos y is 1; where |x| is, s is x and c is 1.
 
@@ -184,7 +186,7 @@ parts. It has no bound across a pole of tan y below the edge.
 finite y != 0 it takes tanh x = +-1 exactly (C's Annex F) through the same
 steps, which may leave both parts off the special value (MPS gives
 1 - 1.8e-8 i at inf + i in complex64): its bounds there are the model's.
-Its other special values are Metal's (`exp.md`, Metal's special values). **`sinh_beta`** is
+Its other special values are Metal's (`foundations.md`, Elementwise library functions, Complex inputs, Metal's special values). **`sinh_beta`** is
 MSVC's, the Windows CPU's, Kahan's form in another order: t = tan y, s = S(x),
 b = fl(s <t t + 1>), d = <b s + 1>, and the parts
 fl(fl(sqrt(<s s + 1>) b) / d), the root correctly rounded, and fl(t / d).
