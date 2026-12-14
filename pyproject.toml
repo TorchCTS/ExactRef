@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "exactref"
-version = "0.2.2"
+version = "0.2.3"
 description = "Exact reference answers, with proven error bounds, for testing numerical code."
 readme = "README.md"
 license = "MIT"
@@ -15,7 +15,7 @@ dependencies = []
 [tool.setuptools.packages.find]
 where = ["src"]
 
-# Wheels for the platforms PyTorch publishes wheels for. Each is one abi3 wheel, built for
+# Wheels for the platforms PyTorch publishes wheels for, and Windows arm64. Each is one abi3 wheel, built for
 # CPython 3.10's limited API (setup.py), so it serves CPython 3.10 and newer; free-threaded builds cannot load abi3
 # wheels and are not supported.
 [tool.cibuildwheel]
@@ -33,4 +33,4 @@ archs = ["arm64"]
 environment = { MACOSX_DEPLOYMENT_TARGET = "14.0" }
 
 [tool.cibuildwheel.windows]
-archs = ["AMD64"]
+archs = ["AMD64", "ARM64"]

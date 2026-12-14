@@ -1,0 +1,106 @@
+name: release
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  sdist:
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      # On a tag, the tag must name pyproject.toml's version
+      - if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          version=$(python -c "import tomllib; print(tomllib.load(open('pyproject.toml', 'rb'))['project']['version'])")
+          test "$GITHUB_REF_NAME" = "v$version"
+      - run: python -m pip install build==1.6.1
+      - run: python -m build --sdist --outdir dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sdist
+          path: dist/*.tar.gz
+
+  wheels:
+    needs: sdist
+    strategy:
+      matrix:
+        os: [macos-26, ubuntu-26.04, ubuntu-26.04-arm, windows-2025, windows-11-arm]
+    runs-on: ${{ matrix.os }}
+    permissions: {}
+    env:
+      # Each runner builds its own architecture only
+      CIBW_ARCHS: native
+      # Compiler warnings stop the build: GCC in the manylinux container, clang, and MSVC
+      CFLAGS: -Werror
+      CIBW_ENVIRONMENT_PASS_LINUX: CFLAGS
+      CL: /WX
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sdist
+          path: sdist
+      - id: sdist
+        shell: bash
+        run: echo "file=$(ls sdist/*.tar.gz)" >> "$GITHUB_OUTPUT"
+      # The wheel is built from the sdist, then tested and audited
+      - uses: pypa/cibuildwheel@c00fd09edf27d24e38c7ca523f71e198115bee93 # v4.4.0
+        with:
+          package-dir: ${{ steps.sdist.outputs.file }}
+          output-dir: wheelhouse
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wheel-${{ matrix.os }}
+          path: wheelhouse/*.whl
+
+  check:
+    needs: [sdist, wheels]
+    runs-on: ubuntu-26.04
+    permissions: {}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      # Exactly the sdist and the five wheels
+      - run: |
+          cd dist
+          v=$(ls exactref-*.tar.gz | sed 's/^exactref-\(.*\)\.tar\.gz$/\1/')
+          test "$(ls | wc -l)" -eq 6
+          ls exactref-$v-cp310-abi3-macosx_14_0_arm64.whl exactref-$v-cp310-abi3-win_amd64.whl \
+            exactref-$v-cp310-abi3-win_arm64.whl \
+            exactref-$v-cp310-abi3-manylinux*_x86_64.whl exactref-$v-cp310-abi3-manylinux*_aarch64.whl
+          # Each wheel holds only the package and its metadata
+          python3 - <<'PY'
+          import glob, zipfile
+          for w in glob.glob("*.whl"):
+              bad = [n for n in zipfile.ZipFile(w).namelist()
+                     if not (n.startswith("exactref/") or (n.startswith("exactref-") and n.split("/")[0].endswith(".dist-info")))]
+              assert not bad, (w, bad)
+          PY
+          sha256sum *
+
+  publish:
+    needs: check
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-26.04
+    environment:
+      name: pypi
+      url: https://pypi.org/project/exactref/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      # Trusted Publishing; the action makes the attestations and runs twine check
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
