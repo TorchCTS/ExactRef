@@ -78,16 +78,22 @@ def _running(op: str, name: str, X: Operand, axis: int, out: Format, rounding, o
         codes = (0, _INT_OVERFLOW_CODES[options["overflow"]])
     else:
         codes = _float_codes(out, options["rounding"], options["overflow"])
-    found = _native.run([functools.partial(_native.running_reference, *data, n, out._layout, *codes, r0, r1) for r0, r1 in tiles], workers)
-    for tile in found:
-        if tile[0] is None:
-            at = tile[1]
-            if positions is not None:
-                r, j = divmod(at, len(positions.base) // 8)
-                at = memoryview(positions.base).cast("q")[j] + positions.stride * r
-            index = unravel(at, shape)
-            raise OverflowError(f"output element {index} is {tile[2]}, outside the {out.name} range [{out.min_value}, {out.max_value}]")
-    encodings, flags, midpoints = _native.joined(found, 3)
+
+    def sums(values: Array, workers) -> list:
+        # each line's running sums of these values, by the C; an integer sum outside out with overflow "error" raises
+        given = bytes(values.buffer), values.dtype._layout, values.byteorder == "big"
+        found = _native.run([functools.partial(_native.running_reference, *given, n, out._layout, *codes, r0, r1) for r0, r1 in tiles], workers)
+        for tile in found:
+            if tile[0] is None:
+                at = tile[1]
+                if positions is not None:
+                    r, j = divmod(at, len(positions.base) // 8)
+                    at = memoryview(positions.base).cast("q")[j] + positions.stride * r
+                index = unravel(at, shape)
+                raise OverflowError(f"output element {index} is {tile[2]}, outside the {out.name} range [{out.min_value}, {out.max_value}]")
+        return found
+
+    encodings, flags, midpoints = _native.joined(sums(lined.array, workers), 3)
     total = (rows * n,)
 
     def placed(array: Array) -> Array:
@@ -122,7 +128,10 @@ def _running(op: str, name: str, X: Operand, axis: int, out: Format, rounding, o
 
     def normal(compute, flush, workers=None) -> dict[str, Array]:
         if out.kind == "int":
-            return {name: rounded}
+            if lined._normal is None:
+                return {name: rounded}
+            # integer arithmetic is exact: the running sums of the normal values, the overflow rule applied once
+            return {name: placed(Array(out, total, _native.joined(sums(lined.normal(compute, flush, workers), workers), 3)[0]))}
         C = compute_format(compute, fmt)
         values = lined.normal(compute, flush, workers)
         xn = bytes(values.buffer), values.dtype._layout, values.byteorder == "big"

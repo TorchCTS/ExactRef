@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import operator
 from fractions import Fraction
 
 from .. import _native
@@ -397,3 +398,241 @@ def matmul_mma(step: MMAStep, *, reduction: Format | str | None = None) -> Matmu
 def matmul_slots16(format: Format | str, *, accumulator_rounding: Rounding = Rounding.NEAREST_EVEN) -> MatmulSlots16:
     """Products rounded to ``format`` and summed in 16 magnitude slots (``MatmulSlots16``)."""
     return MatmulSlots16(format, accumulator_rounding=accumulator_rounding)
+
+
+# One-call proxies of matmul: dot, vecdot, and tensordot (proofs/dot.md, vecdot.md, tensordot.md)
+
+register(OpSpec("dot", boundaries={"product": Uses("matmul", "the sum of the n products x_k y_k")}, guarantee="correctly_rounded",
+                limitations=("the operands share a dtype, as matmul's do; neither is conjugated",)))
+register(OpSpec("dot.backward", boundaries={"grad_x": Uses("matmul", "grad * conj(y)"), "grad_y": Uses("matmul", "conj(x) * grad")},
+                guarantee="correctly_rounded", limitations=(NO_INTEGER_GRADIENT,)))
+register(OpSpec("vecdot", boundaries={"product": Uses("matmul", "the sum over the axis of conj(x_k) y_k")}, guarantee="correctly_rounded",
+                limitations=("the operands share a dtype, as matmul's do",
+                             "both operands have the axis, of one length: an operand without it or of length 1 along it raises ValueError, "
+                             "where torch.linalg.vecdot broadcasts it",
+                             "PyTorch's composite for operands that are not 1-D stores each product in a 16-bit dtype before summing: the "
+                             "chain sum(multiply(conj(x), y, dtype=...)), outside the default")))
+register(OpSpec("vecdot.backward", boundaries={"grad_x": Uses("matmul", "conj(grad) * y, summed over x's broadcast copies"),
+                                               "grad_y": Uses("matmul", "x * grad, summed over y's broadcast copies")},
+                guarantee="correctly_rounded", limitations=(NO_INTEGER_GRADIENT,)))
+register(OpSpec("tensordot", boundaries={"product": Uses("matmul", "the sum over the contracted axes of a's element times b's")},
+                guarantee="correctly_rounded",
+                limitations=("the operands share a dtype, as matmul's do; paired axes must have one length (ValueError otherwise)",)))
+register(OpSpec("tensordot.backward", boundaries={"grad_a": Uses("matmul", "grad @ B^H on the views"), "grad_b": Uses("matmul", "A^H @ grad on the views")},
+                guarantee="correctly_rounded", limitations=(NO_INTEGER_GRADIENT,)))
+
+
+def _vectors(op: str, x, y) -> tuple[Operand, Operand]:
+    """dot's operands: two 1-D operands of one length and one dtype."""
+    X, Y = _operands(x, y)
+    if X.array.ndim != 1 or Y.array.ndim != 1:
+        raise ValueError(f"{op} takes two 1-D operands, got shapes {X.array.shape} and {Y.array.shape}")
+    if X.array.size != Y.array.size:
+        raise ValueError(f"{op} takes two vectors of one length, got {X.array.size} and {Y.array.size}")
+    return X, Y
+
+
+@ieee
+def dot(x, y, *, dtype: Format | str | None = None, rounding: Rounding = Rounding.NEAREST_EVEN, overflow: str | None = None,
+        workers: int | None = None) -> Result:
+    """The sum of the products ``x_k y_k`` of two vectors of one length and one dtype: ``matmul`` of two 1-D operands
+    (a proxy), neither conjugated.
+
+    The result has shape (): the exact sum rounded once to ``dtype``, with ``matmul``'s tolerance under both standards,
+    normal answer, special values, and rules for earlier results. An implementation that hands the vectors to a BLAS
+    adds the same products in its own order: ``standard="any_order"`` holds every such order. Proof: ``proofs/dot.md``.
+    """
+    X, Y = _vectors("dot", x, y)
+
+    def backward(grad, **options):
+        return _dot_backward(X, Y, grad, **options)
+
+    return product("dot", X, Y, output_format(dtype, X.array.dtype), rounding, overflow, X.array.dtype, backward=backward, workers=workers)
+
+
+@ieee
+def _dot_backward(x, y, grad, *, dtype: Format | str | None = None, rounding: Rounding = Rounding.NEAREST_EVEN, overflow: str | None = None,
+                  workers: int | None = None) -> Result:
+    """Gradients of ``dot(x, y)`` for the output gradient ``grad`` (shape ()): ``matmul``'s, ``grad_x = grad conj(y)`` and
+    ``grad_y = conj(x) grad``, each element one product rounded once."""
+    X, Y = _vectors("dot", x, y)
+    found = _matmul_backward(X, Y, grad, dtype=dtype, rounding=rounding, overflow=overflow, workers=workers)
+    return combined("dot.backward", {"grad_x": found["grad_A"], "grad_y": found["grad_B"]})
+
+
+dot.backward = _dot_backward
+
+
+def _vecdot_views(x, y, axis) -> tuple:
+    """vecdot's views: x with the axis moved last as rows of 1 x n, y as columns of n x 1, the positions that move
+    each operand's elements so (for the backward's inverse), and the output's shape."""
+    from .._array import row_major_strides
+    from ._shapes import broadcast_shapes
+
+    X, Y = _operands(x, y)
+    shape = broadcast_shapes(X.array.shape, Y.array.shape) if X.array.ndim and Y.array.ndim else ()
+    nd = len(shape)
+    if not nd:
+        raise ValueError("vecdot takes operands with at least one dimension")
+    axis = operator.index(axis)
+    if not -nd <= axis < nd:
+        raise ValueError(f"axis {axis} is out of range for {nd} dimensions")
+    from_end = nd - axis % nd  # the axis's place counted from the last dimension, the same in both operands
+    views = []
+    for A, column in ((X, False), (Y, True)):
+        s = A.array.shape
+        k = len(s) - from_end
+        if k < 0:
+            raise ValueError(f"vecdot's operand of shape {s} has no axis {axis} of the broadcast shape {shape}")
+        rest = [d for d in range(len(s)) if d != k]
+        strides = row_major_strides(s)
+        positions = _native.strided_positions([s[d] for d in rest] + [s[k]], [strides[d] for d in rest] + [strides[k]])
+        batch = tuple(s[d] for d in rest)
+        views.append((positions, batch + ((s[k], 1) if column else (1, s[k]))))
+    if X.array.shape[len(X.array.shape) - from_end] != Y.array.shape[len(Y.array.shape) - from_end]:
+        raise ValueError(f"vecdot's operands differ along axis {axis}: shapes {X.array.shape} and {Y.array.shape}")
+    out_shape = shape[: nd - from_end] + shape[nd - from_end + 1 :]
+    return X, Y, views, out_shape
+
+
+@ieee
+def vecdot(x, y, axis: int = -1, *, dtype: Format | str | None = None, rounding: Rounding = Rounding.NEAREST_EVEN, overflow: str | None = None,
+           workers: int | None = None) -> Result:
+    """The sum of ``conj(x_k) y_k`` along ``axis`` (of the broadcast shape) for each position of the other axes, which
+    broadcast, as ``torch.linalg.vecdot``: one ``matmul`` call (a proxy) on views, ``x`` as conjugated rows ``1 x n`` and
+    ``y`` as columns ``n x 1``. The operands share a dtype, and both have the axis with one length along it
+    (ValueError otherwise, where ``torch.linalg.vecdot`` broadcasts an operand without the axis or of length 1 along it).
+
+    Each output element is the exact sum rounded once to ``dtype``, with ``matmul``'s tolerance under both standards,
+    normal answer, special values, and rules for earlier results. PyTorch's composite for operands that are not 1-D,
+    ``x.conj().mul(y).sum(dim)``, stores each product in the dtype: in float16 and bfloat16 that is the chain
+    ``sum(multiply(conj(x), y, dtype=...))``, outside the default. Proof: ``proofs/vecdot.md``.
+    """
+    X, Y, ((px, sx), (py, sy)), out_shape = _vecdot_views(x, y, axis)
+
+    def backward(grad, **options):
+        return _vecdot_backward(X, Y, grad, axis, **options)
+
+    inner = product("vecdot", X.take(px, sx, conjugate=True), Y.take(py, sy), output_format(dtype, X.array.dtype), rounding, overflow, X.array.dtype,
+                    workers=workers)
+    return inner._view(None, out_shape, backward)
+
+
+@ieee
+def _vecdot_backward(x, y, grad, axis: int = -1, *, dtype: Format | str | None = None, rounding: Rounding = Rounding.NEAREST_EVEN,
+                     overflow: str | None = None, workers: int | None = None) -> Result:
+    """Gradients of ``vecdot(x, y, axis)`` for the output gradient ``grad``: ``matmul``'s for the two views, moved back to
+    each operand's shape, so ``grad_x = conj(grad) y`` and ``grad_y = x grad``, each summed over the copies
+    broadcasting made of its operand: one exact sum rounded once. ``grad`` must have the output's shape."""
+    X, Y, ((px, sx), (py, sy)), out_shape = _vecdot_views(x, y, axis)
+    fmt = X.array.dtype
+    G = grad_operand("vecdot", grad, out_shape, fmt)
+    if G.array.dtype != fmt:
+        raise TypeError(f"grad must have the inputs' dtype {fmt.name}, got {G.array.dtype.name}")
+    A, B = X.take(px, sx, conjugate=True), Y.take(py, sy)
+    sizes = MatmulShape(A.array, B.array)
+    G = G.take(range(G.array.size), sizes.out_shape)
+    (left, right), (left_b, right_b) = backward_operands(A, B, G, sizes)
+    options = {"dtype": dtype, "rounding": rounding, "overflow": overflow, "workers": workers}
+    # the row's gradient is grad conj(y); x's is its conjugate, conj(grad) y: both factors conjugated, exactly
+    n_left, n_right = left.array.size, right.array.size
+    grad_x = matmul(left.take(range(n_left), left.array.shape, conjugate=True), right.take(range(n_right), right.array.shape, conjugate=True),
+                    **options)
+    grad_y = matmul(left_b, right_b, **options)
+    return combined("vecdot.backward", {"grad_x": grad_x._view(_native.inverse_positions(px), X.array.shape, None),
+                                        "grad_y": grad_y._view(_native.inverse_positions(py), Y.array.shape, None)})
+
+
+vecdot.backward = _vecdot_backward
+
+
+def _contracted(a_shape: tuple, b_shape: tuple, axes) -> tuple[list, list]:
+    """tensordot's contracted axes of a and of b, paired in order: ``axes`` an int N (a's last N with b's first N) or a
+    pair of sequences."""
+    try:
+        count = operator.index(axes)
+    except TypeError:
+        first, second = axes
+        first = [first] if isinstance(first, int) else list(first)
+        second = [second] if isinstance(second, int) else list(second)
+    else:
+        if count < 0 or count > len(a_shape) or count > len(b_shape):
+            raise ValueError(f"tensordot cannot contract {count} axes of shapes {a_shape} and {b_shape}")
+        first, second = list(range(len(a_shape) - count, len(a_shape))), list(range(count))
+    if len(first) != len(second):
+        raise ValueError(f"tensordot pairs axes one to one, got {len(first)} and {len(second)}")
+    found = []
+    for axes_of, shape in ((first, a_shape), (second, b_shape)):
+        nd = len(shape)
+        normal = []
+        for d in axes_of:
+            d = operator.index(d)
+            if not -nd <= d < nd:
+                raise ValueError(f"axis {d} is out of range for {nd} dimensions")
+            normal.append(d % nd)
+        if len(set(normal)) != len(normal):
+            raise ValueError(f"tensordot contracts each axis once, got {axes_of}")
+        found.append(normal)
+    for i, j in zip(*found):
+        if a_shape[i] != b_shape[j]:
+            raise ValueError(f"tensordot pairs axes of one length, got {a_shape[i]} (axis {i} of a) and {b_shape[j]} (axis {j} of b)")
+    return found[0], found[1]
+
+
+def _tensordot_views(a, b, axes) -> tuple:
+    """tensordot's views: a as M x K (its contracted axes last), b as K x N (its contracted axes first, in the order that
+    pairs them), the positions that move each so, and the output's shape."""
+    import math
+
+    from .._array import row_major_strides
+
+    A, B = _operands(a, b)
+    sa, sb = A.array.shape, B.array.shape
+    ca, cb = _contracted(sa, sb, axes)
+    free_a = [d for d in range(len(sa)) if d not in ca]
+    free_b = [d for d in range(len(sb)) if d not in cb]
+    ka = math.prod(sa[d] for d in ca)
+    pa = _native.strided_positions([sa[d] for d in free_a + ca], [row_major_strides(sa)[d] for d in free_a + ca])
+    pb = _native.strided_positions([sb[d] for d in cb + free_b], [row_major_strides(sb)[d] for d in cb + free_b])
+    shape_a = (math.prod(sa[d] for d in free_a), ka)
+    shape_b = (ka, math.prod(sb[d] for d in free_b))
+    return A, B, (pa, shape_a), (pb, shape_b), tuple(sa[d] for d in free_a) + tuple(sb[d] for d in free_b)
+
+
+@ieee
+def tensordot(a, b, axes=2, *, dtype: Format | str | None = None, rounding: Rounding = Rounding.NEAREST_EVEN, overflow: str | None = None,
+              workers: int | None = None) -> Result:
+    """Contraction of chosen axes of ``a`` with chosen axes of ``b``, pair by pair: ``axes`` an int N (a's last N axes
+    with b's first N) or a pair of sequences of axes, as ``numpy.tensordot`` and ``torch.tensordot`` take it. Paired
+    axes have one length (ValueError otherwise) and the operands one dtype.
+
+    One ``matmul`` call (a proxy): a with its contracted axes moved last as ``M x K``, b with its contracted axes first
+    as ``K x N``, the product reshaped to a's other axes followed by b's. Each output element is the exact sum of its
+    K products rounded once to ``dtype``, with ``matmul``'s tolerance under both standards (index order over the
+    contracted axes, row-major), normal answer, special values, and rules for earlier results. With no contracted axis
+    each element is one product, whose exact zero follows the sum rule. Proof: ``proofs/tensordot.md``.
+    """
+    A, B, (pa, sa), (pb, sb), out_shape = _tensordot_views(a, b, axes)
+
+    def backward(grad, **options):
+        return _tensordot_backward(A, B, grad, axes, **options)
+
+    inner = product("tensordot", A.take(pa, sa), B.take(pb, sb), output_format(dtype, A.array.dtype), rounding, overflow, A.array.dtype, workers=workers)
+    return inner._view(None, out_shape, backward)
+
+
+@ieee
+def _tensordot_backward(a, b, grad, axes=2, *, dtype: Format | str | None = None, rounding: Rounding = Rounding.NEAREST_EVEN,
+                        overflow: str | None = None, workers: int | None = None) -> Result:
+    """Gradients of ``tensordot(a, b, axes)`` for the output gradient ``grad``: ``matmul``'s for the two views,
+    ``grad @ B^H`` and ``A^H @ grad``, moved back to each operand's shape; each element one exact sum rounded once.
+    ``grad`` must have the output's shape."""
+    A, B, (pa, sa), (pb, sb), out_shape = _tensordot_views(a, b, axes)
+    G = grad_operand("tensordot", grad, out_shape, A.array.dtype)
+    found = _matmul_backward(A.take(pa, sa), B.take(pb, sb), G.take(range(G.array.size), (sa[0], sb[1])), dtype=dtype, rounding=rounding,
+                             overflow=overflow, workers=workers)
+    return combined("tensordot.backward", {"grad_a": found["grad_A"]._view(_native.inverse_positions(pa), A.array.shape, None),
+                                           "grad_b": found["grad_B"]._view(_native.inverse_positions(pb), B.array.shape, None)})
+
+
+tensordot.backward = _tensordot_backward

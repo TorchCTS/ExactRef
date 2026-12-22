@@ -265,7 +265,10 @@ g D then follows IEEE rules on exact values.
 
 **The default model** is fl(g D) with D one library function within c ulps
 in C and no exponent limit, joined with the reference (`foundations.md`, A
-chain's range holds the reference), as erf's (`erf.md`, The default model).
+chain's range holds the reference), as erf's (`erf.md`, The default model):
+D's range below is widened by the c ulps at each end's own binade and
+narrowed to the values of C's precision (`foundations.md`, A library value
+over a positive range).
 At a point in a > 0, x > 0, and over earlier results' boxes
 [a0, a1] x [x0, x1] there, D's range is exp of an enclosure of the range of
 L = (a - 1) log x - x - log Gamma(a); elsewhere boxes have no bound. At a

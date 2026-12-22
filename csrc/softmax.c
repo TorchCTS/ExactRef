@@ -15,7 +15,7 @@ static void free_dyads(dyad **all, size_t n) {
 }
 
 /* [lo, hi] encloses exp(x) for a dyadic x <= 0, each end at p bits: 1 at 0, and below -2**40 from 0 to exp(-2**40) */
-static int weight_ends(dyad *lo, dyad *hi, const dyad *x, int64_t p) {
+int weight_ends(dyad *lo, dyad *hi, const dyad *x, int64_t p) {
     if (!x->m.n) {
         int rc = dyad_set_si(lo, 1, 0);
         return rc ? rc : dyad_set_si(hi, 1, 0);
@@ -1090,22 +1090,31 @@ int softmax_backward_normal(unsigned char *enc, int kind, const partfmt *px, con
 
 /* ---- the references ---- */
 
-typedef struct {
-    unsigned char *enc, *flags, *mids;
-    const floatfmt *out;
-    size_t size;
-    int rnd, ovf;
-    bigint bits, none, num, den;
-} store;
+void sm_store_init(sm_store *s, unsigned char *enc, unsigned char *flags, unsigned char *mids, const floatfmt *out, size_t size, int rnd, int ovf) {
+    s->enc = enc;
+    s->flags = flags;
+    s->mids = mids;
+    s->out = out;
+    s->size = size;
+    s->rnd = rnd;
+    s->ovf = ovf;
+    bigint *all[] = {&s->bits, &s->none, &s->num, &s->den, &s->k};
+    for (size_t i = 0; i < sizeof all / sizeof *all; i++) big_init(all[i]);
+}
 
-static void put(store *s, size_t el, const entry *e) {
+void sm_store_free(sm_store *s) {
+    bigint *all[] = {&s->bits, &s->none, &s->num, &s->den, &s->k};
+    for (size_t i = 0; i < sizeof all / sizeof *all; i++) big_free(all[i]);
+}
+
+static void put(sm_store *s, size_t el, const entry *e) {
     bytes_store(s->enc + el * s->size, s->size, &s->bits);
     s->flags[el] = e->flag;
     for (int b = 0; b < ENTRY_WIDTH; b++) s->mids[el * ENTRY_WIDTH + b] = e->mid[b];
 }
 
 /* A special value or a zero of the sign given, written with its entry. */
-static int put_special(store *s, size_t el, int kind, int neg) {
+static int put_special(sm_store *s, size_t el, int kind, int neg) {
     entry e;
     int rc = floatfmt_encode(&s->bits, s->out, kind, neg, &s->none, 0, s->rnd, s->ovf);
     if (!rc) rc = entry_value(&e, kind, neg, &s->none, 0);
@@ -1113,17 +1122,29 @@ static int put_special(store *s, size_t el, int kind, int neg) {
     return rc;
 }
 
-/* The dyadic v, or the fraction v / k for k > 1, written exactly rounded: a zero takes the sign zero_neg. */
-static int put_exact(store *s, size_t el, const dyad *v, int64_t k, int zero_neg) {
+/* The fraction v / (k den), for den a positive dyadic (NULL for 1) and k >= 1 (k <= 1 read as 1), written exactly
+   rounded; a dyadic v alone is encoded as it is. A zero takes the sign zero_neg. */
+static int put_exact(sm_store *s, size_t el, const dyad *v, const dyad *den, int64_t k, int zero_neg) {
     if (!v->m.n) return put_special(s, el, VALUE_FINITE, zero_neg);
     entry e;
     int neg = v->m.neg, rc;
     bigint mag = big_magnitude(&v->m);
-    if (k <= 1) {
+    if (!den && k <= 1) {
         if (!(rc = encode_dyad(&s->bits, s->out, v, s->rnd, s->ovf))) rc = entry_value(&e, VALUE_FINITE, neg, &mag, v->e);
-    } else if (!(rc = big_shl(&s->num, &mag, v->e > 0 ? v->e : 0)) && !(rc = big_set_si(&s->den, k)) && !(rc = big_shl(&s->den, &s->den, v->e < 0 ? -v->e : 0)) &&
-               !(rc = encode_quotient(&s->bits, s->out, VALUE_FINITE, neg, &s->num, &s->den, s->rnd, s->ovf))) {
-        rc = entry_ratio(&e, neg, &s->num, &s->den);
+    } else {
+        /* |v| 2**d over k |den|, d the difference of the exponents, each shift on the side it raises */
+        int64_t d = v->e - (den ? den->e : 0);
+        rc = big_set_si(&s->k, k > 1 ? k : 1);
+        if (!rc) rc = big_shl(&s->num, &mag, d > 0 ? d : 0);
+        if (!rc && den) {
+            bigint dm = big_magnitude(&den->m);
+            rc = big_mul(&s->den, &dm, &s->k);
+        } else if (!rc) {
+            rc = big_copy(&s->den, &s->k);
+        }
+        if (!rc) rc = big_shl(&s->den, &s->den, d < 0 ? -d : 0);
+        if (!rc) rc = encode_quotient(&s->bits, s->out, VALUE_FINITE, neg, &s->num, &s->den, s->rnd, s->ovf);
+        if (!rc) rc = entry_ratio(&e, neg, &s->num, &s->den);
     }
     if (!rc) put(s, el, &e);
     return rc;
@@ -1133,11 +1154,168 @@ static int put_exact(store *s, size_t el, const dyad *v, int64_t k, int zero_neg
    sign where they are all zeros of one sign, else +0, or -0 when rounding toward negative. */
 static int zero_sign(int all_negative, int all_positive, int rnd) { return all_negative ? 1 : all_positive ? 0 : rnd == ROUND_TOWARD_NEGATIVE; }
 
+/* The first precision of a refinement. */
+static int64_t first_precision(const floatfmt *out) { return (out->man_bits + 3 > 130 ? out->man_bits + 3 : 130) + 32; }
+
+int lsg_scratch_init(lsg_scratch *w, size_t n) {
+    size_t slots = n ? n : 1;
+    w->n = n;
+    w->wlo = malloc(slots * sizeof *w->wlo);
+    w->whi = malloc(slots * sizeof *w->whi);
+    w->pending = malloc(slots);
+    dyad *all[] = {&w->G, &w->Wlo, &w->Whi, &w->a, &w->b, &w->t, &w->u, &w->d, &w->minus};
+    init_dyads(all, sizeof all / sizeof *all);
+    if (!w->wlo || !w->whi || !w->pending) {
+        free(w->wlo);
+        free(w->whi);
+        free(w->pending);
+        w->wlo = w->whi = NULL;
+        w->pending = NULL;
+        return EXACTREF_NOMEM;
+    }
+    for (size_t j = 0; j < slots; j++) {
+        dyad_init(&w->wlo[j]);
+        dyad_init(&w->whi[j]);
+    }
+    return 0;
+}
+
+void lsg_scratch_free(lsg_scratch *w) {
+    for (size_t j = 0; w->wlo && j < (w->n ? w->n : 1); j++) {
+        dyad_free(&w->wlo[j]);
+        dyad_free(&w->whi[j]);
+    }
+    free(w->wlo);
+    free(w->whi);
+    free(w->pending);
+    dyad *all[] = {&w->G, &w->Wlo, &w->Whi, &w->a, &w->b, &w->t, &w->u, &w->d, &w->minus};
+    free_dyads(all, sizeof all / sizeof *all);
+}
+
+/* One row of log_softmax's backward reference (proofs/log_softmax.md, The backward, The reference): g_j - P_j G at
+   each of the row's n elements xs, with P the row's softmax and G the sum of the gradient, written from s's element
+   base on. Each g_j is gs[j] over den, a positive dyadic common to the row (NULL for 1), as cross_entropy's
+   backward has its rational gradients (proofs/losses.md, The backward). The cases in their order: a NaN row (a NaN
+   or a +inf element, or no finite one) gives NaN; a non-finite g_j or G follows IEEE 754's rules on the formula; at
+   an element of -inf, or where G is 0, the value is g_j; where the row's kept elements are all equal, k of them,
+   (k g_j - G) / k; every other value is transcendental, enclosed and refined from the first precision until it is
+   decided. On EXACTREF_UNDECIDED *at is the element the cap left open. */
+int log_softmax_grad_row(sm_store *s, size_t base, lsg_scratch *w, const value *xs, const value *gs, size_t n, const dyad *den, int64_t cap,
+                         size_t *at) {
+    size_t kept = 0, left = 0;
+    const value *m = NULL;
+    int nan = 0, plus_inf = 0, equal = 1, rc = 0, rnd = s->rnd;
+    for (size_t j = 0; j < n; j++) {
+        w->pending[j] = 0;
+        if (xs[j].kind == VALUE_NAN) nan = 1;
+        else if (xs[j].kind == VALUE_INFINITE && !xs[j].neg) plus_inf = 1;
+        else if (xs[j].kind == VALUE_FINITE) {
+            kept++;
+            if (m && dyad_cmp(&xs[j].v, &m->v)) equal = 0;
+            if (!m || dyad_cmp(&xs[j].v, &m->v) > 0) m = &xs[j];
+        }
+    }
+    if (nan || plus_inf || !kept) {
+        for (size_t j = 0; !rc && j < n; j++) rc = put_special(s, base + j, VALUE_NAN, 0);
+        return rc;
+    }
+    /* the row's sum of g by IEEE 754's rules: g_kind and g_neg, a finite one's numerator G */
+    int g_kind = VALUE_FINITE, g_neg = 0, all_neg = n > 0, all_pos = 1, infs = 0;
+    if ((rc = dyad_set_si(&w->G, 0, 0))) return rc;
+    for (size_t j = 0; !rc && j < n; j++) {
+        const value *v = &gs[j];
+        if (v->kind == VALUE_NAN) g_kind = VALUE_NAN;
+        else if (v->kind == VALUE_INFINITE) infs |= v->neg ? 2 : 1;
+        else {
+            if (v->v.m.n || !v->neg) all_neg = 0;
+            if (v->v.m.n || v->neg) all_pos = 0;
+            rc = dyad_add_exact(&w->G, &w->G, &v->v);
+        }
+    }
+    if (rc) return rc;
+    if (g_kind != VALUE_NAN && infs) {
+        g_kind = infs == 3 ? VALUE_NAN : VALUE_INFINITE;
+        g_neg = infs == 2;
+    } else if (g_kind == VALUE_FINITE) {
+        g_neg = w->G.m.n ? w->G.m.neg : zero_sign(all_neg, all_pos, rnd);
+    }
+    /* g_j - E_j G with E_j = exp(o_j): 0 at an element that is not kept, else in (0, 1] */
+    for (size_t j = 0; !rc && j < n; j++) {
+        size_t el = base + j;
+        const value *gv = &gs[j];
+        int is_kept = xs[j].kind == VALUE_FINITE;
+        int t_kind = g_kind, t_neg = g_neg, t_zero = g_kind == VALUE_FINITE && (!is_kept || !w->G.m.n);
+        if (!is_kept && g_kind == VALUE_INFINITE) t_kind = VALUE_NAN; /* 0 times an infinity */
+        if (gv->kind == VALUE_NAN || t_kind == VALUE_NAN || (gv->kind == VALUE_INFINITE && t_kind == VALUE_INFINITE && gv->neg == t_neg)) {
+            rc = put_special(s, el, VALUE_NAN, 0);
+        } else if (gv->kind == VALUE_INFINITE) {
+            rc = put_special(s, el, VALUE_INFINITE, gv->neg);
+        } else if (t_kind == VALUE_INFINITE) {
+            rc = put_special(s, el, VALUE_INFINITE, !t_neg);
+        } else if (t_zero) {
+            /* g_j less a zero of G's sign */
+            rc = put_exact(s, el, &gv->v, den, 1, zero_sign(gv->neg && !t_neg, !gv->neg && t_neg, rnd));
+        } else if (equal) {
+            /* g_j - G / k = (k g_j - G) / k */
+            if (!(rc = dyad_set_si(&w->u, (int64_t)kept, 0)) && !(rc = dyad_mul_exact(&w->t, &gv->v, &w->u)) && !(rc = dyad_neg(&w->u, &w->G)) &&
+                !(rc = dyad_add_exact(&w->t, &w->t, &w->u)))
+                rc = put_exact(s, el, &w->t, den, (int64_t)kept, rnd == ROUND_TOWARD_NEGATIVE);
+        } else {
+            w->pending[j] = 1;
+            left++;
+        }
+    }
+    if (rc || !left) return rc;
+    if ((rc = dyad_neg(&w->minus, &m->v))) return rc;
+    for (int64_t p = first_precision(s->out); !rc && left; p *= 2) {
+        if (p > cap) {
+            for (size_t j = 0; j < n; j++) {
+                if (w->pending[j]) {
+                    *at = j;
+                    break;
+                }
+            }
+            return EXACTREF_UNDECIDED;
+        }
+        int64_t wp = p + 64;
+        /* the weights' enclosures and their sum's */
+        if ((rc = dyad_set_si(&w->Wlo, 0, 0)) || (rc = dyad_set_si(&w->Whi, 0, 0))) break;
+        for (size_t j = 0; !rc && j < n; j++) {
+            if (xs[j].kind != VALUE_FINITE) continue;
+            if ((rc = dyad_add_exact(&w->d, &xs[j].v, &w->minus)) || (rc = weight_ends(&w->wlo[j], &w->whi[j], &w->d, p)) ||
+                (rc = dyad_add(&w->Wlo, &w->Wlo, &w->wlo[j], wp, 0)))
+                break;
+            rc = dyad_add(&w->Whi, &w->Whi, &w->whi[j], wp, 1);
+        }
+        for (size_t j = 0; !rc && j < n; j++) {
+            if (!w->pending[j]) continue;
+            /* P_j in [wlo / Whi, whi / Wlo], and g_j - G P_j, over den */
+            int down = w->G.m.neg, none = 1;
+            entry e;
+            if ((rc = dyad_div(&w->a, &w->wlo[j], &w->Whi, wp, 0)) || (rc = dyad_div(&w->b, &w->whi[j], &w->Wlo, wp, 1)) ||
+                (rc = dyad_mul(&w->t, down ? &w->a : &w->b, &w->G, wp, 1)) || (rc = dyad_mul(&w->u, down ? &w->b : &w->a, &w->G, wp, 0)) ||
+                (rc = sub_dir(&w->a, &gs[j].v, &w->t, wp, 0)) || (rc = sub_dir(&w->b, &gs[j].v, &w->u, wp, 1)))
+                break;
+            if (den && ((rc = dyad_div(&w->t, &w->a, den, wp, 0)) || (rc = dyad_div(&w->u, &w->b, den, wp, 1)) || (rc = dyad_copy(&w->a, &w->t)) ||
+                        (rc = dyad_copy(&w->b, &w->u))))
+                break;
+            if ((rc = interval_rounding(&s->bits, &e, &none, s->out, rnd, s->ovf, &w->a, &w->b))) break;
+            if (!none) {
+                put(s, base + j, &e);
+                w->pending[j] = 0;
+                left--;
+            }
+        }
+    }
+    return rc;
+}
+
 /* The reference of rows r0 .. r1 - 1 of n elements each, an output per element (per row for SM_LOGSUMEXP):
      SM_LOGSUMEXP         m + log(W), m the row's largest element (the reference of integer inputs);
      SM_SOFTMAX           w_j / W;
      SM_LOG_SOFTMAX       (x_j - m) - log(W);
-     SM_GRAD_LOG_SOFTMAX  g_j - P_j G with P = softmax and G the row's sum of g (g holds rows of n);
+     SM_GRAD_LOG_SOFTMAX  g_j - P_j G with P = softmax and G the row's sum of g (g holds rows of n), by
+                          log_softmax_grad_row;
      SM_GRAD_LOGSUMEXP    g P_j (g holds one value per row).
    A value is exactly known where the row makes it so (special values by IEEE 754's rules on PyTorch's formulas, a
    row whose kept elements are all equal, a zero sum G) and is otherwise transcendental (foundations.md, Sums of
@@ -1147,27 +1325,22 @@ int softmax_reference(unsigned char *enc, unsigned char *flags, unsigned char *m
                       const partfmt *pg, const unsigned char *g, int g_big, size_t r0, size_t r1, size_t n, const floatfmt *out, size_t size, int rnd,
                       int ovf, int64_t cap, size_t *at) {
     int gradient = kind == SM_GRAD_LOG_SOFTMAX || kind == SM_GRAD_LOGSUMEXP, per_row = kind == SM_GRAD_LOGSUMEXP;
-    store s;
-    s.enc = enc;
-    s.flags = flags;
-    s.mids = mids;
-    s.out = out;
-    s.size = size;
-    s.rnd = rnd;
-    s.ovf = ovf;
-    bigint *sb[] = {&s.bits, &s.none, &s.num, &s.den};
-    for (size_t i = 0; i < 4; i++) big_init(sb[i]);
+    sm_store s;
+    sm_store_init(&s, enc, flags, mids, out, size, rnd, ovf);
+    lsg_scratch lw;
     size_t slots = n ? n : 1, gs_n = gradient ? (per_row ? 1 : slots) : 1;
     value *xs = malloc(slots * sizeof *xs), *gs = malloc(gs_n * sizeof *gs);
     dyad *wlo = malloc(slots * sizeof *wlo), *whi = malloc(slots * sizeof *whi);
     unsigned char *pending = malloc(slots);
-    if (!xs || !gs || !wlo || !whi || !pending) {
+    int lw_rc = kind == SM_GRAD_LOG_SOFTMAX ? lsg_scratch_init(&lw, n) : 0;
+    if (!xs || !gs || !wlo || !whi || !pending || lw_rc) {
         free(xs);
         free(gs);
         free(wlo);
         free(whi);
         free(pending);
-        for (size_t i = 0; i < 4; i++) big_free(sb[i]);
+        if (kind == SM_GRAD_LOG_SOFTMAX && !lw_rc) lsg_scratch_free(&lw);
+        sm_store_free(&s);
         return EXACTREF_NOMEM;
     }
     for (size_t j = 0; j < slots; j++) {
@@ -1176,12 +1349,12 @@ int softmax_reference(unsigned char *enc, unsigned char *flags, unsigned char *m
         dyad_init(&whi[j]);
     }
     for (size_t j = 0; j < gs_n; j++) dyad_init(&gs[j].v);
-    dyad G, Wlo, Whi, Llo, Lhi, a, b, t, u, d, minus;
-    dyad *all[] = {&G, &Wlo, &Whi, &Llo, &Lhi, &a, &b, &t, &u, &d, &minus};
+    dyad Wlo, Whi, Llo, Lhi, a, b, t, u, d, minus;
+    dyad *all[] = {&Wlo, &Whi, &Llo, &Lhi, &a, &b, &t, &u, &d, &minus};
     init_dyads(all, sizeof all / sizeof *all);
     entry e;
     int rc = 0;
-    int64_t first = (out->man_bits + 3 > 130 ? out->man_bits + 3 : 130) + 32;
+    int64_t first = first_precision(out);
     for (size_t r = r0; !rc && r < r1; r++) {
         size_t base = (r - r0) * (kind == SM_LOGSUMEXP ? 1 : n), kept = 0, left = 0;
         const value *m = NULL;
@@ -1201,28 +1374,11 @@ int softmax_reference(unsigned char *enc, unsigned char *flags, unsigned char *m
         if (!rc && per_row) rc = part_read(&gs[0], pg, g, r, g_big);
         if (rc) break;
         *at = r * n;
-        /* the row's sum of g by IEEE 754's rules: g_kind and g_neg, a finite one G */
-        int g_kind = VALUE_FINITE, g_neg = 0;
         if (kind == SM_GRAD_LOG_SOFTMAX) {
-            int all_neg = n > 0, all_pos = 1, infs = 0;
-            if ((rc = dyad_set_si(&G, 0, 0))) break;
-            for (size_t j = 0; !rc && j < n; j++) {
-                const value *v = &gs[j];
-                if (v->kind == VALUE_NAN) g_kind = VALUE_NAN;
-                else if (v->kind == VALUE_INFINITE) infs |= v->neg ? 2 : 1;
-                else {
-                    if (v->v.m.n || !v->neg) all_neg = 0;
-                    if (v->v.m.n || v->neg) all_pos = 0;
-                    rc = dyad_add_exact(&G, &G, &v->v);
-                }
-            }
-            if (rc) break;
-            if (g_kind != VALUE_NAN && infs) {
-                g_kind = infs == 3 ? VALUE_NAN : VALUE_INFINITE;
-                g_neg = infs == 2;
-            } else if (g_kind == VALUE_FINITE) {
-                g_neg = G.m.n ? G.m.neg : zero_sign(all_neg, all_pos, rnd);
-            }
+            size_t j = 0;
+            rc = log_softmax_grad_row(&s, base, &lw, xs, gs, n, NULL, cap, &j);
+            if (rc == EXACTREF_UNDECIDED) *at = r * n + j;
+            continue;
         }
         int row_nan = nan || (plus_inf ? kind != SM_GRAD_LOGSUMEXP : !kept);
         if (kind == SM_LOGSUMEXP) {
@@ -1230,7 +1386,7 @@ int softmax_reference(unsigned char *enc, unsigned char *flags, unsigned char *m
                log(1) = +0, so a zero is +0, or -0 for -0 rounding toward negative) */
             if (nan) rc = put_special(&s, base, VALUE_NAN, 0);
             else if (plus_inf || !kept) rc = put_special(&s, base, VALUE_INFINITE, !plus_inf);
-            else if (kept == 1) rc = put_exact(&s, base, &m->v, 0, m->neg && rnd == ROUND_TOWARD_NEGATIVE);
+            else if (kept == 1) rc = put_exact(&s, base, &m->v, NULL, 0, m->neg && rnd == ROUND_TOWARD_NEGATIVE);
             else left = 1;
         }
         for (size_t j = 0; !rc && kind != SM_LOGSUMEXP && j < n; j++) {
@@ -1241,42 +1397,20 @@ int softmax_reference(unsigned char *enc, unsigned char *flags, unsigned char *m
             } else if (kind == SM_SOFTMAX) {
                 if (!is_kept) rc = put_special(&s, el, VALUE_FINITE, 0);
                 else if (!equal) pending[j] = 1;
-                else if (!(rc = dyad_set_si(&t, 1, 0))) rc = put_exact(&s, el, &t, (int64_t)kept, 0); /* 1 / k */
+                else if (!(rc = dyad_set_si(&t, 1, 0))) rc = put_exact(&s, el, &t, NULL, (int64_t)kept, 0); /* 1 / k */
             } else if (kind == SM_LOG_SOFTMAX) {
                 if (!is_kept) rc = put_special(&s, el, VALUE_INFINITE, 1);
                 else if (kept == 1) rc = put_special(&s, el, VALUE_FINITE, 0);
                 else pending[j] = 1;
-            } else if (kind == SM_GRAD_LOGSUMEXP) {
-                /* g exp(x_j - y): with y = +inf, NaN at a +inf element and g times 0 elsewhere */
+            } else {
+                /* SM_GRAD_LOGSUMEXP, g exp(x_j - y): with y = +inf, NaN at a +inf element and g times 0 elsewhere */
                 const value *gv = &gs[0];
                 if (gv->kind == VALUE_NAN || (plus_inf && xs[j].kind == VALUE_INFINITE && !xs[j].neg)) rc = put_special(&s, el, VALUE_NAN, 0);
                 else if (plus_inf || !is_kept) rc = gv->kind == VALUE_INFINITE ? put_special(&s, el, VALUE_NAN, 0) : put_special(&s, el, VALUE_FINITE, gv->neg);
                 else if (gv->kind == VALUE_INFINITE) rc = put_special(&s, el, VALUE_INFINITE, gv->neg);
                 else if (!gv->v.m.n) rc = put_special(&s, el, VALUE_FINITE, gv->neg);
-                else if (equal) rc = put_exact(&s, el, &gv->v, (int64_t)kept, 0);
+                else if (equal) rc = put_exact(&s, el, &gv->v, NULL, (int64_t)kept, 0);
                 else pending[j] = 1;
-            } else {
-                /* g_j - E_j G with E_j = exp(o_j): 0 at an element that is not kept, else in (0, 1] */
-                const value *gv = &gs[j];
-                int t_kind = g_kind, t_neg = g_neg, t_zero = g_kind == VALUE_FINITE && (!is_kept || !G.m.n);
-                if (!is_kept && g_kind == VALUE_INFINITE) t_kind = VALUE_NAN; /* 0 times an infinity */
-                if (gv->kind == VALUE_NAN || t_kind == VALUE_NAN || (gv->kind == VALUE_INFINITE && t_kind == VALUE_INFINITE && gv->neg == t_neg)) {
-                    rc = put_special(&s, el, VALUE_NAN, 0);
-                } else if (gv->kind == VALUE_INFINITE) {
-                    rc = put_special(&s, el, VALUE_INFINITE, gv->neg);
-                } else if (t_kind == VALUE_INFINITE) {
-                    rc = put_special(&s, el, VALUE_INFINITE, !t_neg);
-                } else if (t_zero) {
-                    /* g_j less a zero of G's sign */
-                    rc = put_exact(&s, el, &gv->v, 0, zero_sign(gv->neg && !t_neg, !gv->neg && t_neg, rnd));
-                } else if (equal) {
-                    /* g_j - G / k = (k g_j - G) / k */
-                    if (!(rc = dyad_set_si(&u, (int64_t)kept, 0)) && !(rc = dyad_mul_exact(&t, &gv->v, &u)) && !(rc = dyad_neg(&u, &G)) &&
-                        !(rc = dyad_add_exact(&t, &t, &u)))
-                        rc = put_exact(&s, el, &t, (int64_t)kept, rnd == ROUND_TOWARD_NEGATIVE);
-                } else {
-                    pending[j] = 1;
-                }
             }
             left += pending[j];
         }
@@ -1333,12 +1467,6 @@ int softmax_reference(unsigned char *enc, unsigned char *flags, unsigned char *m
                         if ((rc = dyad_mul(&t, down ? &b : &a, &gs[0].v, wp, 0)) || (rc = dyad_mul(&u, down ? &a : &b, &gs[0].v, wp, 1)) ||
                             (rc = dyad_copy(&a, &t)) || (rc = dyad_copy(&b, &u)))
                             break;
-                    } else if (kind == SM_GRAD_LOG_SOFTMAX) {
-                        /* g_j - G P_j */
-                        int down = G.m.neg;
-                        if ((rc = dyad_mul(&t, down ? &a : &b, &G, wp, 1)) || (rc = dyad_mul(&u, down ? &b : &a, &G, wp, 0)) ||
-                            (rc = sub_dir(&a, &gs[j].v, &t, wp, 0)) || (rc = sub_dir(&b, &gs[j].v, &u, wp, 1)))
-                            break;
                     }
                 }
                 if ((rc = interval_rounding(&s.bits, &e, &none, out, rnd, ovf, &a, &b))) break;
@@ -1361,7 +1489,8 @@ int softmax_reference(unsigned char *enc, unsigned char *flags, unsigned char *m
     free(wlo);
     free(whi);
     free(pending);
+    if (kind == SM_GRAD_LOG_SOFTMAX) lsg_scratch_free(&lw);
     free_dyads(all, sizeof all / sizeof *all);
-    for (size_t i = 0; i < 4; i++) big_free(sb[i]);
+    sm_store_free(&s);
     return rc;
 }

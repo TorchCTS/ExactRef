@@ -28,14 +28,14 @@ def broadcast_index(index: tuple[int, ...], shape: tuple[int, ...]) -> tuple[int
     return tuple(0 if n == 1 else i for i, n in zip(trimmed, shape))
 
 
-def strided_positions(sizes: Sequence[int], strides: Sequence[int]) -> Sequence[int]:
-    """``sum(i[a] * strides[a])`` for each index ``i`` of ``sizes``, row-major: a ``range``
-    where the positions are one (``range(size)`` for every position in order), else an
+def strided_positions(sizes: Sequence[int], strides: Sequence[int], start: int = 0) -> Sequence[int]:
+    """``start + sum(i[a] * strides[a])`` for each index ``i`` of ``sizes``, row-major: a
+    ``range`` where the positions are one (``range(size)`` for every position in order), else an
     ``array("q")``."""
     if 0 in sizes:
         return range(0)
     # from the last axis outward, the positions so far are a range while each axis continues its even step
-    unit = range(1)
+    unit = range(start, start + 1)
     for n, s in zip(reversed(sizes), reversed(strides)):
         if n == 1:
             continue
@@ -43,7 +43,7 @@ def strided_positions(sizes: Sequence[int], strides: Sequence[int]) -> Sequence[
             step = s if len(unit) == 1 else unit.step
             unit = range(unit.start, unit.start + step * len(unit) * n, step)
             continue
-        return _native.strided_positions(sizes, strides)
+        return _native.strided_positions(sizes, strides, start)
     return unit
 
 

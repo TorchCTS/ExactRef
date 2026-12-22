@@ -1072,7 +1072,10 @@ enum { BW_G = SM_COUNT, BW_Q = BW_G + 2, BW_S = BW_Q + 2, BW_T = BW_S + 2, BW_AC
 
 /* One copy's term of a gradient, in k[BW_T] (one part, or two for complex values), by IEEE 754's
    rules on exact values: which 0, g / conj(y); which 1, -g conj((x / y) / y); which 2,
-   -g conj(r r) with r = 1 / y. g, x and y hold the copy's parts. */
+   -g conj(r r) with r = 1 / y; for atan2(y, x) (real, proofs/inverse_trig.md, The backward) which 3, grad_y's
+   (g x) recip, and which 4, grad_x's (g (-y)) recip, recip = 1 / (y y + x x) and +0 in its place where that sum is
+   0 (PyTorch's mask); for xlogy and xlog1py (real, proofs/xlogy.md and proofs/xlog1py.md, The backward) which 5, grad_y's
+   (g x) / y, and which 6, (g x) / (1 + y), 1 + y exact. g, x and y hold the copy's parts. */
 static int backward_term(xval *k, int which, int parts, const value *g, const value *x, const value *y) {
     xval *G = &k[BW_G], *Q = &k[BW_Q], *S = &k[BW_S], *T = &k[BW_T], *tmp = &k[BW_TMP], *one = &k[SM_ONE];
     int rc = 0, zero_rule;
@@ -1085,6 +1088,22 @@ static int backward_term(xval *k, int which, int parts, const value *g, const va
         xval *Y = &k[SM_C], *X = &k[SM_A];
         if ((rc = x_of(Y, &y[0]))) return rc;
         if (which == 0) return x_op(&T[0], '/', &G[0], Y);
+        if (which >= 5) {
+            if ((rc = x_of(X, &x[0])) || (rc = x_op(&Q[0], '*', &G[0], X))) return rc;
+            if (which == 6 && (rc = x_op(&S[0], '+', Y, one))) return rc;
+            return x_op(&T[0], '/', &Q[0], which == 6 ? &S[0] : Y);
+        }
+        if (which >= 3) {
+            if ((rc = x_of(X, &x[0])) || (rc = x_op(&Q[0], '*', Y, Y)) || (rc = x_op(&S[0], '*', X, X)) || (rc = x_op(&S[0], '+', &Q[0], &S[0])))
+                return rc;
+            if ((rc = x_zero(&S[0]) ? x_special(&S[0], VALUE_FINITE, 0) : x_op(&S[0], '/', one, &S[0]))) return rc;
+            if (which == 4) {
+                x_negate(Y);
+                X = Y;
+            }
+            if ((rc = x_op(&Q[0], '*', &G[0], X))) return rc;
+            return x_op(&T[0], '*', &Q[0], &S[0]);
+        }
         x_negate(&G[0]);
         if (which == 1) {
             if ((rc = x_of(X, &x[0])) || (rc = x_op(&Q[0], '/', X, Y)) || (rc = x_op(&Q[0], '/', &Q[0], Y))) return rc;
@@ -1586,7 +1605,7 @@ int quotient_backward_reference(unsigned char *enc, unsigned char *flags, unsign
                 (rc = exact_quotient(&kind, &neg, &num, &den, &gv[0], &yv[0])))
                 break;
             direct = 1;
-        } else if (parts == 1 && width) {
+        } else if (parts == 1 && width && which <= 2) {
             /* -(sum of g x) / y^2, -(sum of g) / y^2, or (sum of g) / y, where every copy is finite and has one nonzero y */
             direct = !(rc = part_read(&y0, pf, y, first, y_big)) && y0.kind == VALUE_FINITE && y0.v.m.n && !(rc = dyad_set_si(&sum, 0, 0));
             for (size_t c = 0; !rc && direct && c < width; c++) {

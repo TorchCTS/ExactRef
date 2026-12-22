@@ -198,9 +198,19 @@ ulps, default 1 (MKL multiplies by such a root, up to 0.87 ulps from
 1 / sqrt(a_jj) in float32, rather than by fl(1 / l'_jj)).
 `covers()` is true for a finite element within Lemma Rc's bound under the
 standard, with the terms for flush, for inputs given as results, and for a
-wider compute format; a non-finite element, or one whose step reads one, is
-covered where `may_be()` allows its value. A complex step's parts are real
+wider compute format. A non-finite element, or one whose step reads one, is
+judged by the forward bound's range and flags. A complex step's parts are real
 sums of 2j + 1 terms, and the diagonal is real.
+
+A part of an earlier result that may be infinite or NaN carries infinite
+radius in both checks. The finite residual estimate cannot constrain a step
+that reads it. The forward bound then allows every value in the computed
+parts of that matrix. An actual or possible non-finite input in the read
+triangle also allows the whole factor to be NaN, so even the unused triangle
+and the imaginary parts of the diagonal admit NaN alongside their ordinary
+zero. These positions never need any other value. Failure of the finite
+forward estimate alone does not admit NaN there. The input scan excludes
+both the unread triangle and the imaginary parts of the diagonal.
 
 **Every correct implementation is covered.** Left-looking, right-looking,
 blocked (partial sums of the updates stored in C), and recursive Cholesky all
@@ -338,7 +348,9 @@ use 1% of it (n = 64 and 256, every device), and one element 0.4% off is
 not detected at n = 64, while a wrong formula (M2's diagonal not halved)
 is. A diagonal entry whose reciprocal is below 2**emin, or a non-finite
 value, leaves the element to the tolerance's flags. A `grad` given as an
-earlier result adds Phi|(tril(|L|^T rho_g)); a wider compute format adds
+earlier result adds Phi|(tril(|L|^T rho_g)). If a read part of the gradient
+may be non-finite, its infinite radius leaves the matrix to the unbounded
+forward estimate, which includes the all-NaN gradient. A wider compute format adds
 |L|^T delta(grad_A) |L|, delta(v) = u_O |v| / (1 - u_O) + eta_O.
 
 **The tolerance.** An implementation's factor L' lies within the forward's

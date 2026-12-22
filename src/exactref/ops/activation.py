@@ -8,7 +8,6 @@ import functools
 import itertools
 import math
 import operator
-import struct
 from array import array
 from fractions import Fraction
 
@@ -19,7 +18,7 @@ from ..boundaries import NO_INTEGER_GRADIENT, Boundary, OpSpec, default_compute,
 from ..convert import asarray
 from ..formats import Format, Rounding, _float_codes, float32, float64, get_format, uint8
 from ..result import Bounds, Result, check_ulps
-from ._operands import Operand, grad_operand, integers_read_as, operand
+from ._operands import Operand, bools_as_integers, grad_operand, integers_read_as, operand
 from ._paths import ElementwiseAlgorithm
 from ._product_core import combined
 from ._rounding import MAX_PRECISION, bound_precision, compute_format, encode_options, output_format, tolerance_ulps
@@ -41,7 +40,47 @@ register(OpSpec("softplus", boundaries={"exponential": Boundary("function", "exp
                                         "logarithm": Boundary("function", "log1p(exponential): " + _FUNCTION),
                                         "quotient": Boundary("round", "logarithm / beta")},
                 guarantee="correctly_rounded"))
-for _name, _derivative in (("gelu", "Phi(x) + x phi(x), or the tanh form's"), ("silu", "s (1 + x (1 - s)), s = sigmoid(x)")):
+register(OpSpec("log_sigmoid", boundaries={"exponential": Boundary("function", "exp(-x): " + _FUNCTION),
+                                           "logarithm": Boundary("function", "log1p(exponential): " + _FUNCTION),
+                                           "negation": Boundary("round", "-logarithm")},
+                guarantee="correctly_rounded"))
+register(OpSpec("log_sigmoid.backward",
+                boundaries={"grad_x": {"exponential": Boundary("function", "E = exp(-x): " + _FUNCTION),
+                                       "product": Boundary("round", "grad * E, with no exponent limit"),
+                                       "sum": Boundary("round", "E + 1, with no exponent limit"),
+                                       "quotient": Boundary("round", "product / sum")}},
+                guarantee="correctly_rounded", limitations=(NO_INTEGER_GRADIENT,)))
+register(OpSpec("softsign", boundaries={"sum": Boundary("round", "|x| + 1"), "quotient": Boundary("round", "x / sum")}, guarantee="correctly_rounded"))
+register(OpSpec("softsign.backward", boundaries={"grad_x": {"sum": Boundary("round", "S = |x| + 1"), "first": Boundary("round", "grad / S"),
+                                                            "quotient": Boundary("round", "first / S")}},
+                guarantee="correctly_rounded", limitations=(NO_INTEGER_GRADIENT,)))
+register(OpSpec("hard_sigmoid", boundaries={"sum": Boundary("round", "t = clamp(x + 3, 0, 6), the sum rounded"), "quotient": Boundary("round", "t / 6")},
+                guarantee="correctly_rounded"))
+register(OpSpec("hard_sigmoid.backward", boundaries={"grad_x": {"quotient": Boundary("round", "grad / 6 inside (-3, 3), +0 elsewhere")}},
+                guarantee="correctly_rounded", limitations=(NO_INTEGER_GRADIENT,)))
+register(OpSpec("hard_swish", boundaries={"sum": Boundary("round", "t = clamp(x + 3, 0, 6), the sum rounded"),
+                                          "product": Boundary("round", "x * t, with no exponent limit"), "quotient": Boundary("round", "product / 6")},
+                guarantee="correctly_rounded"))
+register(OpSpec("hard_swish.backward", boundaries={"grad_x": {"sum": Boundary("round", "n = 2 x + 3 inside (-3, 3)"), "quotient": Boundary("round", "d = n / 6"),
+                                                              "product": Boundary("round", "grad * d; +0 from -3 down, grad from 3 up")}},
+                guarantee="correctly_rounded", limitations=(NO_INTEGER_GRADIENT,)))
+register(OpSpec("tanhshrink", boundaries={"function": Boundary("function", "x - tanh(x): " + _FUNCTION)}, guarantee="correctly_rounded"))
+register(OpSpec("sinc", boundaries={"function": Boundary("function", "S = sin(pi x) at the exact argument: " + _FUNCTION),
+                                    "product": Boundary("round", "P = pi x, with no exponent limit"), "quotient": Boundary("round", "S / P")},
+                guarantee="correctly_rounded"))
+register(OpSpec("mish", boundaries={"exponential": Boundary("function", "E = exp(x): " + _FUNCTION), "logarithm": Boundary("function", "L = log1p(E): " + _FUNCTION),
+                                    "tanh": Boundary("function", "T = tanh(L): " + _FUNCTION), "product": Boundary("round", "x * T")},
+                guarantee="correctly_rounded"))
+register(OpSpec("elu", boundaries={"function": Boundary("function", "E = expm1(input_scale x) at the exact argument: " + _FUNCTION),
+                                   "product": Boundary("round", "E * (alpha scale), the constant exact; scale * x for x > 0")},
+                guarantee="correctly_rounded"))
+register(OpSpec("elu.backward", boundaries={"grad_x": {"exponential": Boundary("function", "E = exp(input_scale x): " + _FUNCTION),
+                                                       "constant": Boundary("round", "A = (alpha scale input_scale) E, with no exponent limit"),
+                                                       "product": Boundary("round", "grad * A; grad * scale for x > 0")}},
+                guarantee="correctly_rounded", limitations=(NO_INTEGER_GRADIENT,)))
+for _name, _derivative in (("gelu", "Phi(x) + x phi(x), or the tanh form's"), ("silu", "s (1 + x (1 - s)), s = sigmoid(x)"),
+                           ("tanhshrink", "tanh(x)**2"), ("mish", "T + x s (1 - T**2), T = tanh(softplus(x)), s = sigmoid(x)"),
+                           ("sinc", "(cos(pi x) - sinc(x)) / x")):
     register(OpSpec(f"{_name}.backward",
                     boundaries={"grad_x": {"derivative": Boundary("function", f"{_name}'s derivative, {_derivative}: " + _FUNCTION),
                                            "product": Boundary("round", "grad * derivative")}},
@@ -55,9 +94,15 @@ register(OpSpec("softplus.backward",
 
 # the C's codes (activation.c, elementary.c)
 _CODE = {"gelu": 140, "gelu_tanh": 141, "silu": 142, "softplus": 143}
+_CODE.update({name: getattr(_native, f"FN_{name.upper().replace('_', '')}") for name in ("log_sigmoid", "softsign", "hard_sigmoid", "hard_swish",
+                                                                                         "tanhshrink", "elu", "mish", "sinc")})
 # each default model's library ulps: erfc's, tanh's, exp's, and log1p's (softplus's exp and log1p take one ulps; log1p's
-# default is the larger)
-_ULPS = {"gelu": DEFAULT_ULPS["erfc"], "gelu_tanh": DEFAULT_ULPS["tanh"], "silu": DEFAULT_ULPS["exp"], "softplus": DEFAULT_ULPS["log1p"]}
+# default is the larger; log_sigmoid is softplus at beta = -1). The rational sequences call no library function: their
+# entry is never read.
+_ULPS = {"gelu": DEFAULT_ULPS["erfc"], "gelu_tanh": DEFAULT_ULPS["tanh"], "silu": DEFAULT_ULPS["exp"], "softplus": DEFAULT_ULPS["log1p"],
+         "log_sigmoid": DEFAULT_ULPS["log1p"], "softsign": Fraction(1), "hard_sigmoid": Fraction(1), "hard_swish": Fraction(1),
+         "tanhshrink": DEFAULT_ULPS["tanh"], "elu": DEFAULT_ULPS["expm1"], "mish": max(DEFAULT_ULPS["log1p"], DEFAULT_ULPS["tanh"]),
+         "sinc": DEFAULT_ULPS["sin"]}
 
 # PyTorch's constants, as C's double literals give them (Gelu.h, Activation.cpp), then held in the compute format
 _SQRT1_2 = 0.7071067811865476  # M_SQRT1_2
@@ -74,15 +119,34 @@ def _float_input(op: str, x, backward: bool = False) -> Operand:
     if backward and kind in ("int", "bool"):
         raise TypeError(f"{op} backward needs floating-point inputs, got {X.array.dtype.name}")
     if kind in ("int", "bool"):
-        return integers_read_as(Operand(asarray(X.array, uint8)) if kind == "bool" else X, float32)
+        return integers_read_as(bools_as_integers(X), float32)
     if kind != "float":
         raise TypeError(f"{op} takes real inputs, not {X.array.dtype.name}")
     return X
 
 
 def _kernel_input(X: Operand) -> Operand:
-    """The values a kernel computes on: an integer input converted to float32, as given otherwise."""
-    return Operand(asarray(X.array, float32)) if X.array.dtype.kind == "int" else X
+    """The values a kernel computes on: an integer input converted to float32, as given otherwise. An earlier result's
+    integers lie in its range [l, h], and the conversion rounds monotonically, so the kernel's values lie in
+    [fl(l), fl(h)]: its bounds are those ends, the radius measured from the converted center and rounded up (None
+    where every element is one value)."""
+    if X.array.dtype.kind != "int":
+        return X
+    center = asarray(X.array, float32)
+
+    def bounds(found: Bounds) -> Bounds | None:
+        low, high = asarray(found.low, float32), asarray(found.high, float32)
+        flags = bytes(found.flags.buffer)
+        radius = []
+        for c, lo, hi in zip(center.reshape((center.size,)).tolist(), low.reshape((low.size,)).tolist(), high.reshape((high.size,)).tolist()):
+            reach = max(Fraction(c) - Fraction(lo), Fraction(hi) - Fraction(c))
+            r = float(reach)
+            radius.append(math.nextafter(r, math.inf) if Fraction(r) < reach else r)
+        if not any(radius) and not flags.strip(b"\0"):
+            return None
+        return Bounds(Array.from_values(float64, center.shape, radius), low, high, found.flags)
+
+    return X._mapped(lambda values: asarray(values, float32), bounds)
 
 
 def _base(X: Operand) -> Format:
@@ -115,8 +179,8 @@ def _beta(beta) -> Fraction:
 
 
 def _parts(beta: Fraction | None) -> tuple[int, int]:
-    """beta as m 2**e for the C (0, 0 for none)."""
-    if beta is None:
+    """beta as m 2**e for the C (0, 0 for none, and for 0)."""
+    if beta is None or beta == 0:
         return 0, 0
     n, d = beta.numerator, beta.denominator
     e = -(d.bit_length() - 1)
@@ -124,6 +188,14 @@ def _parts(beta: Fraction | None) -> tuple[int, int]:
         n //= 2
         e += 1
     return n, e
+
+
+def _arguments(beta) -> tuple:
+    """A composition's parameters as the C takes them after the tile: softplus's and log_sigmoid's beta as m, e; elu's
+    three (a tuple: alpha, scale, input_scale) as 0, 0 and a tuple of (m, e) pairs; none as 0, 0."""
+    if isinstance(beta, tuple):
+        return (0, 0, tuple(n for b in beta for n in _parts(b)))
+    return _parts(beta)
 
 
 def _reference(name: str, G: Operand | None, X: Operand, out: Format, rounding, overflow, workers, beta) -> tuple:
@@ -137,7 +209,7 @@ def _reference(name: str, G: Operand | None, X: Operand, out: Format, rounding, 
     op = name.replace("_tanh", "") + (".backward" if G is not None else "")
     gd = (None, None, False) if G is None else _data(G.array)
     calls = [functools.partial(_native.function_reference, _CODE[name], *gd, *_data(X.array), out._layout, *codes, MAX_PRECISION, i0, i1,
-                               *_parts(beta)) for i0, i1 in _native.tiles(math.prod(shape), _TILE)]
+                               *_arguments(beta)) for i0, i1 in _native.tiles(math.prod(shape), _TILE)]
     encodings, flags, midpoints = _native.joined(_decided(_native.run(calls, workers), op, shape), 3)
     return Array(out, shape, encodings), encodings, ExactArray._from_storage(shape, 1, flags, midpoints), codes
 
@@ -158,7 +230,7 @@ def _default(name: str, X: Operand, G: Operand | None, out: Format, rounding, ov
     key = "g" if G is not None else "y"
     xd = _data(X.array)
     gd = (None, None, False) if G is None else _data(G.array)
-    pm, pe = _parts(beta)
+    pm, pe, *extra = _arguments(beta)
 
     def tolerance(compute, ulps, flush, standard, workers=None) -> dict[str, Bounds]:
         C = compute_format(compute, fmt)
@@ -168,7 +240,7 @@ def _default(name: str, X: Operand, G: Operand | None, out: Format, rounding, ov
         (rg, mg) = ((None, False), None) if G is None else _stored(G, arguments)
         w = bound_precision(C, out)
         calls = [functools.partial(_native.activation_bounds, _CODE[name], pm, pe, *gd, *rg, mg, *xd, *rx, mx, C._layout, flush, u.numerator, u.denominator,
-                                   out._layout, float64._layout, *codes, encodings, w, MAX_PRECISION, i0, i1) for i0, i1 in tiles]
+                                   out._layout, float64._layout, *codes, encodings, w, MAX_PRECISION, i0, i1, *extra) for i0, i1 in tiles]
         tols, lows, highs, set_flags = _native.joined(_decided(_native.run(calls, workers), op, shape), 4)
         b = Bounds(Array(float64, shape, tols), Array(out, shape, lows), Array(out, shape, highs), Array(uint8, shape, set_flags))
         return {key: _widest(rounded, [b], workers, hold=True)}
@@ -177,8 +249,8 @@ def _default(name: str, X: Operand, G: Operand | None, out: Format, rounding, ov
         C = compute_format(compute, fmt)
         xn = _data(X.normal(compute, flush, workers))
         gn = (None, None, False) if G is None else _data(G.normal(compute, flush, workers))
-        calls = [functools.partial(_native.activation_normal, _CODE[name], pm, pe, *gn, *xn, C._layout, flush, out._layout, *codes, MAX_PRECISION, i0, i1)
-                 for i0, i1 in tiles]
+        calls = [functools.partial(_native.activation_normal, _CODE[name], pm, pe, *gn, *xn, C._layout, flush, out._layout, *codes, MAX_PRECISION, i0, i1,
+                                   *extra) for i0, i1 in tiles]
         return {key: Array(out, shape, b"".join(_decided(_native.run(calls, workers), op, shape)))}
 
     return Result(op, "correctly_rounded", {key: rounded}, {key: exact}, tolerance, backward, normal)
@@ -305,6 +377,208 @@ def softplus(x, beta=1, *, dtype: Format | str | None = None, rounding: Rounding
 gelu.backward = _gelu_backward
 silu.backward = _silu_backward
 softplus.backward = _softplus_backward
+
+
+def _sequence(name: str, beta=None):
+    """The public function ``name`` of one input (its default model, activation_bounds's) and its ``.backward``, with a
+    parameter as softplus's beta where the sequence takes one (log_sigmoid's -1); the docstrings are set below."""
+
+    @ieee
+    def backward(x, grad, *, dtype: Format | str | None = None, rounding: Rounding = Rounding.NEAREST_EVEN, overflow: str | None = None,
+                 workers: int | None = None) -> Result:
+        return _gradient_result(name, x, grad, dtype, rounding, overflow, workers, beta)
+
+    @ieee
+    def forward(x, *, dtype: Format | str | None = None, rounding: Rounding = Rounding.NEAREST_EVEN, overflow: str | None = None,
+                workers: int | None = None) -> Result:
+        source = operand(x)
+
+        def to_grad(grad, **options):
+            return backward(source, grad, **options)
+
+        return _forward_result(name, x, dtype, rounding, overflow, workers, beta, to_grad)
+
+    backward.__name__ = backward.__qualname__ = f"_{name}_backward"
+    forward.__name__ = forward.__qualname__ = name
+    forward.backward = backward
+    return forward
+
+
+log_sigmoid = _sequence("log_sigmoid", Fraction(-1))
+log_sigmoid.__doc__ = """The log of the logistic function, elementwise: ``log(1 / (1 + e**-x)) = -log(1 + e**-x)``, each element the exact value
+    rounded once (to the input's format, or float32 for integer and bool inputs, which PyTorch rejects).
+
+    It is ``-softplus(-x)``: ``log_sigmoid(+-0)`` is ``-log 2``, ``log_sigmoid(-inf)`` is -inf, and ``log_sigmoid(+inf)`` is -0, the
+    limit from below (PyTorch gives +0, the other zero). Every finite value is transcendental, rounded from an enclosure
+    refined until the rounding is certain. ``tolerance()`` is softplus's default at ``-x``, negated: ``-fl(L)`` with
+    ``E = exp(-x)`` and ``L = log1p(E)``, each within ``ulps`` of its exact value (default 1.0001, log1p's) with no exponent
+    limit, joined with the reference. PyTorch's kernel ``min(x, 0) - log1p(exp(-|x|))`` leaves it for some small negative x and
+    where its exponential is subnormal: ``log_sigmoid_algorithm(formula=True)``. ``x`` may also be an earlier result. Proof:
+    ``proofs/log_sigmoid.md``."""
+log_sigmoid.backward.__doc__ = """The gradient of ``log_sigmoid(x)``: ``grad * sigmoid(-x)``, each element the exact value rounded once; ``grad`` at
+    ``x = -inf`` and a zero of ``grad``'s sign at ``+inf``. ``tolerance()`` is softplus's backward default at ``-x``:
+    ``fl(fl(grad E) / fl(E + 1))`` with ``E = exp(-x)`` within ``ulps`` and the inner roundings with no exponent limit,
+    joined with the reference. PyTorch's kernel is ``log_sigmoid_algorithm(formula=True)``. Integer inputs have no gradient.
+    Proof: ``proofs/log_sigmoid.md``."""
+
+softsign = _sequence("softsign")
+softsign.__doc__ = """Softsign, elementwise: ``x / (1 + |x|)``, each element the exact rational value rounded once, ties included, as
+    ``divide`` rounds (to the input's format, or float32 for integer and bool inputs).
+
+    A zero gives that zero; ``softsign(+-inf)`` is +-1, the limit (PyTorch gives NaN there, inf / inf). ``tolerance()``
+    bounds the formula's own chain ``fl(x / fl(|x| + 1))``, both roundings in the compute format, joined with the reference;
+    it is PyTorch's composite in float32 and float64. PyTorch's 16-bit composite rounds ``|x| + 1`` to the tensor's format
+    first: ``softsign_algorithm(formula=True)``. ``x`` may also be an earlier result. Proof: ``proofs/softsign.md``."""
+softsign.backward.__doc__ = """The gradient of ``softsign(x)``: ``grad / (1 + |x|)**2``, a rational number rounded exactly as ``divide`` rounds; NaN
+    at +-inf (PyTorch's inf / inf). ``tolerance()`` bounds the chain ``fl(fl(grad / S) / S)`` with ``S = fl(|x| + 1)``,
+    joined with the reference. PyTorch's backward of its composite, which cancels for large ``|x|``, is
+    ``softsign_algorithm(formula=True)``. Integer inputs have no gradient. Proof: ``proofs/softsign.md``."""
+
+hard_sigmoid = _sequence("hard_sigmoid")
+hard_sigmoid.__doc__ = """The hard sigmoid, elementwise: PyTorch's ``max(0, min(1, x / 6 + 1 / 2)) = clamp(x + 3, 0, 6) / 6``, each element the
+    exact rational value rounded once, ties included (to the input's format, or float32 for integer and bool inputs).
+
+    +0 from -3 down and 1 from 3 up; ``hard_sigmoid(+-inf)`` is 1 and +0. ``tolerance()`` bounds the chain
+    ``fl(clamp(fl(x + 3), 0, 6) / 6)`` in the compute format, which every CPU's and MPS's kernel computes; CUDA multiplies by
+    the float32 constant ``f(1 / 6)`` instead: ``hard_sigmoid_algorithm(sixth="float32")``. ``x`` may also be an earlier result.
+    Proof: ``proofs/hard_sigmoid.md``."""
+hard_sigmoid.backward.__doc__ = """The gradient of ``hard_sigmoid(x)``: ``grad / 6`` inside (-3, 3), rounded exactly, and +0 elsewhere for every ``grad``
+    (the kernels' selected value, at the kinks and at NaN too). ``tolerance()`` bounds that one division rounded in the
+    compute format; every device's kernel multiplies by ``f(1 / 6)`` instead, ``hard_sigmoid_algorithm(sixth="float32")``,
+    which the default reports as off in float64. Integer inputs have no gradient. Proof: ``proofs/hard_sigmoid.md``."""
+
+def _real_parameter(op: str, name: str, value) -> Fraction:
+    """A parameter taken exactly: a finite real number that float64 holds."""
+    if isinstance(value, bool) or not isinstance(value, (int, float, Fraction)):
+        raise TypeError(f"{op}'s {name} must be a real number, not {type(value).__name__}")
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError(f"{op}'s {name} must be finite")
+    exact = Fraction(value)
+    try:
+        held = float(exact)
+    except OverflowError:
+        held = math.inf
+    if not math.isfinite(held) or Fraction(held) != exact:
+        raise ValueError(f"{op}'s {name} must be a value float64 holds, not {value!r}")
+    return exact
+
+
+def _elu_parameters(alpha, scale, input_scale) -> tuple:
+    """elu's parameters, each exact: alpha, scale, input_scale (the C forms K = alpha scale exactly)."""
+    return tuple(_real_parameter("elu", n, v) for n, v in (("alpha", alpha), ("scale", scale), ("input_scale", input_scale)))
+
+
+@ieee
+def _elu_backward(x, grad, alpha=1.0, scale=1.0, input_scale=1.0, *, dtype: Format | str | None = None, rounding: Rounding = Rounding.NEAREST_EVEN,
+                  overflow: str | None = None, workers: int | None = None) -> Result:
+    """The gradient of ``elu(x, alpha, scale, input_scale)``: ``grad * scale`` for ``x > 0`` and
+    ``grad * alpha * scale * input_scale * e**(input_scale x)`` otherwise, a zero ``x`` on the exponential side as every
+    PyTorch kernel takes it; each element the exact value rounded once. ``tolerance()`` bounds ``fl(grad A)`` with
+    ``E = exp(input_scale x)`` within ``ulps`` at the exact argument and ``A = (alpha scale input_scale) E`` rounded, both
+    with no exponent limit, the constant exact; ``fl(grad scale)`` for ``x > 0``; joined with the reference. At a NaN
+    ``x`` the reference is NaN and the bounds also hold ``fl(grad scale)``, CUDA's and the CPU scalar path's value. PyTorch's
+    kernels, with their rounded parameters and argument, are ``elu_algorithm(formula=True)`` and MPS's
+    ``elu_algorithm(exp_minus_one=True)``. A consumer of PyTorch's ``celu`` passes the backward's own
+    ``input_scale = 1 / f(alpha)``. Integer inputs have no gradient. Proof: ``proofs/elu.md``."""
+    return _gradient_result("elu", x, grad, dtype, rounding, overflow, workers, _elu_parameters(alpha, scale, input_scale))
+
+
+@ieee
+def elu(x, alpha=1.0, scale=1.0, input_scale=1.0, *, dtype: Format | str | None = None, rounding: Rounding = Rounding.NEAREST_EVEN,
+        overflow: str | None = None, workers: int | None = None) -> Result:
+    """The exponential linear unit in its general form, elementwise: ``scale * x`` for ``x > 0`` and
+    ``scale * alpha * expm1(input_scale * x)`` otherwise, each element the exact value rounded once (to the input's format,
+    or float32 for integer and bool inputs).
+
+    ``alpha``, ``scale``, and ``input_scale`` are finite reals of any sign that float64 holds, taken exactly. PyTorch's
+    ``selu`` is ``alpha = 1.6732632423543772``, ``scale = 1.0507009873554805`` (the doubles nearest its constants), and
+    ``celu(alpha)`` is ``scale = 1``, ``input_scale = 1 / alpha`` (the quotient in double). A zero ``x`` gives a zero with the
+    product of the signs of ``x``, ``input_scale``, and ``alpha scale``; ``elu(+inf)`` is ``scale`` times +inf and ``elu(-inf)``
+    is ``-alpha scale`` for ``input_scale > 0``. Every other value with ``x <= 0`` is transcendental, rounded from expm1's
+    enclosure at the exact argument.
+
+    ``tolerance()`` bounds ``fl(E (alpha scale))`` with ``E = expm1(input_scale x)`` within ``ulps`` (default 1) at the exact
+    argument with no exponent limit and the constant exact, and ``fl(x scale)`` for ``x > 0``, joined with the reference.
+    PyTorch's kernels round each parameter and the argument first: ``elu_algorithm(formula=True)`` (the CPUs and CUDA)
+    and ``elu_algorithm(exp_minus_one=True)`` (MPS), with ``parameters=`` naming how a 16-bit kernel reads them. ``x`` may
+    also be an earlier result. Proof: ``proofs/elu.md``."""
+    params = _elu_parameters(alpha, scale, input_scale)
+    source = operand(x)
+
+    def backward(grad, **options):
+        return _elu_backward(source, grad, alpha, scale, input_scale, **options)
+
+    return _forward_result("elu", x, dtype, rounding, overflow, workers, params, backward)
+
+
+elu.backward = _elu_backward
+
+mish = _sequence("mish")
+mish.__doc__ = """Mish, elementwise: ``x tanh(softplus(x)) = x tanh(log(1 + e**x))``, each element the exact value rounded once (to the
+    input's format, or float32 for integer and bool inputs).
+
+    A zero gives that zero; ``mish(+inf)`` is +inf and ``mish(-inf)`` is -0, the limit (PyTorch gives NaN there). Every other
+    value is transcendental, rounded from an enclosure refined until the rounding is certain; far below 0 it is below every
+    format's smallest step and keeps its sign. ``tolerance()`` bounds ``fl(x T)`` with ``E = exp(x)``, ``L = log1p(E)``, and
+    ``T = tanh(L)`` each within ``ulps`` of its exact value (default 1.0001) with no exponent limit, joined with the
+    reference. PyTorch's chain in the compute format's range, which loses the value where its exponential is subnormal (154
+    ulps at -102.875 in float32), is ``mish_algorithm(formula=True)``. ``x`` may also be an earlier result. Proof:
+    ``proofs/mish.md``."""
+mish.backward.__doc__ = """The gradient of ``mish(x)``: ``grad * (T + x s (1 - T**2))`` with ``T = tanh(softplus(x))`` and ``s = sigmoid(x)``, each
+    element the exact value rounded once; the exact ``3 grad / 5`` at 0, and NaN at +-inf (PyTorch's formula there).
+    ``tolerance()`` bounds ``fl(grad D)`` with ``D`` the derivative as one library value within ``ulps`` with no exponent
+    limit, joined with the reference: PyTorch's sum reaches the values near D's root (x about -1.19) from terms of size 1.
+    The kernel's own steps are ``mish_algorithm(formula=True)``. Integer inputs have no gradient. Proof: ``proofs/mish.md``."""
+
+sinc = _sequence("sinc")
+sinc.__doc__ = """The normalized sinc, elementwise: ``sin(pi x) / (pi x)`` with the true pi, 1 at 0, each element the exact value rounded once
+    (to the input's format, or float32 for integer and bool inputs).
+
+    ``sinc(+-0)`` is 1, a nonzero integer gives +0, and ``sinc(+-inf)`` is +0, the limit (PyTorch gives NaN there). Every
+    other value is transcendental, rounded from sin(pi x)'s enclosure after the nearest even integer is subtracted from x
+    exactly. ``tolerance()`` bounds ``fl(S / P)`` with ``S = sin(pi x)`` within ``ulps`` (default 1) at the exact argument and
+    ``P = pi x`` rounded, both with no exponent limit, joined with the reference: within about ``(2 c + 1) 2**-p`` of the
+    value everywhere, 0 at every nonzero integer. PyTorch's ``sin(fl(x c(pi))) / fl(x c(pi))`` errs with ``|x|`` and next to
+    an integer, and is NaN where its product overflows: ``sinc_algorithm(formula=True)``. ``x`` may also be an earlier result.
+    Proof: ``proofs/sinc.md``."""
+sinc.backward.__doc__ = """The gradient of ``sinc(x)``: ``grad * (cos(pi x) - sinc(x)) / x``, each element the exact value rounded once; the exact
+    ``grad (-1)**x / x`` at a nonzero integer, the kernels' selected +0 at 0 for every ``grad``, and NaN at +-inf (PyTorch's
+    formula). ``tolerance()`` bounds ``fl(grad D)`` with ``D`` the derivative as one library value within ``ulps`` with no
+    exponent limit, joined with the reference. PyTorch's ``(p cos(p) - sin(p)) / q`` with each tensor operation rounded,
+    which cancels at small ``x`` and is 0 where ``q`` underflows, is ``sinc_algorithm(formula=True)``. Integer inputs have no
+    gradient. Proof: ``proofs/sinc.md``."""
+
+tanhshrink = _sequence("tanhshrink")
+tanhshrink.__doc__ = """Tanhshrink, elementwise: ``x - tanh(x)``, each element the exact value rounded once (to the input's format, or float32
+    for integer and bool inputs).
+
+    A zero gives that zero and an infinity that infinity. Every other value is transcendental, rounded from an enclosure
+    refined until the rounding is certain: tanh's at a working precision raised for small arguments, and below 2**-64 the
+    series ``x**3 / 3 - 2 x**5 / 15 + ...`` to as many terms as the precision asks. ``tolerance()`` bounds one library value
+    within ``ulps`` of the exact value (default 1.0001, tanh's) with no exponent limit, rounded into the compute format,
+    joined with the reference: every natural chain cancels at small arguments. PyTorch's ``x - tanh(x)``, which loses
+    the value there, is ``tanhshrink_algorithm(formula=True)``. ``x`` may also be an earlier result. Proof:
+    ``proofs/tanhshrink.md``."""
+tanhshrink.backward.__doc__ = """The gradient of ``tanhshrink(x)``: ``grad * tanh(x)**2``, each element the exact value rounded once; +0 at a zero ``x``
+    for a finite nonzero ``grad`` (PyTorch's ``g - g``) and ``grad`` at +-inf. ``tolerance()`` bounds ``fl(grad D)`` with ``D``
+    one library value within ``ulps`` of ``tanh(x)**2`` with no exponent limit, joined with the reference. PyTorch's
+    backward ``g + (-g)(1 - T T)`` on the stored ``T = tanh(x)``, exactly 0 at small arguments, is
+    ``tanhshrink_algorithm(formula=True)``. Integer inputs have no gradient. Proof: ``proofs/tanhshrink.md``."""
+
+hard_swish = _sequence("hard_swish")
+hard_swish.__doc__ = """The hard swish, elementwise: ``x clamp(x + 3, 0, 6) / 6``, each element the exact rational value rounded once, ties
+    included (to the input's format, or float32 for integer and bool inputs).
+
+    -0 from -3 down (x times the clamp's +0), x from 3 up; ``hard_swish(+inf)`` is +inf and ``hard_swish(-inf)`` -0 (PyTorch
+    gives NaN there). ``tolerance()`` bounds the chain ``fl(P / 6)`` with ``P = x clamp(fl(x + 3), 0, 6)`` rounded with no
+    exponent limit, joined with the reference. PyTorch's product overflows to +inf past about a sixth of the largest
+    value: ``hard_swish_algorithm(formula=True)``, and CUDA's product with ``f(1 / 6)`` is
+    ``hard_swish_algorithm(sixth="float32")``. ``x`` may also be an earlier result. Proof: ``proofs/hard_swish.md``."""
+hard_swish.backward.__doc__ = """The gradient of ``hard_swish(x)``: ``grad (2 x + 3) / 6`` inside (-3, 3), rounded exactly, ``grad`` from 3 up, and +0 from
+    -3 down for every ``grad``; at a NaN ``x`` the reference is NaN and the bounds also hold ``grad``, CUDA's and the CPU scalar path's value.
+    ``tolerance()`` bounds the chain ``fl(grad fl(fl(2 x + 3) / 6))``, joined with the reference. PyTorch's
+    ``grad (x / 3 + 1 / 2)`` cancels next to -3/2: ``hard_swish_algorithm(formula=True)``. Integer inputs have no gradient.
+    Proof: ``proofs/hard_swish.md``."""
 
 
 # ---- The methods: PyTorch's formulas as written, each tensor operation rounded and each library function within c ulps
@@ -515,25 +789,23 @@ def _holding(r: Result) -> _Held:
 def _finite_part(b: Bounds, chosen: bytes) -> Operand:
     """An earlier result holding b's finite range [low, high] where ``chosen`` is 1 (the format's value nearest the
     range's midpoint, with a radius reaching both ends, rounded up; its bounds' ends low and high), and exactly 0
-    elsewhere."""
+    elsewhere. Array operations throughout: the midpoints by ``held_centers``, the radii by ``_widest``."""
     n, fmt, shape = b.low.size, b.low.dtype, b.low.shape
-    low, high = b.low.reshape((n,)), b.high.reshape((n,))
-    width = len(bytes(b.low.buffer)) // n
-    data, radii = bytearray(width * n), bytearray(8 * n)
-    i = chosen.find(1)
-    while i >= 0:
-        lo, hi = low.value((i,)).to_fraction(), high.value((i,)).to_fraction()
-        held = asarray([float((lo + hi) / 2)], fmt)
-        v = held.value((0,)).to_fraction()
-        gap = max(v - lo, hi - v)
-        r = float(gap)
-        data[width * i:width * (i + 1)] = bytes(held.buffer)
-        struct.pack_into("<d", radii, 8 * i, r if Fraction(r) >= gap else math.nextafter(r, math.inf))
-        i = chosen.find(1, i + 1)
-    values = Array(fmt, shape, bytes(data), byteorder=asarray([0.0], fmt).byteorder)
-    ends = [Array(fmt, shape, _native.select_elements(chosen, bytes(values.buffer), bytes(e.buffer)), byteorder=e.byteorder) for e in (b.low, b.high)]
-    found = Bounds(Array(float64, shape, bytes(radii)), *ends, Array.zeros(uint8, shape))
+    low, high = (_little(e) for e in (b.low, b.high))
+    calls = [functools.partial(_native.held_centers, bytes(low.buffer), bytes(high.buffer), fmt._layout, False, n, i0, i1, True)
+             for i0, i1 in _native.tiles(n, _TILE)]
+    centers = Array(fmt, shape, b"".join(_native.run(calls, None)))
+    zero = Array.zeros(fmt, shape)
+    values = _picked(chosen, zero, centers)
+    ends = [_picked(chosen, zero, e) for e in (low, high)]
+    reach = _widest(values, [Bounds(Array.zeros(float64, shape), *ends, Array.zeros(uint8, shape))])
+    found = Bounds(_picked(chosen, Array.zeros(float64, shape), _little(reach.tolerance)), *ends, Array.zeros(uint8, shape))
     return _Held(values, lambda compute, ulps, flush, standard, workers=None: found, lambda compute, flush, workers=None: values, earlier=True)
+
+
+def _little(a: Array) -> Array:
+    """a with its elements little-endian (a copy only where they are not)."""
+    return a if a.byteorder == "little" else take_elements(a, range(a.size), a.shape)
 
 
 def _overflow_bounds(I: Result, center: Array, main: list, level, operands: tuple, pair: tuple, arguments: tuple) -> list[Bounds]:
@@ -633,14 +905,14 @@ def _ends_of(I, arguments: tuple, infinities: bool = False) -> tuple:
     so the least and the greatest such value; an exact input its values. With ``infinities`` also per element 1 where
     I is those values (none where the ends are NaN) or the special values its flags name (no ANY), and nothing else,
     and its flags."""
+    b = I._bounds_of(*arguments) if isinstance(I, Result) else I.bounds(*arguments)
+    if b is None:
+        # every value exact
+        ones = bytes([1]) * I.array.size
+        return (I.array, I.array, ones) + ((ones, bytes(I.array.size)) if infinities else ())
     if isinstance(I, (Result, _Held)):
-        b = I._bounds_of(*arguments) if isinstance(I, Result) else I.bounds(*arguments)
         low, high, known = b.low, b.high, None
     else:
-        b = I.bounds(*arguments)
-        if b is None:
-            ones = bytes([1]) * I.array.size
-            return (I.array, I.array, ones) + ((ones, bytes(I.array.size)) if infinities else ())
         x, r = I.array, b.tolerance
         n, big = x.size, (x.byteorder == "big", r.byteorder == "big")
         calls = [functools.partial(_native.box_ends, bytes(x.buffer), x.dtype._layout, big[0], bytes(r.buffer), float64._layout, big[1], n, i0, i1)
@@ -713,6 +985,16 @@ def _exact_fma(wide: Format, arrange, negate: bool = False):
     return bounds
 
 
+def _finite_limits(fmt: Format, shape: tuple) -> tuple[Array, Array]:
+    """The two finite extrema in the format's own bits. A Python float may lose
+    low bits or round the largest value to infinity."""
+    largest = fmt.encode(fmt.max_finite)
+    count = math.prod(shape)
+    low = (largest | fmt._sign_bit).to_bytes(fmt.itemsize, "little")
+    high = largest.to_bytes(fmt.itemsize, "little")
+    return Array(fmt, shape, low * count), Array(fmt, shape, high * count)
+
+
 def _past_overflow(center: Array, joined: Bounds, workers) -> Bounds:
     """The hull of a monotone step's bounds at the corners, ``joined``, with every finite value between an overflowing
     corner and another: where +inf is among the outputs beside a finite one or -inf, the finite range reaches the
@@ -732,9 +1014,9 @@ def _past_overflow(center: Array, joined: Bounds, workers) -> Bounds:
     up, down = ((x & (f | y)).to_bytes(n, "little") for x, y in ((p, m), (m, p)))
     if not (up.count(1) or down.count(1)):
         return joined
-    largest = float(fmt.max_finite)
-    high = _picked(up, joined.high, Array(fmt, shape, bytes(asarray([largest], fmt).buffer) * n))
-    low = _picked(down, joined.low, Array(fmt, shape, bytes(asarray([-largest], fmt).buffer) * n))
+    least, largest = _finite_limits(fmt, shape)
+    high = _picked(up, joined.high, largest)
+    low = _picked(down, joined.low, least)
     return _widest(center, [Bounds(Array.zeros(float64, shape), low, high, joined.flags)], workers)
 
 
@@ -742,7 +1024,15 @@ def _nonempty(ends: list, n: int) -> list:
     """Per input (``ends``: its low and high ends, NaN where it has no finite range), as an int of byte masks, 1 where it
     has a finite range; an exact input (low is high) everywhere, its values its own (an infinity or NaN among them)."""
     all_ones = int.from_bytes(bytes([1]) * n, "little")
-    return [all_ones if low is high else int.from_bytes(_sign_mask(low, -math.inf), "little") for low, high in ends]
+
+    def present(low, high):
+        if low is high:
+            return all_ones
+        # A finite-only format encodes -inf as NaN, so it cannot serve as the threshold.
+        mask = _sign_mask(low, -math.inf) if low.dtype.has_infinity else bytes(not math.isnan(x) for x in low.scalars())
+        return int.from_bytes(mask, "little")
+
+    return [present(low, high) for low, high in ends]
 
 
 def _infinite_corners(ends: list, plus: list, minus: list, shape: tuple) -> list:
@@ -775,6 +1065,44 @@ def _infinite_corners(ends: list, plus: list, minus: list, shape: tuple) -> list
         lists.append(([low] if low is high else [low, high]) + extra)
         extras.append(extra)
     return [c for c in itertools.product(*lists) if any(any(v is x for x in extra) for v, extra in zip(c, extras))]
+
+
+def _with_specials(center: Array, joined: Bounds, ends: list, flags: list, usable: int, at, workers) -> Bounds:
+    """Join the finite corners' bounds to the images of permitted infinities and NaNs.
+    Each pair in ends gives the finite interval, flags a byte string per input, and
+    usable selects the elements where this corner calculation applies."""
+    shape, n = center.shape, center.size
+
+    def with_infinities(joined: Bounds, nonempty: list, plus: list, minus: list) -> Bounds:
+        # an infinity an input's flags name is one more exact corner (``_infinite_corners``): no input takes the values
+        # between that corner and the finite ones, so no reach past the overflow. Where an input has no finite range
+        # the finite corners give nothing, and where it has no infinity either its only value is NaN: NaN alone
+        nan = _filled(math.nan, joined.low.dtype, shape)
+        empty = Bounds(joined.tolerance, nan, nan, Array.zeros(uint8, shape))
+        everywhere = functools.reduce(operator.and_, nonempty).to_bytes(n, "little")
+        if everywhere.count(0):
+            joined = _stitch(everywhere, joined, empty, joined)
+        # Only the running hull is needed. Three operands can have over a
+        # hundred special corners, each the size of the whole output.
+        for corner in _infinite_corners(ends, plus, minus, shape):
+            joined = _widest(center, [joined, at(corner)], workers)
+        # 1 where some input has neither a finite range nor an infinity
+        void = functools.reduce(operator.or_, (~m & ~(p | q) for m, p, q in zip(nonempty, plus, minus))) & int.from_bytes(bytes([1]) * n, "little")
+        if not void:
+            return joined
+        alone = Bounds(joined.tolerance, nan, nan, Array(uint8, shape, bytes([_native.FLAG_NAN]) * n))
+        return _stitch(void.to_bytes(n, "little"), alone, joined, alone)
+
+    plus, minus, nans = ([int.from_bytes(f.translate(table), "little") & usable for f in flags] for table in (_PLUS_FLAG, _MINUS_FLAG, _NAN_FLAG))
+    nonempty = _nonempty(ends, n)
+    if any(plus) or any(minus) or functools.reduce(operator.and_, nonempty) & usable != usable:
+        joined = with_infinities(joined, nonempty, plus, minus)
+    nan = functools.reduce(operator.or_, nans)
+    if nan:
+        # a NaN input gives NaN: the flag, the finite corners as they are
+        flags = (int.from_bytes(bytes(joined.flags.buffer), "little") | nan * _native.FLAG_NAN).to_bytes(n, "little")
+        joined = Bounds(joined.tolerance, joined.low, joined.high, Array(uint8, center.shape, flags))
+    return joined
 
 
 def _at_ends(inputs: tuple, step, zero: bool = False, product: bool = False, fast=None, rising: bool = False, peak: float = 0.0):
@@ -815,36 +1143,10 @@ def _at_ends(inputs: tuple, step, zero: bool = False, product: bool = False, fas
         kept = usable.to_bytes(n, "little")
         if not kept.count(1):
             return bounds_of(own, arguments)
-        plus, minus, nans = ([int.from_bytes(e[4].translate(table), "little") & usable for e in ends] for table in (_PLUS_FLAG, _MINUS_FLAG, _NAN_FLAG))
         joined = finite_part(ends, kept, arguments)
-        nonempty = _nonempty([e[:2] for e in ends], n)
-        if any(plus) or any(minus) or functools.reduce(operator.and_, nonempty) & usable != usable:
-            joined = with_specials(joined, ends, nonempty, plus, minus, arguments)
-        nan = functools.reduce(operator.or_, nans)
-        if nan:
-            # a NaN input gives NaN: the flag, the finite corners as they are
-            flags = (int.from_bytes(bytes(joined.flags.buffer), "little") | nan * _native.FLAG_NAN).to_bytes(n, "little")
-            joined = Bounds(joined.tolerance, joined.low, joined.high, Array(uint8, center.shape, flags))
+        joined = _with_specials(center, joined, [e[:2] for e in ends], [e[4] for e in ends], usable,
+                                lambda corner: bounds_of(step(*corner), arguments), workers)
         return joined if not kept.count(0) else _stitch(kept, joined, bounds_of(own, arguments), joined)
-
-    def with_specials(joined: Bounds, ends: list, nonempty: list, plus: list, minus: list, arguments: tuple) -> Bounds:
-        # an infinity an input's flags name is one more exact corner (``_infinite_corners``): no input takes the values
-        # between that corner and the finite ones, so no reach past the overflow. Where an input has no finite range
-        # the finite corners give nothing, and where it has no infinity either its only value is NaN: NaN alone
-        shape, n = center.shape, center.size
-        nan = _filled(math.nan, joined.low.dtype, shape)
-        empty = Bounds(Array.zeros(float64, shape), nan, nan, Array.zeros(uint8, shape))
-        everywhere = functools.reduce(operator.and_, nonempty).to_bytes(n, "little")
-        if everywhere.count(0):
-            joined = _stitch(everywhere, joined, empty, joined)
-        found = [bounds_of(step(*corner), arguments) for corner in _infinite_corners([e[:2] for e in ends], plus, minus, shape)]
-        joined = _widest(center, [joined] + found, arguments[-1])
-        # 1 where some input has neither a finite range nor an infinity
-        void = functools.reduce(operator.or_, (~m & ~(p | q) for m, p, q in zip(nonempty, plus, minus))) & int.from_bytes(bytes([1]) * n, "little")
-        if not void:
-            return joined
-        alone = Bounds(empty.tolerance, nan, nan, Array(uint8, shape, bytes([_native.FLAG_NAN]) * n))
-        return _stitch(void.to_bytes(n, "little"), alone, joined, alone)
 
     def finite_part(ends: list, kept: bytes, arguments: tuple) -> Bounds:
         workers = arguments[-1]
@@ -916,8 +1218,8 @@ def _held_range(b: Bounds, workers=None) -> Operand:
     return _Held(values, lambda compute, ulps, flush, standard, workers=None: found, lambda compute, flush, workers=None: values, earlier=True)
 
 
-def _ranged(I: Result, step, held_bounds=None, meet: bool = True) -> Result:
-    """step(I) for any step of one input I: its bounds, where I's have no flag, those both step(I) and step on an
+def _ranged(I, step, held_bounds=None, meet: bool = True) -> Result:
+    """step(I) for any step of one input I (a Result, or an earlier result holding a range, ``_Held``): its bounds, where I's have no flag, those both step(I) and step on an
     earlier result holding I's finite range (``_held_range``) allow (without ``meet``, those of step on the held range
     alone, which hold every value step gives at a value I may take); step(I)'s elsewhere. I's own reference and
     tolerance may reach far past its range on one side (a square's over a wide box, below 0); held on its range the
@@ -928,7 +1230,9 @@ def _ranged(I: Result, step, held_bounds=None, meet: bool = True) -> Result:
 
     def bounds(compute, ulps, flush, standard, workers=None) -> Bounds:
         arguments = (compute, ulps, flush, standard, workers)
-        b = I._bounds_of(*arguments)
+        b = I._bounds_of(*arguments) if isinstance(I, Result) else I.bounds(*arguments)
+        if b is None:
+            return own._bounds_of(*arguments)
         clean = bytes(b.flags.buffer).translate(_CLEAN)
         if not clean.count(1):
             return own._bounds_of(*arguments)
@@ -1149,9 +1453,10 @@ def _silu_formula(X: Operand, out: Format, rounding, overflow, workers, given_ul
     return _overflowed(E, center, exponential_level, (X,))
 
 
-def _silu_formula_backward(X: Operand, G: Operand, out: Format, rounding, overflow, workers, given_ulps, center: Array) -> list:
-    """PyTorch's silu backward: s = fl(1 / fl(1 + exp(-x))), fl(grad s) <x fl(1 - s) + 1> (the Linux CPU and CUDA fuse it);
-    where exp or fl(1 + exp(-x)) overflows, s = +0. The sum and s are bounded at the ends of their inputs' ranges."""
+def _silu_formula_backward(X: Operand, G: Operand, out: Format, rounding, overflow, workers, given_ulps, center: Array, expanded: bool = False) -> list:
+    """PyTorch's silu backward: s = fl(1 / fl(1 + exp(-x))), fl(grad s) <x fl(1 - s) + 1> (the Linux CPU and CUDA fuse it),
+    or with ``expanded`` MPS's fl(grad s) <-x s + fl(1 + x)>; where exp or fl(1 + exp(-x)) overflows, s = +0. The sum
+    and s are bounded at the ends of their inputs' ranges."""
     wide = default_compute(_base(X))
     last = dict(dtype=out, rounding=rounding, overflow=overflow, workers=workers)
     negated = _at_ends((X,), lambda x: multiply(x, -1.0, dtype=wide, workers=workers), fast=_exact_products(wide, -1.0))
@@ -1162,14 +1467,30 @@ def _silu_formula_backward(X: Operand, G: Operand, out: Format, rounding, overfl
         size = math.prod(shape)
         ones = _filled(1.0, wide, shape)
 
+        def factor_at(s) -> Result:
+            if expanded:
+                # <fl(1 + x) - x s>, monotone in each of x, s, and fl(1 + x) taken apart: bounded at their corners, where
+                # it is one fma whose value flushing does not change (proofs/silu.md, expanded)
+                def step(a, b, c):
+                    return _fma(multiply(a, -1.0, dtype=wide, workers=workers), b, c, size, shape, wide, workers)
+
+                exact = _exact_fma(wide, lambda corner: corner, negate=True)
+                return _at_ends((X, s, add(X, 1.0, dtype=wide, workers=workers)), step,
+                                fast=lambda corner, arguments: exact(corner, (*arguments[:2], False, *arguments[3:])))
+            return _fma(X, subtract(1.0, s, dtype=wide, workers=workers), ones, size, shape, wide, workers)
+
         def from_sum(S) -> list:
             s = _at_ends((S,), lambda d: _quotient("divide", ones, d, dtype=wide, workers=workers))
-            factor = _fma(X, subtract(1.0, s, dtype=wide, workers=workers), ones, size, shape, wide, workers)
-            return [multiply(multiply(G, s, dtype=wide, workers=workers), factor, **last)]
+            return [multiply(multiply(G, s, dtype=wide, workers=workers), factor_at(s), **last)]
 
         def past_overflow(infinities, signs) -> list:
-            # s = 1 / inf = +0: fl(g 0) <x 1 + 1>
-            return [multiply(multiply(G, 0.0, dtype=wide, workers=workers), _fma(X, ones, ones, size, shape, wide, workers), **last)]
+            # s = 1 / inf = +0: fl(g 0) <x 1 + 1>, or fl(g 0) <-x 0 + fl(1 + x)>
+            if expanded:
+                factor = _fma(multiply(X, -1.0, dtype=wide, workers=workers), _filled(0.0, wide, shape), add(X, 1.0, dtype=wide, workers=workers), size,
+                              shape, wide, workers)
+            else:
+                factor = _fma(X, ones, ones, size, shape, wide, workers)
+            return [multiply(multiply(G, 0.0, dtype=wide, workers=workers), factor, **last)]
 
         return from_sum, past_overflow
 
@@ -1379,7 +1700,8 @@ class ActivationAlgorithm(ElementwiseAlgorithm):
         self.description = {"formula": f"{op} by PyTorch's formulas, forward and gradient",
                             "polynomial": "gelu by PyTorch's formulas with Abramowitz and Stegun's polynomial erf",
                             "threshold": f"softplus by PyTorch's kernel: x where fl(beta x) passes {threshold}",
-                            "onednn": f"gelu by oneDNN's {isa} kernels, as PyTorch's CPUs call them"}[method]
+                            "onednn": f"gelu by oneDNN's {isa} kernels, as PyTorch's CPUs call them",
+                            "expanded": "silu by PyTorch's forward formula and MPS's gradient, grad s (1 + x - x s)"}[method]
 
     def _options(self, parameter) -> tuple:
         if self.op == "gelu":
@@ -1425,7 +1747,7 @@ class ActivationAlgorithm(ElementwiseAlgorithm):
                 forms = _gelu_formula_backward(name, X, G, out, rounding, overflow, workers, self.method == "polynomial", self.exp_ulps, self.ulps,
                                                reference._single())
             else:
-                forms = _silu_formula_backward(X, G, out, rounding, overflow, workers, self.ulps, reference._single())
+                forms = _silu_formula_backward(X, G, out, rounding, overflow, workers, self.ulps, reference._single(), self.method == "expanded")
             found = _measured(reference, forms, workers)
         return [combined(f"{self.op}.backward", {"grad_x": found})["grad_x"]]
 
@@ -1521,12 +1843,17 @@ def gelu_algorithm(*, formula: bool = False, polynomial: bool = False, onednn: s
     return ActivationAlgorithm("gelu", named[0], ulps, exp_ulps, isa=onednn)
 
 
-def silu_algorithm(*, formula: bool = False, ulps=None) -> ActivationAlgorithm:
-    """A named algorithm of silu: ``formula`` (PyTorch's forward and gradient formulas, the exponential overflowing to
-    inf). Proof: ``proofs/silu.md``."""
-    if not formula:
-        raise ValueError("silu_algorithm takes its method, formula")
-    return ActivationAlgorithm("silu", "formula", ulps)
+def silu_algorithm(*, formula: bool = False, expanded: bool = False, ulps=None) -> ActivationAlgorithm:
+    """A named algorithm of silu, exactly one method: ``formula`` (PyTorch's forward and gradient formulas, the
+    exponential overflowing to inf) or ``expanded`` (MPS's kernels: the same forward, and the gradient as Metal's kernel
+    orders it, ``fl(fl(grad s) fma(-x, s, fl(1 + x)))`` with ``s = fl(1 / fl(1 + exp(-x)))``, all in float32; ``fl(1 + x)``
+    drops x's low bits, which the difference exposes, so for x in [1, 16] the gradient is up to 16 ulps from the
+    formula's, and from x = 2**24 it is a zero where the exact value is about ``grad``). Use ``flush_to_zero=True``
+    for MPS, which flushes subnormal results. Proof: ``proofs/silu.md``."""
+    named = [m for m, on in (("formula", formula), ("expanded", expanded)) if on]
+    if len(named) != 1:
+        raise ValueError("silu_algorithm takes exactly one of formula, expanded")
+    return ActivationAlgorithm("silu", named[0], ulps)
 
 
 def softplus_algorithm(*, threshold=20, ulps=None) -> ActivationAlgorithm:
@@ -1536,3 +1863,1156 @@ def softplus_algorithm(*, threshold=20, ulps=None) -> ActivationAlgorithm:
     if isinstance(threshold, bool) or not isinstance(threshold, (int, float)):
         raise TypeError("softplus_algorithm's threshold must be a real number")
     return ActivationAlgorithm("softplus", "threshold", ulps, None, threshold)
+
+
+# ---- The sequences' named methods (proofs/log_sigmoid.md, softsign.md, hard_sigmoid.md, hard_swish.md, and the other
+# sequences' files): PyTorch's steps, each an operation of this library or an exact map of an operand
+
+
+def _gt(a: Array, t: float) -> int:
+    """Per element, as an int of byte masks, 1 where a's value is above ``t`` (rounded to a's format); a NaN never is."""
+    return int.from_bytes(_sign_mask(a, t), "little")
+
+
+def _below(t: float, fmt: Format) -> float:
+    """The greatest value of ``fmt`` below ``t``, a finite value of it."""
+    p = fmt.precision
+    if t == 0:
+        return -(2.0 ** (fmt.emin - p + 1))
+    m = abs(t)
+    e = max(math.frexp(m)[1] - 1, fmt.emin)
+    step = 2.0 ** (e - p + 1)
+    if t > 0:
+        return t - (step / 2 if m == 2.0 ** e and e > fmt.emin else step)
+    return t - step
+
+
+def _ge(a: Array, t: float) -> int:
+    """Per element, as an int of byte masks, 1 where a's value is at least ``t`` (a value of a's format); a NaN never is."""
+    return _gt(a, _below(t, a.dtype))
+
+
+def _ones(n: int) -> int:
+    return int.from_bytes(bytes([1]) * n, "little")
+
+
+def _negated_array(a: Array) -> Array:
+    """-a elementwise, exactly."""
+    return multiply(Operand(a), -1.0, dtype=a.dtype).rounded
+
+
+def _not_nan(a: Array) -> int:
+    """Per element, as an int of byte masks, 1 where a's value is not NaN."""
+    edge = -float(a.dtype.max_finite)
+    return _gt(a, edge) | _gt(_negated_array(a), edge)
+
+
+def _coded(code: int, a: Array, *others) -> Array:
+    """The exact value of ``_image``'s elementwise ``code`` at each element of a, its other operands ``others`` (arrays of
+    a's shape, constants of a's format, or None for an absent bound), computed by ``image.c``."""
+    from . import _image
+
+    operands = [Operand(a)] + [None if o is None else Operand(o if isinstance(o, Array) else asarray([o], a.dtype)) for o in others]
+    return _image.apply("map", code, operands, a.dtype, a.shape, base=a.dtype).rounded
+
+
+def _held_map(X: Operand, values, ends, flags: bytes, images: tuple = (None, None)) -> Operand:
+    """X with the exact map ``values`` applied to its values and normal values: where X is an earlier result, one holding
+    the image of the values X may hold (``_ends_of``: within its radius of its midpoint, or a chain value's range),
+    ``ends(low, high)`` giving that image's ends and ``flags`` translating its flags (``_Held``: ``_ends_of`` takes its
+    ends); ``images`` the finite values +inf and -inf map to (None: an infinity stays one, a flag), joined where X's
+    flags allow that infinity. Its tolerance is measured from the mapped value to the farther end, rounded up, so that a
+    step reading it by its radius sees at most that reach."""
+    from . import _image
+
+    mapped = X._mapped(values, lambda found: found)
+    if mapped._bounds is None:
+        return mapped
+    center = mapped.array
+
+    def joined(low: Array, high: Array, mask: bytes, value: float) -> tuple:
+        # where mask is 1, the range joined with value (the value alone where the range is empty)
+        if not mask.count(1):
+            return low, high
+        image = _filled(value, low.dtype, low.shape)
+        n = low.size
+        empty = (int.from_bytes(mask, "little") & ~_not_nan(low) & _ones(n)).to_bytes(n, "little")
+        low, high = _picked(empty, low, image), _picked(empty, high, image)
+        return _picked(mask, low, _coded(_image.MINIMUM, low, image)), _picked(mask, high, _coded(_image.MAXIMUM, high, image))
+
+    def measured(compute, ulps, flush, standard, workers=None):
+        arguments = (compute, ulps, flush, standard, workers)
+        b = X.bounds(*arguments)
+        if b is None:
+            return None
+        low, high, _, usable, _ = _ends_of(X, arguments, infinities=True)
+        n = low.size
+        # where X has no finite box (``usable`` 0) it may hold any finite value (foundations.md, Results as inputs):
+        # the format's whole finite range, whose image the map gives
+        none = (~int.from_bytes(usable, "little") & _ones(n)).to_bytes(n, "little")
+        if none.count(1):
+            top = float(low.dtype.max_finite)
+            low, high = _picked(none, _little(low), _filled(-top, low.dtype, low.shape)), _picked(none, _little(high), _filled(top, low.dtype, low.shape))
+        low, high = ends(low, high)
+        raw = bytes(b.flags.buffer)
+        for table, value in zip((_PLUS_FLAG, _MINUS_FLAG), images):
+            if value is not None:
+                low, high = joined(low, high, raw.translate(table), value)
+        marks = Array(uint8, low.shape, raw.translate(flags))
+        reach = _widest(center, [Bounds(Array.zeros(float64, low.shape), low, high, marks)], workers)
+        return Bounds(reach.tolerance, low, high, marks)
+
+    return _Held(center, measured, mapped._normal, mapped._earlier, mapped.held)
+
+
+# |x|: infinities become +inf; -|x|: -inf
+_TO_PLUS = bytes((f & ~(_native.FLAG_PLUS_INF | _native.FLAG_MINUS_INF)) | (_native.FLAG_PLUS_INF if f & (_native.FLAG_PLUS_INF | _native.FLAG_MINUS_INF) else 0)
+                 for f in range(256))
+_TO_MINUS = bytes((f & ~(_native.FLAG_PLUS_INF | _native.FLAG_MINUS_INF)) | (_native.FLAG_MINUS_INF if f & (_native.FLAG_PLUS_INF | _native.FLAG_MINUS_INF) else 0)
+                  for f in range(256))
+
+
+def _magnitude(X: Operand, negate: bool = False) -> Operand:
+    """|X| (or -|X|), exactly: each element's magnitude; for an earlier result the values it may hold mapped, [0 or the
+    nearer end's magnitude, the farther end's] (for -|X| its negation, -0 at a range that holds 0), held
+    (``_held_map``). Arrays throughout."""
+    from . import _image
+
+    def values(a: Array) -> Array:
+        m = _coded(_image.ABS, a)
+        return _negated_array(m) if negate else m
+
+    def ends(low: Array, high: Array) -> tuple:
+        n = low.size
+        A, B = _coded(_image.ABS, low), _coded(_image.ABS, high)
+        # 1 where the range holds 0 (NaN ends: no finite range, not)
+        crossing = (~_gt(low, 0.0) & _ge(high, 0.0) & _ones(n)).to_bytes(n, "little")
+        least = _picked(crossing, _coded(_image.MINIMUM, A, B), Array.zeros(low.dtype, low.shape, byteorder=low.byteorder))
+        greatest = _coded(_image.MAXIMUM, A, B)
+        return (_negated_array(greatest), _negated_array(least)) if negate else (least, greatest)
+
+    return _held_map(X, values, ends, _TO_MINUS if negate else _TO_PLUS)
+
+
+def _clamped(X: Operand, low: float | None, high: float | None) -> Operand:
+    """X clamped to [low, high] (either None: no bound there), exactly, as min(max(x, low), high); NaN stays NaN. A
+    monotone map: an earlier result's range is its ends' images, held (``_held_map``)."""
+    from . import _image
+
+    table = bytes(range(256))
+    if high is not None:
+        table = bytes((t & ~_native.FLAG_PLUS_INF) for t in table)
+    if low is not None:
+        table = bytes((t & ~_native.FLAG_MINUS_INF) for t in table)
+
+    def values(a: Array) -> Array:
+        return _coded(_image.CLIP, a, low, high)
+
+    return _held_map(X, values, lambda low, high: (values(low), values(high)), table,
+                     (None if high is None else float(high), None if low is None else float(low)))
+
+
+def _signum(X: Operand) -> Operand:
+    """sgn(x) exactly (-1, +-0, or 1; NaN stays NaN): a monotone map, an earlier result's range from its ends' signs, held (``_held_map``)."""
+    from . import _image
+
+    def values(a: Array) -> Array:
+        nan = (_ones(a.size) & ~_not_nan(a)).to_bytes(a.size, "little")
+        return _picked(nan, _coded(_image.SIGN, a), a)
+
+    infinities = bytes((t & ~(_native.FLAG_PLUS_INF | _native.FLAG_MINUS_INF)) for t in range(256))
+    return _held_map(X, values, lambda low, high: (values(low), values(high)), infinities, (1.0, -1.0))
+
+
+def _zeros(shape: tuple, out: Format) -> _Form:
+    """+0 everywhere, the kernels' selected value."""
+    zero = Array.zeros(out, shape)
+    found = Bounds(Array.zeros(float64, shape), zero, zero, Array.zeros(uint8, shape))
+    return _Form(lambda compute, ulps, flush, standard, workers=None: found, lambda compute, flush, workers=None: zero)
+
+
+def _as_form(r) -> _Form:
+    if isinstance(r, _Form):
+        return r
+    return _Form(r._bounds_of, lambda compute, flush, workers=None: r.normal(compute, flush_to_zero=flush, workers=workers))
+
+
+def _passed(a: Array, cut: tuple) -> int:
+    """Per element, as an int of byte masks, 1 where a's value is past the cut (t, strict): above t, or at least t."""
+    t, strict = cut
+    return _gt(a, t) if strict else _ge(a, t)
+
+
+def _region_of(v: float, cuts: list) -> int:
+    """The region of a value: the number of cuts it passes."""
+    return sum(1 for t, strict in cuts if (v > t if strict else v >= t))
+
+
+def _little_bounds(b: Bounds) -> Bounds:
+    return b if all(a.byteorder == "little" for a in b._arrays()) else Bounds(*(take_elements(a, range(a.size), a.shape) for a in b._arrays()))
+
+
+def _by_code(codes: bytes, options: dict) -> Bounds:
+    """Per element, the bounds of ``options[code]`` for its code in ``codes``."""
+    keys = list(options)
+    found = _little_bounds(options[keys[0]])
+    for key in keys[1:]:
+        mask = codes.translate(bytes(int(k == key) for k in range(256)))
+        other = _little_bounds(options[key])
+        found = Bounds(*(_picked(mask, a, b) for a, b in zip(found._arrays(), other._arrays())))
+    return found
+
+
+def _regions(X: Operand, cuts: list, forms: list, nan_forms: list, center: Array, readings: tuple = ()) -> _Form:
+    """Per element, the form of the region its x lies in, the regions the stretches of the line between the ``cuts`` (each
+    (t, strict): a value is past it above t, or with ``strict`` False at least t; ``forms`` one per region, in order): where
+    x's range reaches several regions the hull of their forms' bounds (``foundations.md``, Branches over a box), a value
+    that flush may read as a zero reaching that zero's region too, with ``nan_forms`` where x may be NaN (the hull of all
+    where nothing bounds it); the normal answer by the region of x's normal value. Each of ``readings``, another list of
+    as many cuts (a selecting parameter's other reading, ``foundations.md``, A scalar parameter, rule (a)), adds the
+    regions it places x in, so that x takes the hull of both sides where the readings disagree. ``center`` is the
+    reference the hull is measured from. Each region is found by comparisons of whole arrays."""
+    forms = [_as_form(f) for f in forms]
+    nan_forms = [_as_form(f) for f in nan_forms]
+    shape = X.array.shape
+    n = math.prod(shape)
+    count = len(forms)
+    nan_bit, every = 1 << count, 255
+    all_ones = _ones(n)
+
+    def chosen(arguments: tuple) -> bytes:
+        # per element a code: bit j where x may lie in region j, nan_bit where it may be NaN, 255 where nothing bounds it
+        low, high, _, usable, flags = _ends_of(X, arguments, infinities=True)
+        has = _not_nan(low)
+        plus, minus, nans = (int.from_bytes(flags.translate(t), "little") for t in (_PLUS_FLAG, _MINUS_FLAG, _NAN_FLAG))
+        codes = 0
+        for reading in (cuts,) + tuple(readings):
+            low_passed, high_passed = [_passed(low, c) for c in reading], [_passed(high, c) for c in reading]
+            for j in range(count):
+                m = has
+                if j < count - 1:
+                    m &= ~low_passed[j]
+                if j > 0:
+                    m &= high_passed[j - 1]
+                m |= (plus if j == count - 1 else 0) | (minus if j == 0 else 0)
+                codes |= m * (1 << j)
+        if arguments[2]:
+            # with flush a value below the read threshold may be read as a zero of its sign, which the branch then compares
+            fmt = X.array.dtype
+            threshold = 2.0 ** max(fmt.emin, compute_format(arguments[0], fmt).emin)
+            small = has & ((_gt(low, 0.0) & ~_ge(low, threshold)) | (~_ge(high, 0.0) & _gt(high, -threshold)))
+            for reading in (cuts,) + tuple(readings):
+                codes |= small * (1 << _region_of(0.0, reading))
+        codes |= (nans | (all_ones & ~has & ~(plus | minus))) * nan_bit
+        codes |= (all_ones & ~int.from_bytes(usable, "little")) * every
+        return codes.to_bytes(n, "little")
+
+    def bounds(compute, ulps, flush, standard, workers=None) -> Bounds:
+        arguments = (compute, ulps, flush, standard, workers)
+        if not n:
+            # no elements: no region to choose
+            return forms[0]._bounds_of(*arguments)
+        codes = chosen(arguments)
+        cache = {}
+
+        def of(k: int, nan: bool = False) -> Bounds:
+            key = ("nan", k) if nan else k
+            if key not in cache:
+                cache[key] = (nan_forms if nan else forms)[k]._bounds_of(*arguments)
+            return cache[key]
+
+        combos = {}
+        for code in sorted(set(codes)):
+            regions = range(count) if code == every else [k for k in range(count) if code >> k & 1]
+            parts = [of(k) for k in regions] + ([of(k, True) for k in range(len(nan_forms))] if code == every or code & nan_bit else [])
+            combos[code] = parts[0] if len(parts) == 1 else _widest(center, parts, workers)
+        return _by_code(codes, combos)
+
+    def normal(compute, flush, workers=None) -> Array:
+        values = X.normal(compute, flush, workers)
+        number = all_ones & _not_nan(values)
+        passed = [_passed(values, c) for c in cuts]
+        found = None
+        for j, form in enumerate(forms + nan_forms[:1]):
+            if j == count:
+                m = all_ones & ~number
+            else:
+                m = number & (~passed[j] if j < count - 1 else all_ones) & (passed[j - 1] if j > 0 else all_ones)
+            if not m and not (j == count and found is None):
+                continue
+            a = form.normal(compute, flush_to_zero=flush, workers=workers)
+            a = a if a.byteorder == "little" else take_elements(a, range(a.size), a.shape)
+            found = a if found is None else _picked(m.to_bytes(n, "little"), found, a)
+        return found
+
+    return _Form(bounds, normal)
+
+
+def _zero_selected(q, chain, center: Array, out: Format) -> _Form:
+    """PyTorch's ``where(q == 0, 0, chain)``: +0 exactly where the step q is 0 (a Result, or an earlier result holding its
+    finite range), the chain elsewhere; where q's
+    bounds hold 0 and another value, the hull of both (proofs/sinc.md, The backward); the normal answer by q's normal
+    value."""
+    shape = center.shape
+    n = math.prod(shape)
+    zero = _zeros(shape, out)
+    chain = _as_form(chain)
+
+    def bounds(compute, ulps, flush, standard, workers=None) -> Bounds:
+        arguments = (compute, ulps, flush, standard, workers)
+        b = q._bounds_of(*arguments) if isinstance(q, Result) else q.bounds(*arguments)
+        clean = int.from_bytes(bytes(b.flags.buffer).translate(_CLEAN), "little")
+        # q >= 0 wherever it is a number: zero possible where its finite range starts at 0, only zero where it ends there too
+        possible = _not_nan(b.low) & ~_gt(b.low, 0.0)
+        only = possible & ~_gt(b.high, 0.0) & clean
+        codes = (possible + only).to_bytes(n, "little").translate(bytes([0, 2, 1] + [0] * 253))
+        z, c = zero._bounds_of(*arguments), chain._bounds_of(*arguments)
+        return _stitch(codes, z, c, _widest(center, [z, c], workers))
+
+    def normal(compute, flush, workers=None) -> Array:
+        qn = q.normal(compute, flush_to_zero=flush, workers=workers) if isinstance(q, Result) else q.normal(compute, flush, workers)
+        at_zero = (_not_nan(qn) & ~_gt(qn, 0.0)).to_bytes(n, "little")
+        a = chain.normal(compute, flush_to_zero=flush, workers=workers)
+        return _picked(at_zero, a, Array.zeros(a.dtype, a.shape, byteorder=a.byteorder))
+
+    return _Form(bounds, normal)
+
+
+_SIXTH_F32 = 11184811 * 2.0 ** -26  # f(1 / 6), the float32 nearest 1 / 6 (hard_sigmoid.md, The constant)
+
+
+def _log_sigmoid_formula(X: Operand, G: Operand | None, fmt: Format, wide: Format, last: dict, stored: bool) -> _Form:
+    """PyTorch's log_sigmoid (Activation.cpp): forward fl(min(x, 0) - log1p(exp(-|x|))); backward b = exp(-|x|) (stored in the
+    tensor's format with ``stored``), q = fl(b / fl(1 + b)), fl(g fl(1 - q)) for x < 0 and fl(g q) otherwise; in D_C, exp and
+    log1p within c ulps in its range."""
+    workers = last["workers"]
+    step = dict(dtype=wide, workers=workers)
+    plain = _plain(last)
+
+    def library(op: str, A, out: Format):
+        # a library step on its input's range (``_ranged``)
+        return _ranged(A, lambda t: _forward(op, t, out, Rounding.NEAREST_EVEN, None, workers, None, None, last.get("ulps")))
+
+    if G is None:
+        b = library("exp", _magnitude(X, negate=True), wide)
+        L = library("log1p", b, wide)
+        return _as_form(_at_ends((_clamped(X, None, 0.0), L), lambda c, l: subtract(c, l, **plain)))
+
+    def q_of(Xr):
+        # q = b / (1 + b) on the part Xr of x's range, each step at its inputs' ends
+        b = library("exp", _magnitude(Xr, negate=True), fmt if stored else wide)
+        S = _at_ends((b,), lambda t: add(t, 1.0, **step))
+        return _at_ends((b, S), lambda t, u: _quotient("divide", t, u, **step))
+
+    q_below, q_rest = q_of(_clamped(X, None, 0.0)), q_of(_clamped(X, 0.0, None))
+    below = _at_ends((G, _at_ends((q_below,), lambda t: subtract(1.0, t, **step))), lambda g, v: multiply(g, v, **plain))
+    rest = _at_ends((G, q_rest), lambda g, v: multiply(g, v, **plain))
+    return _regions(X, [(0.0, False)], [below, rest], [below], last["center"])
+
+
+def _plain(last: dict) -> dict:
+    """The options of a method's last step, without the method's own keys."""
+    return {k: v for k, v in last.items() if k in ("dtype", "rounding", "overflow", "workers")}
+
+
+def _softsign_formula(X: Operand, G: Operand | None, fmt: Format, wide: Format, last: dict) -> _Form:
+    """PyTorch's composite x / (|x| + 1), each tensor operation's output in the tensor's format; its backward
+    fl(fl(g / D) + sgn(x) fl(-g fl(fl(x / D) / D)))."""
+    workers = last["workers"]
+    step = dict(dtype=fmt, workers=workers)
+    plain = _plain(last)
+
+    def divided(A, B, options):
+        return _at_ends((A, B), lambda a, d: _quotient("divide", a, d, **options))
+
+    def times(A, B, options):
+        return _at_ends((A, B), lambda a, c: multiply(a, c, **options))
+
+    # each step at its inputs' ends (``_at_ends``); D is at least 1
+    D = _at_ends((_magnitude(X),), lambda m: add(m, 1.0, **step))
+    if G is None:
+        return _as_form(divided(X, D, plain))
+    from .divide import _negated
+
+    first = divided(G, D, step)
+    inner = times(_negated(G), divided(divided(X, D, step), D, step), step)
+    return _as_form(_at_ends((first, times(inner, _signum(X), step)), lambda a, c: add(a, c, **plain)))
+
+
+def _hard_formula(op: str, X: Operand, G: Operand | None, fmt: Format, wide: Format, last: dict, sixth: bool) -> _Form:
+    """hard_sigmoid's and hard_swish's kernels: t = clamp(fl(x + 3), 0, 6); forward fl(t / 6) or fl(t k) (hard_sigmoid),
+    fl(fl(x t) / 6) or fl(fl(x t) k) (hard_swish), k = f(1 / 6), in D_C; backward hard_sigmoid's fl(g k) inside (-3, 3)
+    with ``sixth`` (else fl(g / 6), the default's), hard_swish's fl(g fl(fl(x / 3) + 1/2)) inside, g from 3 up, +0 from
+    -3 down, NaN and g at a NaN x."""
+    workers = last["workers"]
+    step = dict(dtype=wide, workers=workers)
+    plain = _plain(last)
+    shape = X.array.shape
+    out = plain["dtype"]
+
+    region = [(-3.0, True), (3.0, False)]  # x <= -3, -3 < x < 3, x >= 3
+
+    def last_step(top):
+        return multiply(top, _SIXTH_F32, **plain) if sixth else _quotient("divide", top, 6.0, **plain)
+
+    if G is None:
+        # each step at its inputs' ends (``_at_ends``); t is at least 0
+        t = _clamped(_holding(_at_ends((X,), lambda x: add(x, 3.0, **step))), 0.0, 6.0)
+        if op == "hard_sigmoid":
+            return _as_form(_at_ends((t,), last_step))
+
+        def product_level(operands, center, shape) -> tuple:
+            # an infinite product (x > 0 and t = 6): +inf, and +inf / 6 is +inf
+            return (lambda P: [_at_ends((P,), last_step)]), (lambda infinities, signs: [last_step(operand(infinities))])
+
+        return _overflowed(_at_ends((X, t), lambda x, u: multiply(x, u, **step)), last["center"], product_level, (X,))[0]
+    if op == "hard_sigmoid":
+        inside = multiply(G, _SIXTH_F32, **plain) if sixth else _quotient("divide", G, 6.0, **plain)
+        return _regions(X, region, [_zeros(shape, out), inside, _zeros(shape, out)], [_zeros(shape, out)], last["center"])
+    # inside on x's part of (-3, 3) (``_regions``' forms each on its own region)
+    factor = _at_ends((_clamped(X, -3.0, 3.0),), lambda x: add(_quotient("divide", x, 3.0, **step), 0.5, **step))
+    inside = _at_ends((G, factor), lambda g, v: multiply(g, v, **plain))
+    passed = multiply(G, 1.0, **plain)
+    return _regions(X, region, [_zeros(shape, out), inside, passed], [inside, passed], last["center"])
+
+
+def _tanhshrink_formula(X: Operand, G: Operand | None, fmt: Format, wide: Format, last: dict) -> _Form:
+    """PyTorch's composite x - tanh(x), its tanh stored in the tensor's format; the backward g + B with B = tanh's backward
+    at -g on the stored T, fl(-g <-T T + 1>), stored in the tensor's format (one kernel: the CPU's and MPS's)."""
+    from .divide import _negated
+    from .functions import _tanh_formula
+
+    workers = last["workers"]
+    if G is None:
+        T = _forward("tanh", X, fmt, Rounding.NEAREST_EVEN, None, workers, None, None, last.get("ulps"))
+        return _as_form(subtract(X, T, **_plain(last)))
+    B = _tanh_formula(_negated(G), X, fmt, wide, dict(dtype=fmt, rounding=Rounding.NEAREST_EVEN, overflow=None, workers=workers))
+    return _as_form(add(G, B, **_plain(last)))
+
+
+def _mish_formula(X: Operand, G: Operand | None, fmt: Format, wide: Format, last: dict) -> _Form:
+    """PyTorch's mish kernel in D_C: forward fl(x tanh(log1p(exp(x)))); backward s = fl(1 / fl(1 + exp(fl(-x)))),
+    t = tanh(log1p(exp(x))), fl(g <fl(x s) <-t t + 1> + t>), each <a b + c> gemm's one-term product, fused or rounded first;
+    each library function within c ulps in D_C's range."""
+    workers = last["workers"]
+    ulps = last.get("ulps")
+    step = dict(dtype=wide, workers=workers)
+    plain = _plain(last)
+
+    def library(op: str, A):
+        return _forward(op, A, wide, Rounding.NEAREST_EVEN, None, workers, None, None, ulps)
+
+    def ranged(op: str, A):
+        # a library step on its input's range (``_ranged``)
+        return _ranged(A, lambda t: library(op, t))
+
+    def times(A, B, options):
+        return _at_ends((A, B), lambda a, c: multiply(a, c, **options))
+
+    center = last["center"]
+    if G is None:
+
+        def exp_level(operands, center, shape) -> tuple:
+            (X,) = operands
+            # exp(x) = +inf: log1p(+inf) = +inf, tanh(+inf) = 1, and the product is x
+            return (lambda E: [times(X, ranged("tanh", ranged("log1p", E)), plain)]), (lambda infinities, signs: [multiply(X, 1.0, **plain)])
+
+        return _overflowed(library("exp", X), center, exp_level, (X,))[0]
+    from .divide import _negated
+
+    def t_level(operands, center, shape) -> tuple:
+        X, G, s = operands
+        size = math.prod(shape)
+        ones = _filled(1.0, wide, shape)
+
+        def from_t(t, factor=None) -> list:
+            if factor is None:
+                # <-t t + 1>: t in both slots, a function of t alone, falling as |t| grows, 1 at 0
+                factor = _at_ends((t,), lambda u: operand(gemm(_cells(u, size, shape), _cells(u, size, shape), _cells(ones, size, shape), alpha=-1.0,
+                                                               dtype=wide, workers=workers)).take(range(size), shape),
+                                  zero=True, peak=1.0, fast=_exact_fma(wide, lambda corner: (corner[0], corner[0], _held(1.0, wide)), negate=True))
+            # <x s factor + t> at the corners of its three inputs' ranges, a product's sum monotone in each
+            fused = _at_ends((times(X, s, step), factor, t), lambda a, b, c: _fma(a, b, c, size, shape, wide, workers))
+            return [times(G, fused, plain)]
+
+        # exp(x) = +inf: t = 1 and <-t t + 1> = 0
+        return (lambda E: from_t(ranged("tanh", ranged("log1p", E)))), (lambda infinities, signs: from_t(operand(ones), operand(_filled(0.0, wide, shape))))
+
+    def s_level(operands, center, shape) -> tuple:
+        X, G = operands
+
+        def from_s(s) -> list:
+            return _overflowed(library("exp", X), center, t_level, (X, G, s))
+
+        # exp(-x) = +inf: s = 1 / inf = +0
+        return (lambda E: from_s(_holding(_at_ends((_at_ends((E,), lambda e: add(e, 1.0, **step)),), lambda d: _quotient("divide", 1.0, d, **step))))), (
+            lambda infinities, signs: from_s(operand(_filled(0.0, wide, shape))))
+
+    return _overflowed(library("exp", _negated(X)), center, s_level, (X, G))[0]
+
+
+def _constant(value: float, shape: tuple, out: Format) -> _Form:
+    """A value every implementation gives exactly (sinc's 1 at 0)."""
+    one = _filled(value, out, shape)
+    found = Bounds(Array.zeros(float64, shape), one, one, Array.zeros(uint8, shape))
+    return _Form(lambda compute, ulps, flush, standard, workers=None: found, lambda compute, flush, workers=None: one)
+
+
+def _pole_quotient(A, B, options: dict) -> Result:
+    """fl(a / b) at the corners of a's and b's ranges (``_at_ends``) where b's range keeps one side of 0; where it
+    holds 0, division is not monotone across the pole, and the quotient's own bounds hold there."""
+    corners = _at_ends((A, B), lambda a, d: _quotient("divide", a, d, **options))
+    own = _quotient("divide", A, B, **options)
+
+    def bounds(compute, ulps, flush, standard, workers=None) -> Bounds:
+        arguments = (compute, ulps, flush, standard, workers)
+        b = corners._bounds_of(*arguments)
+        d0, d1, _ = _ends_of(B, arguments)
+        # 1 where b's range reaches 0: its low end at most 0 and its high end at least 0
+        holds = (_not_nan(d0) & ~_gt(d0, 0.0) & ~_gt(_negated_array(d1), 0.0)).to_bytes(d0.size, "little")
+        return b if not holds.count(1) else _stitch(holds, own._bounds_of(*arguments), b, b)
+
+    return corners._with_bounds(bounds)
+
+
+def _sinc_formula(X: Operand, G: Operand | None, fmt: Format, wide: Format, last: dict) -> _Form:
+    """PyTorch's sinc: forward 1 at 0, else fl(sin(p) / p) with p = fl(x c(pi)), one kernel in D_C (float32 for the 16-bit
+    formats, rounded once); backward ``sinc_backward``'s tensor operations, each output in the tensor's format:
+    p = fl(x c(pi)), q = fl(fl(x x) c(pi)), fl(g fl(fl(fl(p cos(p)) - sin(p)) / q)), and +0 exactly where q is 0 (``_zero_selected``).
+    Each side of 0 has its forms on x's part there, clamped to the format's value next to 0 so that p keeps its sign,
+    each step at its inputs' ends (``_at_ends``, ``_ranged``, ``_pole_quotient``)."""
+    workers = last["workers"]
+    ulps = last.get("ulps")
+    plain = _plain(last)
+    shape = X.array.shape
+    out = plain["dtype"]
+    center = last["center"]
+    pi = float(asarray([math.pi], wide).tolist()[0])  # c(pi): the double nearest pi rounded to D_C, as the kernel's literal
+    tiny = math.ldexp(1.0, fmt.emin - fmt.precision + 1)  # the format's smallest subnormal
+    sides = (_clamped(X, None, -tiny), _clamped(X, tiny, None))
+    cuts = [(0.0, False), (0.0, True)]  # x < 0, x = 0, x > 0
+
+    def library(op: str, A, dtype: Format):
+        return _ranged(A, lambda t: _forward(op, t, dtype, Rounding.NEAREST_EVEN, None, workers, None, None, ulps))
+
+    def scaled(A, c, options):
+        return _at_ends((A,), lambda a: multiply(a, c, **options))
+
+    def times(A, B, options):
+        return _at_ends((A, B), lambda a, c: multiply(a, c, **options))
+
+    nan_of = lambda shape: operand(_filled(math.nan, wide, shape))  # noqa: E731
+    if G is None:
+
+        def p_level(operands, center, shape) -> tuple:
+            # sin of an infinity is NaN, and NaN / inf is NaN
+            return (lambda p: [_pole_quotient(library("sin", p, wide), p, plain)]), (lambda infinities, signs: [multiply(nan_of(shape), 1.0, **plain)])
+
+        below, above = (_overflowed(scaled(S, pi, dict(dtype=wide, workers=workers)), center, p_level, (X,))[0] for S in sides)
+        return _regions(X, cuts, [below, _constant(1.0, shape, out), above], [below], center)
+    step = dict(dtype=fmt, workers=workers)
+
+    def numerator(p):
+        return _at_ends((times(p, library("cos", p, fmt), step), library("sin", p, fmt)), lambda a, b: subtract(a, b, **step))
+
+    def side(S) -> _Form:
+        def p_level(operands, center, shape) -> tuple:
+            # q = +inf beside p: a finite numerator over it is a zero; an infinite p makes cos and sin NaN
+            X, G = operands
+            infinite = operand(_filled(math.inf, fmt, shape))
+            return ((lambda p: [times(G, _at_ends((numerator(p),), lambda n: _quotient("divide", n, infinite, **step)), plain)]),
+                    (lambda infinities, signs: [multiply(G, operand(_filled(math.nan, fmt, shape)), **plain)]))
+
+        def q_level(operands, center, shape) -> tuple:
+            X, G = operands
+            p = scaled(X, pi, step)
+
+            def from_q(q) -> list:
+                return [_zero_selected(q, times(G, _pole_quotient(numerator(p), q, step), plain), center, out)]
+
+            # q (or x x before it) is +inf: p may be finite or itself infinite
+            return from_q, lambda infinities, signs: _overflowed(p, center, p_level, operands)
+
+        def square_level(operands, center, shape) -> tuple:
+            X, G = operands
+            return ((lambda square: _overflowed(scaled(square, pi, step), center, q_level, operands)),
+                    (lambda infinities, signs: _overflowed(scaled(X, pi, step), center, p_level, operands)))
+
+        return _overflowed(_at_ends((S,), lambda x: multiply(x, x, **step), zero=True), center, square_level, (S, G))[0]
+
+    below, above = side(sides[0]), side(sides[1])
+    return _regions(X, cuts, [below, _zeros(shape, out), above], [below], center)
+
+
+def _route(parameters, fmt: Format, wide: Format) -> list:
+    """The formats a scalar parameter is rounded to in turn: the compute format by default; "format" the tensor's format
+    (an integer tensor's output format); a sequence of formats, "format" among them."""
+    if parameters is None:
+        return [wide]
+    steps = [parameters] if isinstance(parameters, (str, Format)) else list(parameters)
+    return [fmt if step == "format" else get_format(step) for step in steps]
+
+
+def _rounded_parameter(value, route: list) -> float:
+    """A parameter rounded to nearest even through each format of ``route`` in turn (IEEE's overflow), as a float."""
+    v = float(value)
+    for F in route:
+        v = float(asarray([v], F).tolist()[0])
+    return v
+
+
+def _product_in(a: float, b: float, fmt: Format) -> float:
+    """fl(a b) in fmt, to nearest even."""
+    return float(multiply(asarray([a], fmt), b, dtype=fmt).rounded.tolist()[0])
+
+
+def _infinite_values(infinities: Array, at_plus: float, at_minus: float) -> Array:
+    """Per element, ``at_plus`` where ``infinities`` holds +inf and ``at_minus`` where it holds -inf (``_overflowed``'s
+    infinite branch: a library function's value at an infinite argument)."""
+    fmt, shape = infinities.dtype, infinities.shape
+    plus = _sign_mask(infinities, 0.0)
+    return _picked(plus, _filled(at_minus, fmt, shape), _filled(at_plus, fmt, shape))
+
+
+def _library_past(z, library, at_plus: float, at_minus: float, then, center: Array, operands: tuple) -> list:
+    """The forms then(operands, E, center) of a chain through E = library(z), taken past an overflow of z and of E by IEEE
+    rules (``foundations.md``, A chain past an infinite intermediate): an infinite z gives E = ``at_plus`` or ``at_minus``,
+    an infinite E itself (``_overflowed``)."""
+
+    def library_level(operands, center, shape) -> tuple:
+        return (lambda E: then(operands, E, center)), (lambda infinities, signs: then(operands, operand(infinities), center))
+
+    def argument_level(operands, center, shape) -> tuple:
+        return ((lambda t: _overflowed(library(t), center, library_level, operands)),
+                (lambda infinities, signs: then(operands, operand(_infinite_values(infinities, at_plus, at_minus)), center)))
+
+    return _overflowed(z, center, argument_level, operands)
+
+
+def _products_past(P, factors: list, center: Array, step: dict, plain: dict) -> list:
+    """The forms of fl(... fl(fl(P f_1) f_2) ... f_k), each product but the last rounded with the options ``step`` and the
+    last with ``plain``, each factor a constant (a float) or an operand of P's shape, taken past an overflow of each
+    intermediate product by IEEE rules (``foundations.md``, A chain past an infinite intermediate): an infinite product
+    times the next factor is an infinity of the product's sign, NaN where that factor is 0 (``_overflowed``)."""
+    def times(A, f, options):
+        # one product at its inputs' ends (``_at_ends``)
+        if isinstance(f, float):
+            return _at_ends((A,), lambda a: multiply(a, f, **options))
+        return _at_ends((A, f), lambda a, c: multiply(a, c, **options))
+
+    if len(factors) == 1:
+        return [times(P, factors[0], plain)]
+    operands = (operand(center),) + tuple(f for f in factors if not isinstance(f, float))
+
+    def level(taken, center, shape) -> tuple:
+        rest = iter(taken[1:])
+        found = [f if isinstance(f, float) else next(rest) for f in factors[1:]]
+
+        def then(Q) -> list:
+            return _products_past(Q, found, center, step, plain)
+
+        return then, (lambda infinities, signs: then(operand(infinities)))
+
+    return _overflowed(times(P, factors[0], step), center, level, operands)
+
+
+def _elu_formula(X: Operand, G: Operand | None, fmt: Format, wide: Format, last: dict, method: str, parameters) -> _Form:
+    """elu's kernels with each parameter rounded first (c(s): to the compute format, or by ``parameters``' route): ``formula``
+    (the CPUs' and CUDA's) forward fl(x c(scale)) for x > 0, else fl(expm1(fl(x c(input_scale))) N) with
+    N = fl(c(alpha) c(scale)); backward fl(fl(fl(g c(input_scale)) N) exp(fl(x c(input_scale)))) for x <= 0, else
+    fl(g c(scale)), NaN and fl(g c(scale)) at a NaN x. ``exp_minus_one`` (Metal's) forward fl(c(scale) x) for x >= 0, else
+    fl(c(scale) fl(c(alpha) fl(exp(z) - 1))); backward fl(g fl(fl(fl(c(input_scale) c(alpha)) c(scale)) exp(z))) for
+    x <= 0, else fl(g c(scale)), only fl(g c(scale)) at a NaN x. Every intermediate product is taken past its overflow by
+    IEEE rules (``_products_past``). Each branch's forms are built on x's part of its region, each step at its inputs'
+    ends."""
+    alpha, scale, input_scale = last["parameters"]
+    route = _route(parameters, fmt, wide)
+    ca, cs, ci = (_rounded_parameter(v, route) for v in (alpha, scale, input_scale))
+    workers = last["workers"]
+    step = dict(dtype=wide, workers=workers)
+    plain = _plain(last)
+    ulps = last.get("ulps")
+    center = last["center"]
+    # each region's forms on x's part of it (``_regions``), each step at its inputs' ends (``_at_ends``, ``_ranged``)
+    lower, upper = _clamped(X, None, 0.0), _clamped(X, 0.0, None)
+
+    def past(op: str, at_plus: float, at_minus: float, then, operands: tuple) -> _Form:
+        # then(operands, E, center) through E = op(z), z = x c(input_scale) on x's part at or below 0, past an overflow
+        # of z and of E
+        def library(t):
+            return _ranged(t, lambda v: _forward(op, v, wide, Rounding.NEAREST_EVEN, None, workers, None, None, ulps))
+
+        z = _at_ends((lower,), lambda x: multiply(x, ci, **step))
+        return _library_past(z, library, at_plus, at_minus, then, center, operands)[0]
+
+    def scaled(A, c, options):
+        return _at_ends((A,), lambda a: multiply(a, c, **options))
+
+    at_or_below = [(0.0, True)]  # x <= 0, x > 0
+
+    if method == "formula":
+        N = _product_in(ca, cs, wide)
+        if G is None:
+            # expm1(+-inf) is +inf or -1, and an infinite expm1 an infinity times N (NaN where N is 0)
+            below = past("expm1", math.inf, -1.0, lambda operands, E, center: [scaled(E, N, plain)], (X,))
+            above = scaled(upper, cs, plain)
+            # x = +-0 on either line: the CPU kernel takes x c(scale), CUDA's expm1(z) N (NaN where N is not finite)
+            return _regions(X, at_or_below, [below, above], [below], center, readings=([(0.0, False)],))
+        # exp(+-inf) is +inf or +0
+        below = past("exp", math.inf, 0.0, lambda operands, E, center: _products_past(operands[1], [ci, N, _holding(E)], center, step, plain), (X, G))
+        above = multiply(G, cs, **plain)
+        return _regions(X, at_or_below, [below, above], [below, above], center)
+    if G is None:
+        # exp(-inf) = +0 gives d = -1, and an infinite exp an infinity times c(alpha) and c(scale)
+        below = past("exp", math.inf, 0.0, lambda operands, E, center: _products_past(_at_ends((E,), lambda e: subtract(e, 1.0, **step)), [ca, cs], center,
+                                                                                  step, plain), (X,))
+        above = scaled(upper, cs, plain)
+        return _regions(X, [(0.0, False)], [below, above], [below], center)
+    coefficient = _product_in(_product_in(ci, ca, wide), cs, wide)
+    below = past("exp", math.inf, 0.0, lambda operands, E, center: _products_past(E, [coefficient, operands[1]], center, step, plain), (X, G))
+    above = multiply(G, cs, **plain)
+    return _regions(X, at_or_below, [below, above], [above], center)
+
+
+def _directed(q: Fraction, fmt: Format, up: bool) -> float:
+    """q rounded up (or down) to fmt, a value of it, as a float (the formats a cut compares in)."""
+    return asarray([q], fmt, rounding=Rounding.TOWARD_POSITIVE if up else Rounding.TOWARD_NEGATIVE).tolist()[0]
+
+
+def _logit_cuts(lo: Fraction, hi: Fraction, fmt: Format) -> list:
+    """The cuts of logit's mask lo <= x <= hi on an x of ``fmt``: x is at least lo where it is at least lo rounded up to
+    fmt, and above hi where it is above hi rounded down (``_regions``)."""
+    return [(_directed(lo, fmt, True), False), (_directed(hi, fmt, False), True)]
+
+
+def _nan_form(shape: tuple, plain: dict) -> Result:
+    """NaN everywhere, rounded to the output as a NaN is."""
+    return multiply(operand(_filled(math.nan, plain["dtype"], shape)), 1.0, **plain)
+
+
+def _logit_quotient(Xc: Operand, G: Operand, wide: Format, plain: dict) -> _Form:
+    """fl(g / fl(x fl(1 - x))) for an x of [0, 1] (proofs/logit.md, The backward): w = fl(1 - x) at x's two ends, m = fl(x w)
+    at two corners per end (x and w taken as independent, both at least 0), and the quotient at the corners of g's and
+    m's ranges (``_at_ends``); each step in ``wide`` but the last. Where g's range holds 0 inside and m's reaches 0, the
+    quotient 0 / 0 makes NaN possible, which no corner gives."""
+    workers = plain["workers"]
+    w = _at_ends((Xc,), lambda x: subtract(1.0, x, dtype=wide, workers=workers))
+    m = _at_ends((Xc, w), lambda x, v: multiply(x, v, dtype=wide, workers=workers), product=True, fast=_exact_products(wide))
+    q = _at_ends((G, m), lambda g, d: _quotient("divide", g, d, **plain))
+    if not G.uncertain:
+        return _as_form(q)
+
+    def bounds(compute, ulps, flush, standard, workers=None) -> Bounds:
+        arguments = (compute, ulps, flush, standard, workers)
+        found = q._bounds_of(*arguments)
+        (g0, g1, _), (m0, _, _) = _ends_of(G, arguments), _ends_of(m, arguments)
+        n = found.low.size
+        # 1 where g's range holds 0 inside (low below it, high above it) and m's starts at 0
+        both = _gt(g1, 0.0) & _gt(_negated_array(g0), 0.0) & _not_nan(m0) & ~_gt(m0, 0.0)
+        if not both:
+            return found
+        flags = (int.from_bytes(bytes(found.flags.buffer), "little") | both * _native.FLAG_NAN).to_bytes(n, "little")
+        return Bounds(found.tolerance, found.low, found.high, Array(uint8, found.low.shape, flags))
+
+    return _Form(bounds, lambda compute, flush, workers=None: q.normal(compute, flush_to_zero=flush, workers=workers))
+
+
+def _logit_gradient(X: Operand, G: Operand, fmt: Format, wide: Format, plain: dict, center: Array, eps, readings) -> _Form:
+    """logit's default backward (proofs/logit.md, The backward, The default model): the chain fl(g / fl(x fl(1 - x))) in
+    ``wide`` with the divisor +0 at a zero x of either sign, where the mask passes x; without ``eps`` the mask is
+    0 <= x <= 1 and NaN outside it; with it the mask compares x with ``readings``, eps and 1 - eps as the default reads
+    them, +0 outside, and where eps and 1 - eps as given place x on the other side, the hull of both sides. A NaN x gives
+    NaN."""
+    shape = X.array.shape
+    nan = _nan_form(shape, plain)
+    if eps is None:
+        cuts, others, outside = [(0.0, False), (1.0, True)], (), nan
+    else:
+        cuts, outside = _logit_cuts(*readings, fmt), _zeros(shape, plain["dtype"])
+        others = (_logit_cuts(eps, 1 - eps, fmt),)
+    # the chain's x: x itself wherever some reading's mask passes it, its zero +0
+    low, high = min(c[0][0] for c in (cuts,) + others), max(c[1][0] for c in (cuts,) + others)
+    Xc = _magnitude(_clamped(X, low, high))
+    return _regions(X, cuts, [outside, _logit_quotient(Xc, G, wide, plain), outside], [nan], center, readings=others)
+
+
+def _holds(a: Format, b: Format) -> bool:
+    """Whether every value of b is a value of a."""
+    return a.precision >= b.precision and a.emin <= b.emin and a.max_finite.to_fraction() >= b.max_finite.to_fraction()
+
+
+def _negative_zeros(X: Operand, arguments: tuple) -> bytes:
+    """Per element 1 where x may be -0: an exact -0, a range that reaches 0, or with flush a value below 0 that the read
+    threshold reads as -0."""
+    low, high, _, usable, _ = _ends_of(X, arguments, infinities=True)
+    n = low.size
+    none = ~int.from_bytes(usable, "little") & _ones(n)
+    if low is high:
+        sign = _coded(_image_code("COPYSIGN"), _filled(1.0, low.dtype, low.shape), low)
+        found = _not_nan(low) & ~_gt(low, 0.0) & ~_gt(_negated_array(low), 0.0) & _gt(_negated_array(sign), 0.0)
+    else:
+        found = _not_nan(low) & ~_gt(low, 0.0) & ~_gt(_negated_array(high), 0.0)
+    if arguments[2]:
+        fmt = X.array.dtype
+        threshold = 2.0 ** max(fmt.emin, compute_format(arguments[0], fmt).emin)
+        found |= _gt(_negated_array(low), 0.0) & _gt(high, -threshold)
+    return (found | none).to_bytes(n, "little")
+
+
+def _image_code(name: str) -> int:
+    from . import _image
+
+    return getattr(_image, name)
+
+
+def _logit_kernel(X: Operand, G: Operand | None, fmt: Format, C: Format, last: dict, eps, parameters) -> _Form:
+    """PyTorch's logit kernels in the compute format C (proofs/logit.md, ``formula``): lo = eps rounded to C (or by
+    ``parameters``' route), hi = fl(1 - lo) in C (the forward under ``parameters``: in the tensor's format). Forward
+    z' = x clamped to [lo, hi], d = fl(1 - z'), q = fl(z' / d), y = log(q) within c ulps in C's range, past q's overflow by
+    IEEE rules (log(+inf) = +inf); backward +0 where x < lo or x > hi (NaN and +0 at a NaN x), else
+    fl(g / fl(x fl(1 - x))), and without eps NaN outside [0, 1]; at x = -0 (no eps, or lo = 0) either infinity, the path
+    that tests x == 0 and the one that divides by -0."""
+    workers = last["workers"]
+    plain = _plain(last)
+    shape = X.array.shape
+    center = last["center"]
+    step = dict(dtype=C, workers=workers)
+    lo = hi = None
+    formats = [fmt, C]
+    if eps is not None:
+        lo = eps
+        formats += _route(parameters, fmt, C)
+        for F in _route(parameters, fmt, C):
+            lo = asarray([lo], F).value((0,)).to_fraction()
+        hi = asarray([1 - lo], fmt if parameters is not None and G is None else C).value((0,)).to_fraction()
+    if G is not None:
+        nan = _nan_form(shape, plain)
+        zero = _zeros(shape, plain["dtype"])
+        cuts = [(0.0, False), (1.0, True)] if eps is None else _logit_cuts(lo, hi, fmt)
+        Xc = _magnitude(_clamped(X, cuts[0][0], cuts[1][0]))
+        main = _logit_quotient(Xc, G, C, plain)
+        outside = nan if eps is None else zero
+        found = _regions(X, cuts, [outside, main, outside], [nan] if eps is None else [zero, nan], center)
+        if eps is not None and lo != 0:
+            return found
+        # at x = -0 the path that divides gives g / (-0), the infinity opposite to g's: g times -inf
+        opposite = _as_form(multiply(G, -math.inf, **plain))
+
+        def bounds(compute, ulps, flush, standard, workers=None) -> Bounds:
+            arguments = (compute, ulps, flush, standard, workers)
+            b = found._bounds_of(*arguments)
+            zeros = _negative_zeros(X, arguments)
+            if not zeros.count(1):
+                return b
+            return _stitch(zeros, _widest(center, [b, opposite._bounds_of(*arguments)], workers), b, b)
+
+        return _Form(bounds, lambda compute, flush, workers=None: found.normal(compute, flush_to_zero=flush, workers=workers))
+    # the forward: z' in a format holding x's values and the bounds'
+    W = next((F for F in (C, fmt, float64) if all(_holds(F, f) for f in formats)), fmt)
+    Z = X if eps is None else _clamped(X.converted(W) if W != fmt else X, float(lo), float(hi))
+    d = _at_ends((Z,), lambda z: subtract(1.0, z, **step))
+    corners = _at_ends((Z, d), lambda z, v: _quotient("divide", z, v, **step))
+    own = _quotient("divide", Z, d, **step)
+
+    def quotient_bounds(compute, ulps, flush, standard, workers=None) -> Bounds:
+        # the corners' hull where d's range keeps one side of 0; the quotient's own bounds where it holds 0 inside
+        arguments = (compute, ulps, flush, standard, workers)
+        b = corners._bounds_of(*arguments)
+        d0, d1, _ = _ends_of(d, arguments)
+        crossing = (_gt(d1, 0.0) & _gt(_negated_array(d0), 0.0)).to_bytes(d0.size, "little")
+        return b if not crossing.count(1) else _stitch(crossing, own._bounds_of(*arguments), b, b)
+
+    q = corners._with_bounds(quotient_bounds)
+    out, rounding, overflow, ulps = plain["dtype"], plain["rounding"], plain["overflow"], last.get("ulps")
+
+    def log_of(Q):
+        found = _forward("log", Q, out, rounding, overflow, workers, None, None, ulps)
+        return found if not isinstance(Q, Result) else _ranged(Q, lambda t: _forward("log", t, out, rounding, overflow, workers, None, None, ulps))
+
+    def level(operands, center, shape) -> tuple:
+        # log(+inf) = +inf (log(-inf) is NaN)
+        return (lambda Q: [log_of(Q)]), (lambda infinities, signs: [multiply(operand(_infinite_values(infinities, math.inf, math.nan)), 1.0, **plain)])
+
+    return _overflowed(q, center, level, (X,))[0]
+
+
+def _logit_formula(X: Operand, G: Operand | None, fmt: Format, last: dict, eps, parameters) -> _Form:
+    """``_logit_kernel`` built for each query's compute format: the kernel reads eps in it (proofs/logit.md, ``formula``)."""
+    built = {}
+
+    def kernel(compute) -> _Form:
+        C = compute_format(compute, fmt)
+        if C.name not in built:
+            built[C.name] = _logit_kernel(X, G, fmt, C, last, eps, parameters)
+        return built[C.name]
+
+    def bounds(compute, ulps, flush, standard, workers=None) -> Bounds:
+        return kernel(compute)._bounds_of(compute, ulps, flush, standard, workers)
+
+    def normal(compute, flush, workers=None) -> Array:
+        return kernel(compute).normal(compute, flush_to_zero=flush, workers=workers)
+
+    return _Form(bounds, normal)
+
+
+_SEQUENCE_METHODS = {"log_sigmoid": ("formula",), "softsign": ("formula",), "hard_sigmoid": ("sixth",), "hard_swish": ("formula", "sixth"),
+                     "tanhshrink": ("formula",), "elu": ("formula", "exp_minus_one"), "mish": ("formula",),
+                     "sinc": ("formula",), "logit": ("formula",)}
+
+
+class SequenceAlgorithm(ElementwiseAlgorithm):
+    """A named algorithm of a sequence (log_sigmoid, softsign, hard_sigmoid, hard_swish, and the others of the 12-15 batch):
+    ``formula`` (PyTorch's forward and gradient as written, each step an operation of this library; in the 16-bit
+    formats a one-kernel formula runs in float32 and is rounded once, and a composite rounds each tensor operation's
+    output to the tensor's format), ``sixth="float32"`` (hard_sigmoid's and hard_swish's kernels with the float32
+    constant f(1 / 6): CUDA's forward, every device's hard_sigmoid backward), or log_sigmoid's ``stored="format"`` (the
+    CPUs' 16-bit backward, from the forward's exp(-|x|) rounded to the tensor's format). Each library function a method
+    calls is any value within c units in the last place of its exact value in the compute format, c the query's
+    ``ulps``. The reference is the operation's own; the bounds are the method's, measured from it and not widened to it.
+    No ``run()``."""
+
+    def __init__(self, op: str, method: str, ulps=None, **options) -> None:
+        self.op = op
+        self.method = method
+        self.ulps = check_ulps(ulps)
+        self.options = options
+        settings = "".join(f", {k}={v!r}" for k, v in options.items() if v is not None and k != method)
+        self.name = f"{op}_{method}"
+        self.description = f"{op} by PyTorch's {'kernel with f(1 / 6)' if method == 'sixth' else 'formulas'}{settings}"
+
+    def _parts(self, x, dtype, backward: bool):
+        X = _float_input(self.op, x, backward)
+        fmt = _base(X)
+        return X, fmt, default_compute(fmt), output_format(dtype, fmt)
+
+    def _form(self, X: Operand, G: Operand | None, fmt: Format, wide: Format, last: dict) -> _Form:
+        X = _kernel_input(X)
+        if self.op == "logit":
+            from .functions import _logit_eps
+
+            return _logit_formula(X, G, fmt, last, _logit_eps(last["parameters"][0]), self.options.get("parameters"))
+        if self.op == "log_sigmoid":
+            return _log_sigmoid_formula(X, G, fmt, wide, last, self.options.get("stored") == "format")
+        if self.op == "softsign":
+            return _softsign_formula(X, G, fmt, wide, last)
+        if self.op == "tanhshrink":
+            return _tanhshrink_formula(X, G, fmt, wide, last)
+        if self.op == "elu":
+            return _elu_formula(X, G, fmt, wide, last, self.method, self.options.get("parameters"))
+        if self.op == "mish":
+            return _mish_formula(X, G, fmt, wide, last)
+        if self.op == "sinc":
+            return _sinc_formula(X, G, fmt, wide, last)
+        return _hard_formula(self.op, X, G, fmt, wide, last, self.method == "sixth")
+
+    def _beta(self, parameters: tuple):
+        """The operation's parameters as its default takes them (_default's beta)."""
+        if self.op == "log_sigmoid":
+            return Fraction(-1)
+        if self.op == "elu":
+            return _elu_parameters(*parameters)
+        return None
+
+    def _reference(self, x, X: Operand, G: Operand | None, out: Format, rounding, overflow, workers, parameters: tuple) -> Result:
+        """The operation's own result (logit's from functions.py, the others' default model), the reference a method's
+        bounds are measured from."""
+        if self.op == "logit":
+            from .functions import _logit_backward, logit
+
+            if G is None:
+                return logit(x, parameters[0], dtype=out, rounding=rounding, overflow=overflow, workers=workers)
+            return _logit_backward(x, G, parameters[0], dtype=out, rounding=rounding, overflow=overflow, workers=workers)["grad_x"]
+        return _default(self.op, X, G, out, rounding, overflow, workers, self._beta(parameters))
+
+    def _forward(self, x, dtype, rounding, overflow, workers) -> Result:
+        x, parameters = x if isinstance(x, _WithParameters) else (x, _PARAMETER_DEFAULTS.get(self.op, ()))
+        X, fmt, wide, out = self._parts(x, dtype, False)
+        reference = self._reference(x, X, None, out, rounding, overflow, workers, parameters)
+        last = dict(dtype=out, rounding=rounding, overflow=overflow, workers=workers, ulps=self.ulps, center=reference._single(), parameters=parameters)
+        return _measured(reference, [self._form(X, None, fmt, wide, last)], workers)
+
+    def _backward(self, x, grad, dtype, rounding, overflow, workers) -> Result:
+        x, parameters = x if isinstance(x, _WithParameters) else (x, _PARAMETER_DEFAULTS.get(self.op, ()))
+        X, fmt, wide, out = self._parts(x, dtype, True)
+        G = grad_operand(self.op, grad, X.array.shape, fmt, operands=(X,))
+        reference = self._reference(x, X, G, out, rounding, overflow, workers, parameters)
+        last = dict(dtype=out, rounding=rounding, overflow=overflow, workers=workers, ulps=self.ulps, center=reference._single(), parameters=parameters)
+        found = _measured(reference, [self._form(X, G, fmt, wide, last)], workers)
+        return combined(f"{self.op}.backward", {"grad_x": found})["grad_x"]
+
+    def _check(self, standard: str, ulps, compute) -> None:
+        super()._check(standard, ulps, compute)
+        if self.options.get("stored") is not None and compute is not None:
+            raise ValueError("stored='format' is the CPUs' 16-bit backward in the default compute format: it takes no compute=")
+
+    def _with(self, x, args: tuple, options: dict):
+        """x paired with the operation's parameters (elu's alpha, scale, input_scale), positional after x or named, with
+        their defaults."""
+        names = _PARAMETERS.get(self.op, ())
+        if len(args) > len(names):
+            raise TypeError(f"{self.op}'s queries take {len(names)} parameters after x (and grad), got {len(args)}")
+        values = list(args)
+        for name, default in list(zip(names, _PARAMETER_DEFAULTS.get(self.op, ())))[len(args):]:
+            values.append(options.pop(name, default))
+        return (_WithParameters((x, tuple(values))) if names else x), options
+
+    def tolerance(self, x, /, *args, **options) -> Array:
+        """``ElementwiseAlgorithm.tolerance`` with the operation's parameters after ``x``."""
+        x, options = self._with(x, args, options)
+        return super().tolerance(x, **options)
+
+    def finite_range(self, x, /, *args, **options) -> tuple[Array, Array]:
+        """``ElementwiseAlgorithm.finite_range`` with the operation's parameters after ``x``."""
+        x, options = self._with(x, args, options)
+        return super().finite_range(x, **options)
+
+    def may_be(self, kind: str, x, /, *args, **options) -> Array:
+        """``ElementwiseAlgorithm.may_be`` with the operation's parameters after ``x``."""
+        x, options = self._with(x, args, options)
+        return super().may_be(kind, x, **options)
+
+    def covers(self, output, x, /, *args, **options) -> Array:
+        """``ElementwiseAlgorithm.covers`` with the operation's parameters after ``x``."""
+        x, options = self._with(x, args, options)
+        return super().covers(output, x, **options)
+
+    def backward_tolerance(self, x, /, grad, *args, **options) -> Array:
+        """``ElementwiseAlgorithm.backward_tolerance`` with the operation's parameters after ``grad``."""
+        x, options = self._with(x, args, options)
+        return super().backward_tolerance(x, grad, **options)
+
+    def backward_finite_range(self, x, /, grad, *args, **options) -> tuple[Array, Array]:
+        """``ElementwiseAlgorithm.backward_finite_range`` with the operation's parameters after ``grad``."""
+        x, options = self._with(x, args, options)
+        return super().backward_finite_range(x, grad, **options)
+
+    def backward_may_be(self, kind: str, x, /, grad, *args, **options) -> Array:
+        """``ElementwiseAlgorithm.backward_may_be`` with the operation's parameters after ``grad``."""
+        x, options = self._with(x, args, options)
+        return super().backward_may_be(kind, x, grad, **options)
+
+    def backward_covers(self, output, x, /, grad, *args, **options) -> Array:
+        """``ElementwiseAlgorithm.backward_covers`` with the operation's parameters after ``grad``."""
+        x, options = self._with(x, args, options)
+        return super().backward_covers(output, x, grad, **options)
+
+
+class _WithParameters(tuple):
+    """A query's input with the operation's parameters, (x, (p, ...)), as a method's paths receive it."""
+
+    __slots__ = ()
+
+
+_PARAMETERS = {"elu": ("alpha", "scale", "input_scale"), "logit": ("eps",)}
+_PARAMETER_DEFAULTS = {"elu": (1.0, 1.0, 1.0), "logit": (None,)}
+
+
+def log_sigmoid_algorithm(*, formula: bool = False, stored: str | None = None, ulps=None) -> SequenceAlgorithm:
+    """A named algorithm of ``log_sigmoid``: ``formula``, PyTorch's kernels, forward ``min(x, 0) - log1p(exp(-|x|))`` and
+    backward from ``b = exp(-|x|)``, ``q = b / (1 + b)``, ``g (1 - q)`` for ``x < 0`` and ``g q`` otherwise, in the default
+    compute format; with ``stored="format"`` the backward's b is the forward's stored exponential, rounded to the tensor's
+    format (the CPUs' 16-bit kernels; it changes nothing where the compute format is the tensor's own, and takes no
+    ``compute=``). Proof: ``proofs/log_sigmoid.md``."""
+    if not formula:
+        raise ValueError("log_sigmoid_algorithm takes its method, formula (stored='format' needs formula=True)")
+    if stored not in (None, "format"):
+        raise ValueError(f"log_sigmoid_algorithm's stored is 'format' or None, not {stored!r}")
+    return SequenceAlgorithm("log_sigmoid", "formula", ulps, stored=stored)
+
+
+def softsign_algorithm(*, formula: bool = False) -> SequenceAlgorithm:
+    """A named algorithm of ``softsign``: ``formula``, PyTorch's composite ``x / (|x| + 1)`` with each tensor operation's output
+    in the tensor's format, and its backward ``g / D + sgn(x) (-g (x / D) / D)``, which cancels for large ``|x|``. Proof:
+    ``proofs/softsign.md``."""
+    if not formula:
+        raise ValueError("softsign_algorithm takes its method, formula")
+    return SequenceAlgorithm("softsign", "formula")
+
+
+def sinc_algorithm(*, formula: bool = False, ulps=None) -> SequenceAlgorithm:
+    """A named algorithm of ``sinc``: ``formula``, PyTorch's kernel ``sin(p) / p`` with ``p = x c(pi)`` rounded (1 at 0), sin within
+    ``ulps``, NaN where ``p`` overflows, and its backward ``(p cos(p) - sin(p)) / q`` with ``q = x x c(pi)``, each tensor operation
+    rounded to the tensor's format and 0 where ``q`` is 0. Proof: ``proofs/sinc.md``."""
+    if not formula:
+        raise ValueError("sinc_algorithm takes its method, formula")
+    return SequenceAlgorithm("sinc", "formula", ulps)
+
+
+def mish_algorithm(*, formula: bool = False, ulps=None) -> SequenceAlgorithm:
+    """A named algorithm of ``mish``: ``formula``, PyTorch's kernel, forward ``x tanh(log1p(exp(x)))`` with each library function
+    within ``ulps`` in the compute format's range, and its backward ``g (x s (1 - t t) + t)`` with the kernel's own
+    ``s = 1 / (1 + exp(-x))`` (not PyTorch's ``sigmoid``), each ``a b + c`` fused or rounded first. Proof: ``proofs/mish.md``."""
+    if not formula:
+        raise ValueError("mish_algorithm takes its method, formula")
+    return SequenceAlgorithm("mish", "formula", ulps)
+
+
+def tanhshrink_algorithm(*, formula: bool = False, ulps=None) -> SequenceAlgorithm:
+    """A named algorithm of ``tanhshrink``: ``formula``, PyTorch's composite ``x - tanh(x)`` (tanh within ``ulps``, its output in
+    the tensor's format) and its backward ``g + (-g)(1 - T T)`` on the stored ``T``, the factor's product fused or rounded
+    first; CUDA's 16-bit ``tanh_backward``, which rounds each of its steps to the format, is this method with ``compute=`` the
+    tensor's format. Proof: ``proofs/tanhshrink.md``."""
+    if not formula:
+        raise ValueError("tanhshrink_algorithm takes its method, formula")
+    return SequenceAlgorithm("tanhshrink", "formula", ulps)
+
+
+def elu_algorithm(*, formula: bool = False, exp_minus_one: bool = False, parameters=None, ulps=None) -> SequenceAlgorithm:
+    """A named algorithm of ``elu`` (with ``selu`` and ``celu``, its parameter sets), exactly one of: ``formula``, the CPUs' and
+    CUDA's kernels, each parameter rounded to the compute format, the argument ``x c(input_scale)`` rounded, ``expm1``
+    within ``ulps``, and the constant ``fl(c(alpha) c(scale))``, with PyTorch's backward ``g c(input_scale) N exp(z)``; or
+    ``exp_minus_one``, MPS's ``c(scale) (c(alpha) (exp(z) - 1))``, which cancels next to 0, with Metal's backward. With
+    ``parameters="format"`` each parameter is rounded to the tensor's format instead (MPS's 16-bit reading), and a
+    sequence such as ``("float32", "format")`` rounds it through each format in turn (a bfloat16 kernel built from a float);
+    in float32 and float64 that changes nothing. The queries take ``alpha``, ``scale``, and ``input_scale`` after ``x`` (and
+    ``grad``). Proof: ``proofs/elu.md``."""
+    if formula == exp_minus_one:
+        raise ValueError("elu_algorithm takes exactly one of formula, exp_minus_one (parameters= needs one)")
+    if parameters is not None:
+        steps = [parameters] if isinstance(parameters, (str, Format)) else list(parameters)
+        for step in steps:
+            if step != "format":
+                get_format(step)
+    return SequenceAlgorithm("elu", "formula" if formula else "exp_minus_one", ulps, parameters=parameters)
+
+
+def logit_algorithm(*, formula: bool = False, parameters=None, ulps=None) -> SequenceAlgorithm:
+    """A named algorithm of ``logit``: ``formula``, PyTorch's kernels in the compute format C: ``lo = eps`` rounded to C,
+    ``hi = fl(1 - lo)`` formed in C, the forward ``log(z / (1 - z))`` with z = x clamped to [lo, hi] (each step rounded,
+    log within ``ulps`` in C's range, +inf at z = 1), and the backward ``g / (x (1 - x))`` where lo <= x <= hi and +0
+    outside (NaN outside [0, 1] without eps; at a NaN x both NaN and +0, and at x = -0 either infinity, as the kernels'
+    paths give). ``compute=`` moves C and the reading of eps with it: the CPUs' 16-bit kernels are ``compute=`` the
+    tensor's format. ``parameters="format"`` rounds eps to the tensor's format instead and forms the forward's hi in it
+    (MPS's 16-bit reading; the backward's hi stays in C), and a sequence such as ``("float32", "format")`` rounds eps
+    through each format in turn (a 16-bit type built from a float); in float32 and float64 that changes nothing. The
+    queries take ``eps`` after ``x`` (and ``grad``). MPS's cached graph, which may reuse an earlier call's eps, is not
+    covered. Proof: ``proofs/logit.md``."""
+    if not formula:
+        raise ValueError("logit_algorithm takes its method, formula (parameters= needs formula=True)")
+    if parameters is not None:
+        steps = [parameters] if isinstance(parameters, (str, Format)) else list(parameters)
+        for step in steps:
+            if step != "format":
+                get_format(step)
+    return SequenceAlgorithm("logit", "formula", ulps, parameters=parameters)
+
+
+def hard_sigmoid_algorithm(*, sixth: str | None = None) -> SequenceAlgorithm:
+    """A named algorithm of ``hard_sigmoid``: ``sixth="float32"``, CUDA's forward ``clamp(x + 3, 0, 6) * k`` and every
+    device's backward ``grad * k`` inside (-3, 3), k = f(1 / 6) = (1 / 6)(1 + 2**-25) the float32 constant in every tensor
+    format. Proof: ``proofs/hard_sigmoid.md``."""
+    if sixth != "float32":
+        raise ValueError("hard_sigmoid_algorithm takes its method, sixth='float32'")
+    return SequenceAlgorithm("hard_sigmoid", "sixth")
+
+
+def hard_swish_algorithm(*, formula: bool = False, sixth: str | None = None) -> SequenceAlgorithm:
+    """A named algorithm of ``hard_swish``, exactly one of: ``formula``, PyTorch's kernels, forward
+    ``(x * clamp(x + 3, 0, 6)) / 6`` with the product in the compute format's range (+inf where it overflows) and backward
+    ``grad * (x / 3 + 1/2)`` inside (-3, 3); or ``sixth="float32"``, CUDA's forward with the last division a product with
+    k = f(1 / 6), and ``formula``'s backward. Proof: ``proofs/hard_swish.md``."""
+    if formula == (sixth is not None):
+        raise ValueError("hard_swish_algorithm takes exactly one of formula, sixth='float32'")
+    if sixth not in (None, "float32"):
+        raise ValueError(f"hard_swish_algorithm's sixth is 'float32', not {sixth!r}")
+    return SequenceAlgorithm("hard_swish", "sixth" if sixth else "formula")

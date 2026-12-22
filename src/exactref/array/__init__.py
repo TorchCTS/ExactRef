@@ -1,5 +1,5 @@
 """Array operations (category ``array``)."""
 
-from . import indexing
+from . import diagonal, indexing, manipulation, padding, triangular
 
-__all__ = ["indexing"]
+__all__ = ["diagonal", "indexing", "manipulation", "padding", "triangular"]

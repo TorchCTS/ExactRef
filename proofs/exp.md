@@ -49,7 +49,10 @@ last place of the exact value, then the output's rounding.
 ## Uncertain inputs
 
 `foundations.md`, Elementwise library functions, Uncertain inputs, with
-f = exp, each end widened at its own binade, and:
+f = exp, each end widened at its own binade, the lower end to
+P (1 - c 2**(1 - p)) instead where that is lower and the range reaches the
+power of two P above it (`foundations.md`, A library value over a positive
+range, with its power-of-two case), and:
 
 - An x_hi at or past 2**21 gives the upper end as a point beyond every
   format (Far outside the format); an x_lo below -2**40 gives the lower end

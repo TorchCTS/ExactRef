@@ -234,16 +234,53 @@ so that a power past every format is decided without a huge exponential.
 | any, NaN included | 0 | 1 + 0i |
 | 1 | any, NaN included | 1 + 0i |
 | a NaN part elsewhere | | NaN + NaN i |
-| 0 | Re w > 0 | 0 + 0i |
-| 0 | real w < 0 | +inf + 0i (an infinity, Annex G's encoding) |
-| 0 | the rest of Re w <= 0 | NaN + NaN i |
+| 0 | Re w and Im w both infinite | 0 + 0i for Re w = +inf, NaN + NaN i for Re w = -inf |
+| 0 | Re w > 0, Im w finite | 0 + 0i |
+| 0 | Re w < 0, Im w finite | an infinity: +inf + NaN i, and any value with an infinite real part |
+| 0 | the rest (Re w = 0, or Im w infinite) | the composition exp(w log z) |
 | a part infinite, or w with one | | the composition exp(w log z) |
 
-PyTorch gives NaN for 0**0 and 1**inf; those are reported as off. The last
-row composes Annex G's log and exp with IEEE's rules for the product's terms:
-each part of the product has a term that is not finite (an infinite part
+PyTorch gives NaN for 0**0 and 1**inf; those are reported as off.
+
+At z = 0 with Re w < 0 and Im w finite, |z**w| = |z|**Re w e**(-Im w arg z)
+>= |z|**Re w e**(-pi |Im w|), which tends to +inf as z tends to 0 from every
+direction (for Re w = -inf, |z|**Re w is +inf at every |z| < 1). So z**w is
+an infinity, which Annex G encodes as any value with an infinite part; the
+reference stores the composition's encoding, +inf + NaN i, and a correct
+implementation may store any value whose real part is infinite (glibc's,
+libc++'s, and CUDA's +inf + NaN i, MSVC's +inf + 0i for a real w, and -inf
+from the special-cased scalar exponents). With Re w = 0 the modulus
+e**(-Im w arg z) stays bounded while the angle Im w log |z| turns without
+end, and an infinite Im w is no exponent, so the mathematics gives no value
+there and the reference is the composition, which glibc, libc++, CUDA,
+and MSVC all compute. Where both parts of w are infinite the reference is 0
+for Re w = +inf, the limit of |z|**Re w, and NaN for Re w = -inf.
+
+**Two complex products.** Where both parts of w are infinite and one part of
+log z is 0 (z = 0 with arg z = +-0, z on the positive real axis or infinite
+with angle 0, and z = -1 or +-i, where log |z| = 0), w log z by IEEE's rules
+is NaN + NaN i. C's Annex G multiplication (G.5.1, glibc's and libc++'s)
+recovers an infinity there: each factor with an infinite part is boxed (an
+infinite part to 1, a finite one to 0, signs kept), and each part of the
+product is INFINITY times the boxed product's part. Each of those parts is a
+sum of two terms, one of which is 0 (the boxed or unboxed zero part of
+log z), so its sign is the other term's. CUDA's and MSVC's products do not
+recover. At z = 0 the libraries compose as well. So at these elements a
+correct implementation stores the composition by either product, and the
+bounds hold both besides the reference. The bounds are per part, so they
+also hold a value whose parts come from two of the three; no product gives
+one, and `covers()` takes each element where the three differ as a whole:
+an output passes there only if both its parts are one of them. Measured on the Mac CPU (libc++):
+(inf+0i)**(inf+inf i) and 2**(inf+inf i) give inf + NaN i,
+(inf+0i)**(-inf+inf i) gives 0, and 0**(inf+inf i) gives 0, where Windows (PyTorch 2.14.1)
+and CUDA (2.15.0+cu132) give NaN + NaN i.
+
+The last row composes Annex G's log and exp with IEEE's rules for the
+product's terms: each part of the product has a term that is not finite (an infinite part
 times a nonzero or zero factor), so the product is decided by signs and
-zeros alone, and exp's Annex G values follow. A zero part of a finite power
+zeros alone, and exp's Annex G values follow. At z = 0 (the zero rows
+above that take the composition) log 0 is -inf + i arg z, with arg(+0 +- 0i)
+= +-0 and arg(-0 +- 0i) = +-pi. A zero part of a finite power
 is +0, but on the positive real axis with a real w, whose imaginary part is
 the composition's zero: the sum of c arg z (b's sign) and d log|z|, negative
 only where both terms are.
@@ -254,7 +291,9 @@ complex product by multiply's model (either form), and exp by its own, each
 library function within c ulps, every step through the earlier one's result
 as an earlier result. The range is joined with the reference, and at the
 special values' elements (a part not finite, z = 0 or 1, w = 0) it is the
-reference's own value; where an operand there is an earlier result whose
+reference's own value and the composition by each complex product (Two
+complex products; with z = 0, Re w < 0 and Im w finite, any value with an
+infinite real part); where an operand there is an earlier result whose
 stored value may differ from it (a nonzero radius or a mark), the stored
 value may not be special, and the chain's range is joined with that value.
 Methods: `hypot` (log by log(hypot), the macOS CPU's, the Windows CPU's
@@ -344,8 +383,9 @@ integer power takes the scalar as an integer.
     grad_y = g D_y,    D_y = x**y log x    (+0 where x = 0 and y >= 0)
 
 An operand gets a gradient where it is an array of the output's shape: a
-scalar gets none, and a broadcast operand's sum over its copies is a sum of
-transcendental terms this operation does not take. Integer and complex
+scalar gets none, and a broadcast array operand raises ValueError: its sum
+over its copies is a sum of transcendental terms this operation does not
+take. Integer and complex
 operands have no gradient.
 
 **The reference.** g D rounded once from |g| times D's enclosure: D_x is y
@@ -364,7 +404,9 @@ y pow(x, y - 1) and D_y is pow(x, y) log(x). g D then follows IEEE rules.
 
 **The default model** is fl(g D) with D one library function within c ulps
 in C and no exponent limit, joined with the reference (`foundations.md`, A
-chain's range holds the reference). Over earlier results' boxes with [x] in
+chain's range holds the reference). D's range, at a point or over a box, is
+widened by the c ulps at each end's own binade and narrowed to the values of
+C's precision (`foundations.md`, A library value over a positive range). Over earlier results' boxes with [x] in
 x > 0, D's range is the product of [y] and the corners' range of
 x**(y - 1), or of the corners' range of x**y and [log x_lo, log x_hi].
 With [x] = [l, h] not in x > 0 (l <= 0) and a fixed y, D_x is +0 at y = 0

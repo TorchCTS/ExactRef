@@ -8,6 +8,7 @@ from __future__ import annotations
 import math
 from fractions import Fraction
 
+from .. import _native
 from .._fenv import ieee
 from ..accumulation import MMA, MMAStep
 from ..algorithm import Algorithm
@@ -35,6 +36,7 @@ from ._product_core import (
     kernel_int_bounds,
     kernel_normal,
     kernel_reference,
+    renamed,
 )
 from .elementwise import promoted
 
@@ -49,6 +51,8 @@ register(
             "trans_a, trans_b and triangle are consumer mappings, not parameters: the consumer passes op(A) and op(B) "
             "(an earlier result through Result.transpose) and compares the triangle it computes",
             "array operands must be of one kind (integer, floating-point or complex); other mixes are converted by the consumer",
+            "with alpha = 0 gemm reads neither A nor B, as BLAS defines; PyTorch's CPU float16 and bfloat16 addmm, addmv, baddbmm, and addbmm, "
+            "and its addr in every format, still multiply them, so a NaN or an infinity there gives NaN: not covered",
         ),
     )
 )
@@ -125,8 +129,10 @@ def gemm(A, B, C, *, alpha=1, beta=1, reduce_batch: bool = False, dtype: Format 
     Each output element is the exact value rounded once to ``dtype`` (default: the
     operands' promoted format, as ``add`` promotes); ``dtype`` must be of the inputs'
     kind; convert across kinds with ``asarray(x, d)`` first. ``alpha`` and ``beta`` are
-    taken exactly as given and must be finite (ValueError otherwise). With ``beta = 0`` C is not read, and with ``alpha = 0``
-    neither A nor B is, as in PyTorch and BLAS. With ``reduce_batch=True`` the output's
+    taken exactly as given and must be finite (ValueError otherwise). With ``beta = 0`` C is not read, as in PyTorch and
+    BLAS, and with ``alpha = 0`` neither A nor B is, as in BLAS; PyTorch's CPU float16 and bfloat16 ``addmm``, ``addmv``,
+    ``baddbmm``, and ``addbmm``, and its ``addr`` in every format, still multiply them, so a NaN or an infinity there
+    gives NaN, which the bounds do not cover. With ``reduce_batch=True`` the output's
     batch dimensions are summed into the contraction, so each element is one exact sum
     over all batches (addbmm's exact form; PyTorch's addbmm rounds after each batch,
     which is a loop of gemm calls on earlier results). ``addr(C, v, w)`` is gemm with v
@@ -200,7 +206,13 @@ def _gemm(op: str, A: Operand, B: Operand, C: Operand, alpha, beta, out, roundin
 
     def normal(compute, flush, workers=None) -> dict[str, Array]:
         if out.kind == "int":
-            return {name: D}
+            if A._normal is None and B._normal is None and C._normal is None:
+                return {name: D}
+            # integer arithmetic is exact: the exact result at the operands' normal values, the overflow rule applied once
+            x, y = A.normal(compute, flush, workers), B.normal(compute, flush, workers)
+            c = C.normal(compute, flush, workers) if scale.has_C else C.array
+            found, _ = kernel_reference(sizes, x, y, out, options, False, _epilogue(scale, c), workers=workers)
+            return {name: found}
         # P's parts as matmul's normal answer before its rounding, then fl(fl(alpha P) + fl(beta c))
         # per part from the channels in the compute format (beta c exact with a unit beta), then
         # rounded to out (proofs/gemm.md, The normal answer)
@@ -386,3 +398,82 @@ def _in_float32(m: int, e: int) -> bool:
 def gemm_mma(step: MMAStep, *, reduction: Format | str | None = None) -> GemmMMA:
     """A tensor-core gemm with ``step``'s parameters (``GemmMMA``)."""
     return GemmMMA(step, reduction=reduction)
+
+
+register(
+    OpSpec(
+        "linear",
+        boundaries={"affine": Uses("gemm", "x @ weight^T + bias: alpha 1, beta 1 (beta 0 without a bias)")},
+        guarantee="correctly_rounded",
+        limitations=("PyTorch's fallback path, matmul then add_, stores the product in a 16-bit dtype before adding the bias: the chain "
+                     "add(matmul(x, weight^T), bias), outside the default",),
+    )
+)
+register(
+    OpSpec(
+        "linear.backward",
+        boundaries={
+            "grad_x": Uses("gemm", "grad @ conj(weight)"),
+            "grad_weight": Uses("gemm", "the transpose of x^H @ grad"),
+            "grad_bias": Uses("matmul", "grad, summed over the bias's broadcast copies"),
+        },
+        guarantee="correctly_rounded",
+        limitations=(NO_INTEGER_GRADIENT,),
+    )
+)
+
+
+def _linear_operands(x, weight, bias) -> tuple:
+    """linear's gemm operands: x, the transpose view of the (out, in) weight, and the bias (a zero of x's format where
+    there is none, unread with beta 0), with beta."""
+    X, W = operand(x), operand(weight)
+    if W.array.ndim != 2:
+        raise ValueError(f"linear's weight is a matrix (out_features, in_features), got shape {W.array.shape}")
+    rows, columns = W.array.shape
+    transposed = W.take(_native.strided_positions([columns, rows], [1, columns]), (columns, rows))
+    if bias is None:
+        return X, W, transposed, Operand(Array.zeros(X.array.dtype, ())), 0
+    return X, W, transposed, operand(bias), 1
+
+
+@ieee
+def linear(x, weight, bias=None, *, dtype: Format | str | None = None, rounding: Rounding = Rounding.NEAREST_EVEN, overflow: str | None = None,
+           workers: int | None = None) -> Result:
+    """``x @ weight^T + bias`` for a weight of shape ``(out_features, in_features)``: one ``gemm`` call (a proxy),
+    ``gemm(x, weight^T, bias, alpha=1, beta=1)``, and without a bias the same call with ``beta=0``, which has
+    ``matmul``'s bounds.
+
+    Each output element is the exact ``bias_j + sum_k x_k weight_jk`` rounded once to ``dtype``, with ``gemm``'s
+    promotion, batching (an ``x`` of more than two dimensions; a 1-D ``x`` is promoted), tolerance under both
+    standards, normal answer, special values, and rules for earlier results. The bias may join the sum at any node, so
+    both the bias as the accumulator's start and the product rounded first with the bias added after are held where
+    the output's format is the compute format. PyTorch's fallback path, ``matmul`` then ``add_``, stores the product in
+    the dtype first: in float16 and bfloat16 that is the chain ``add(matmul(x, weight^T), bias)``, outside the
+    default. Proof: ``proofs/linear.md``.
+    """
+    X, W, transposed, C, beta = _linear_operands(x, weight, bias)
+    sources = (X, W, None if bias is None else C)
+
+    def backward(grad, **options):
+        return _linear_backward(*sources, grad, **options)
+
+    found = gemm(X, transposed, C, alpha=1, beta=beta, dtype=dtype, rounding=rounding, overflow=overflow, workers=workers)
+    return renamed(found, "linear", backward)
+
+
+@ieee
+def _linear_backward(x, weight, bias, grad, *, dtype: Format | str | None = None, rounding: Rounding = Rounding.NEAREST_EVEN,
+                     overflow: str | None = None, workers: int | None = None) -> Result:
+    """Gradients of ``linear(x, weight, bias)`` for the output gradient ``grad``: ``gemm``'s with alpha 1 and beta 1,
+    ``grad_x = grad @ conj(weight)``, ``grad_weight`` the transpose of ``x^H @ grad``, and ``grad_bias`` the sum of
+    ``grad`` over the bias's broadcast copies (none without a bias), each element one exact value rounded once. ``grad``
+    must have the output's shape."""
+    X, W, transposed, C, beta = _linear_operands(x, weight, bias)
+    found = _gemm_backward(X, transposed, C, grad, alpha=1, beta=beta, dtype=dtype, rounding=rounding, overflow=overflow, workers=workers)
+    gradients = {"grad_x": found["grad_A"], "grad_weight": found["grad_B"].transpose(0, 1)}
+    if bias is not None:
+        gradients["grad_bias"] = found["grad_C"]
+    return combined("linear.backward", gradients)
+
+
+linear.backward = _linear_backward

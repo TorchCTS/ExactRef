@@ -23,7 +23,7 @@ from .. import _native
 from .._array import Array, as_parts_layout, take_elements
 from .._fenv import ieee
 from ..algorithm import Algorithm
-from ..boundaries import NO_INTEGER_GRADIENT, Boundary, OpSpec, Uses, register
+from ..boundaries import NO_INTEGER_GRADIENT, Boundary, OpSpec, Uses, default_compute, register
 from ..exact import ExactArray
 from ..formats import Format, Rounding, _float_codes, float32, float64, get_format, uint8
 from ..result import ALL, IMAG, Bounds, Result, check_standard, check_ulps, exact_bounds
@@ -83,9 +83,11 @@ def mean(x, axis=None, *, keepdims: bool = False, dtype: Format | str | None = N
     ``tolerance()`` bounds PyTorch's CPU method: the sum accumulated in the compute format,
     as ``sum`` bounds it under either standard, then one division by the count, rounded there,
     then the rounding to the output. An implementation that multiplies the sum by a rounded
-    ``1 / count``, as CUDA does, is the chain
-    ``multiply(sum(x, dtype=compute), reciprocal, dtype=d)`` with ``reciprocal`` that rounded
-    value. ``x`` may also be an earlier result. Proof: ``proofs/mean.md``.
+    factor is the chain ``multiply(sum(x, dtype=compute), factor, dtype=d)`` with ``factor``
+    that value: CUDA's is the number of outputs over the number of inputs, each converted to
+    the compute format and the quotient rounded there, which is the rounded ``1 / count``
+    where the compute format holds both. ``x`` may also be an earlier result. Proof:
+    ``proofs/mean.md``.
     """
     source = X = _float_input("mean", x)
     fmt = X.array.dtype
@@ -126,7 +128,8 @@ def _mean_backward(x, grad, axis=None, *, keepdims: bool = False, dtype: Format 
 
     ``grad_x`` holds, at every element of ``x``, the gradient of the output it was averaged
     into divided by the number of reduced elements, in ``x``'s dtype: the exact quotient
-    rounded once. ``tolerance()`` bounds that one division, as ``divide`` bounds it. ``grad``
+    rounded once. ``tolerance()`` bounds that one division, as ``divide`` bounds it, by the
+    count or by the count as the compute format holds it, as PyTorch reads it. ``grad``
     must have the output's shape. ``x`` and ``grad`` may also be earlier results.
     """
     X = _float_input("mean", x)
@@ -138,8 +141,33 @@ def _mean_backward(x, grad, axis=None, *, keepdims: bool = False, dtype: Format 
     # Element p of x was averaged into output source[p].
     source = _group_places(X.array.shape, axes, groups=True)
     shape = X.array.shape
-    inner = _quotient("mean.backward", G.take(source, shape), max(k, 1), dtype=out, rounding=rounding, overflow=overflow, workers=workers)
+    inner = _count_quotient("mean.backward", G.take(source, shape), max(k, 1), X.array.dtype, out, rounding, overflow, workers)
     return combined("mean.backward", {"grad_x": inner})
+
+
+def _count_quotient(op: str, G: Operand, n: int, fmt: Format, out: Format, rounding: Rounding, overflow, workers) -> Result:
+    """g / n for a count n, rounded once to ``out``: ``divide``'s quotient by n, whose bounds also hold the division by
+    fl_C(n), the count as the compute format C for ``fmt`` holds it (``mean.md``, The backward; Lemma P): PyTorch
+    divides by the count read in the compute format."""
+    exact = _quotient(op, G, n, dtype=out, rounding=rounding, overflow=overflow, workers=workers)
+    (name,) = exact._rounded
+    center = exact._rounded[name]
+    others: dict = {}
+
+    def tolerance(compute, ulps, flush, standard, workers=None):
+        b = exact._bounds_of(compute, ulps, flush, standard, workers)
+        held = Array.from_values(compute_format(compute, fmt), (), [n]).value(())
+        h = int(held.to_fraction()) if held.is_finite else math.inf
+        if h == n:
+            return {name: b}
+        if h not in others:
+            others[h] = _quotient(op, G, h, dtype=out, rounding=rounding, overflow=overflow, workers=workers)
+        return {name: _widest(center, [b, others[h]._bounds_of(compute, ulps, flush, standard, workers)], workers)}
+
+    def normal(compute, flush, workers=None):
+        return exact._normal_dict(compute, flush, workers)
+
+    return Result(op, exact.guarantee, exact._rounded, exact._exact, tolerance, None, normal)
 
 
 mean.backward = _mean_backward
@@ -181,7 +209,8 @@ def _correction(correction) -> Fraction:
     except (TypeError, ValueError):
         raise TypeError(f"correction must be a real number, got {correction!r}") from None
     if c.denominator > 1 << 20 or abs(c.numerator) > 1 << 60:
-        raise ValueError(f"correction must be a fraction with a denominator of at most 2**20, got {correction!r}")
+        raise ValueError(f"correction must be a fraction with a numerator of magnitude at most 2**60 and a denominator of at most 2**20, "
+                         f"got {correction!r}")
     return c
 
 
@@ -548,7 +577,7 @@ def _cudnn_thread_levels(c: int, p: int) -> tuple:
 
 
 def _cudnn_kernel(n: int, N: int, fmt_name: str, even: bool) -> tuple:
-    """cuDNN's NCHW kernel choice (cudnn-batchnorm-model.md, Which kernel runs): ("nchw", P, largest thread's count) or
+    """cuDNN's NCHW kernel choice (proofs/batch_norm.md, CUDA's methods): ("nchw", P, largest thread's count) or
     ("singleread", depth). float64 always, float32 and float16 past 12,288 elements a channel (float16 with an even H W
     past 45,056), take kernel_NCHW; smaller channels singleread (singleread_spec for float16 with an even H W)."""
     hw = n // N
@@ -793,7 +822,8 @@ def var(x, axis=None, *, correction=1, keepdims: bool = False, dtype: Format | s
 
     ``var`` is the sum of the squared deviations from the mean divided by the count less
     ``correction`` (1: the sample variance, as in PyTorch; 0: the population variance; any
-    integer, or a fraction with a denominator of at most 2**20, such as 0.5). Each element
+    integer of magnitude at most 2**60, or a fraction with a numerator of magnitude at most
+    2**60 and a denominator of at most 2**20, such as 0.5; ValueError otherwise). Each element
     is that exact value rounded once to ``dtype`` (default: the input's format, or its
     parts' format for a complex input), a floating-point format. It is
     formed as one fraction from the exact sums of the elements and of their squares, so no
@@ -838,10 +868,10 @@ def _var_backward(x, grad, axis=None, *, correction=1, keepdims: bool = False, d
 
     ``grad_x = 2 * grad * (x - mean) / (count - correction)`` at every element of ``x``, in
     ``x``'s dtype: the exact value rounded once. ``tolerance()`` bounds PyTorch's formula in
-    the compute format, ``(2 / (count - correction)) * grad * (x - mean)`` with that scalar
-    rounded to the dtype, as products of this library on the mean's result. For a float16 or
-    bfloat16 ``x`` PyTorch's CPU kernel takes the steps in the dtype, which ``compute=`` the
-    dtype describes. ``grad`` is real and must have the output's shape. ``x`` and ``grad``
+    the compute format, ``(2 / (count - correction)) * grad * (x - mean)`` as products of this
+    library on the mean's result, each step's result in the dtype, with that scalar read in
+    float32 for a float16 or bfloat16 ``x`` (in the dtype otherwise), as PyTorch's CPU, CUDA, and
+    MPS kernels read it. ``grad`` is real and must have the output's shape. ``x`` and ``grad``
     may also be earlier results.
     """
     X = _float_input("var", x)
@@ -884,8 +914,9 @@ def _var_backward(x, grad, axis=None, *, correction=1, keepdims: bool = False, d
         if steps:
             return steps
         dof = Fraction(k) - c
-        # the scalar 2 / (count - correction), computed in float64 and rounded to the dtype, as a tensor takes a Python scalar
-        scale = float("inf") if dof == 0 else Array.from_values(real, (1,), [2.0 / float(dof)]).tolist()[0]
+        # the scalar 2 / (count - correction), computed in float64 and read by the multiply in the dtype's opmath format
+        # (float32 for a 16-bit dtype: original_scalar_value<opmath_t> on the CPU, the same on CUDA and MPS)
+        scale = float("inf") if dof == 0 else Array.from_values(default_compute(real), (1,), [2.0 / float(dof)]).tolist()[0]
         source = _group_places(shape, axes, groups=True)
         scaled = multiply(G.take(source, shape), scale, workers=workers)
         for P in parts:
@@ -1030,9 +1061,8 @@ def _std_backward(x, grad, axis=None, *, correction=1, keepdims: bool = False, d
     integers. Where the standard deviation is 0 the gradient is 0, as PyTorch sets it.
     ``tolerance()`` bounds PyTorch's formula in the compute format: ``grad / (2 * result)`` on
     the forward's result, set to 0 where the result is 0, then ``var``'s gradient formula on
-    that quotient. For a float16 or bfloat16 ``x`` PyTorch's CPU kernel takes the steps in the
-    dtype, which ``compute=`` the dtype describes. ``grad`` is real and must have the output's
-    shape. ``x`` and ``grad`` may also be earlier results.
+    that quotient, each step's result in the dtype, as PyTorch's kernels take them. ``grad`` is
+    real and must have the output's shape. ``x`` and ``grad`` may also be earlier results.
     """
     X = _float_input("std", x)
     fmt = X.array.dtype

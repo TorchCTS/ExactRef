@@ -1566,7 +1566,7 @@ int ctol_tile(ctol *x, size_t m) {
     dyad_init(&w);
     dyad_init(&lo);
     dyad_init(&hi);
-    int bad = 0, ok = 0;
+    int bad = 0, ok = 0, may_nan = 0;
     /* A's lower triangle (|a| + rho into Aabs), and the reference's factor */
     for (size_t i = 0; !rc && i < n; i++)
         for (size_t j = 0; !rc && j <= i; j++) {
@@ -1586,7 +1586,7 @@ int ctol_tile(ctol *x, size_t m) {
                 }
                 if (!rc && x->ra) {
                     if ((rc = part_read(&v, &x->f64, x->ra, at, x->ra_big))) break;
-                    if (v.kind != VALUE_FINITE) bad = 1;
+                    if (v.kind != VALUE_FINITE) bad = may_nan = 1;
                     else if (!(rc = ub_of_dyad(&u, &v.v))) s = ub_add(s, u);
                 }
                 if (!rc && (rc = part_read(&v, &x->out, x->R, at, x->r_big))) break;
@@ -1661,7 +1661,9 @@ int ctol_tile(ctol *x, size_t m) {
                         (rc = dyad_add_exact(&hi, AT(&Lr, i, j, q), &w)))
                         break;
                 } else if (j > i || (i == j && q == 1)) {
-                    possible = 0; /* exact zeros */
+                    /* A non-finite stored input makes the whole reference NaN, even
+                       here. An ordinary step still writes exactly zero. */
+                    possible = may_nan ? FLAG_NAN : 0;
                 }
                 if ((rc = final_bounds(&btol, &blow, &bhigh, &fl, &x->out.f, &x->f64.f, x->rnd, x->ovf, x->flush, x->c.emin, &lo, &hi, &ref, CW, possible))) break;
                 bytes_store(x->tol + slot * fsz, fsz, &btol);

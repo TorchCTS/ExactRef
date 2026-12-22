@@ -54,11 +54,16 @@ with Lemma 1's enclosure of its rounding to C, and Lemma 3 gives the bounds.
   one), and the reference, which no implementation in C returns, is
   outside.
 
-**A rounded reciprocal.** PyTorch's CUDA kernels multiply the sum by
-fl(1 / n). That differs from the true division on about a fifth of float32
-outputs and half of float64 ones, and it is not this model. It is the chain
-`multiply(sum(x, dtype=C), r, dtype=O)` with r that rounded reciprocal: two
-operations of this library, each with its own proof.
+**A rounded factor.** PyTorch's CUDA kernels multiply the sum by
+r = fl_C(fl_C(o) / fl_C(N)), with o the number of outputs and N the number of
+input elements, each converted to C first (`ReduceMomentKernel.cu`, the
+factor `static_cast<factor_t>(iter.num_output_elements()) / iter.numel()`).
+Where C holds o and N exactly (both below 2**24 in float32), r is fl_C(1 / n),
+the rounded reciprocal of the count n = N / o; past that the two conversions
+can move it further. Either way it differs from the true division on about a
+fifth of float32 outputs and half of float64 ones, and it is not this model.
+It is the chain `multiply(sum(x, dtype=C), r, dtype=O)` with r that rounded
+factor: two operations of this library, each with its own proof.
 
 ## The normal answer
 
@@ -71,5 +76,8 @@ nearest even, then rounded to O. It is one of the model's implementations.
 With the output gradient g, grad_x at each reduced element is g / n: the
 exact quotient rounded once to the input's format. It is one division per
 element, so it is `divide.md`'s real or complex quotient with the exact
-divisor n, and its tolerance, special values, and normal answer are that
-proof's. Integer inputs have no gradient.
+divisor n, and its special values and normal answer are that proof's.
+PyTorch divides by the count read in the compute format C, as the forward
+does (Lemma P), so the bounds are the join of `divide.md`'s bounds for the
+divisors n and fl_C(n); they differ only where C does not hold n (float32
+past 2**24, or a 16-bit compute format). Integer inputs have no gradient.

@@ -21,12 +21,12 @@ from ..exact import ExactArray
 from ..formats import Format, Rounding, _float_codes, _part_format, float32, float64, get_format, uint8
 from ..result import IMAG, MINUS_INF, PLUS_INF, Bounds, Result
 from ._estimate import EstimateAlgorithm
-from ._operands import Operand, grad_operand, operand
+from ._operands import Operand, bools_as_integers, grad_operand, operand
 from ._product_core import combined
 from ._rounding import bound_precision, compute_format, encode_options, output_format
 from ._shapes import broadcast_copies
 from .any_of import _widest
-from .elementwise import _SCALARS, _array_sources, _inputs, _sources, multiply
+from .elementwise import _SCALARS, HeldPairAlgorithm, _array_sources, _inputs, _no_gradient, _sources, multiply
 from .reduction import sum as _sum
 
 _LIMITATIONS = (
@@ -94,7 +94,7 @@ def _counted(x):
     if isinstance(x, _SCALARS):
         return x
     X = operand(x)
-    return Operand(asarray(X.array, uint8)) if X.array.dtype.kind == "bool" else X
+    return bools_as_integers(X)
 
 
 def _with_zero_parts(array: Array) -> Array:
@@ -215,13 +215,28 @@ _CHAIN_TILE = 1 << 17  # copies per block of a backward's chain, each block's st
 
 
 def _gradient(op: str, which: int, G: Operand, X: Operand | None, Y: Operand, target: Array, shape: tuple, fmt: Format, dtype, rounding, overflow,
-              workers) -> Result:
+              workers, term=None, native=None) -> Result:
+    from . import _image
+
+    found = _gradient_in(op, which, G, X, Y, target, shape, fmt, dtype, rounding, overflow, workers, term, native)
+    f = _image.narrower(G.array.dtype, output_format(dtype, target.dtype), target.shape, shape)
+    if f is None:
+        return found
+    narrow = _gradient_in(op, which, G, X, Y, target, shape, fmt, f, Rounding.NEAREST_EVEN, None, workers, term, native)
+    return _image.narrow_joined(found, narrow, output_format(dtype, target.dtype))
+
+
+def _gradient_in(op: str, which: int, G: Operand, X: Operand | None, Y: Operand, target: Array, shape: tuple, fmt: Format, dtype, rounding, overflow,
+                 workers, term=None, native=None) -> Result:
     """One gradient of a quotient for ``target``, an operand of the forward: each element the
     exact sum over its broadcast copies of the term ``which`` names (``g / conj(y)``,
     ``-g conj((x / y) / y)`` or, for reciprocal, ``-g conj(r r)`` with ``r = 1 / y``), rounded
     once. Its bounds are those of PyTorch's formula computed step by step: divisions and
     products of this library, each on the result of the step before, then the sum over the
-    copies (``proofs/divide.md``, The backward)."""
+    copies (``proofs/divide.md``, The backward). Another two-operand gradient summed over the
+    copies the same way gives its own ``term(g, x, y, workers, last)``, the formula's steps on
+    the copies (``last`` the options of the last step), and ``native``, the C kernel of its
+    reference with ``quotient_backward_reference``'s arguments (atan2's and hypot's)."""
     gather, width = broadcast_copies(shape, target.shape)
     # one copy of an operand with the output's number of dimensions is a single term; anything else PyTorch sums
     elementwise = width == 1 and len(target.shape) == len(shape)
@@ -239,8 +254,9 @@ def _gradient(op: str, which: int, G: Operand, X: Operand | None, Y: Operand, ta
     g, y = (_data(gathered(A)) for A in (G, Y))
     x = (None, None) if X is None else _data(gathered(X))[:2]
     tile = max(1, _TILE // max(width, 1))
-    calls = [functools.partial(_native.quotient_backward_reference, which, parts, *g, *x, *y, width, not elementwise, part._layout, *codes, i0,
-                               min(target.size, i0 + tile)) for i0 in range(0, target.size, tile)]
+    kernel = _native.quotient_backward_reference if native is None else native
+    calls = [functools.partial(kernel, which, parts, *g, *x, *y, width, not elementwise, part._layout, *codes, i0, min(target.size, i0 + tile))
+             for i0 in range(0, target.size, tile)]
     found = _native.run(calls, workers)
     encodings, flags, midpoints = _native.joined(found, 3)
     rounded = Array(out, target.shape, encodings)
@@ -250,6 +266,8 @@ def _gradient(op: str, which: int, G: Operand, X: Operand | None, Y: Operand, ta
         """PyTorch's formula, step by step, on the operands ``G``, ``X``, and ``Y``, up to the sum: the terms of the
         copies at ``gather[i0:i1]`` (each copy one element), as a result of shape ``block``."""
         at = gather[i0:i1]
+        if term is not None:
+            return term(G.take(at, block), X.take(at, block), Y.take(at, block), workers, last)
 
         def taken(A):
             # an integer operand is an integer scalar no 64-bit binary format holds (_inputs' wide_integers): by its value,
@@ -409,7 +427,7 @@ def _divide_backward(x, y, grad, *, dtype: Format | str | None = None, rounding:
     G = grad_operand("divide", grad, shape, fmt, operands=_array_sources(x, y))
     gradients = {}
     for name, original, which in (("grad_x", x, _GRAD_X), ("grad_y", y, _GRAD_Y)):
-        if isinstance(original, _SCALARS):
+        if _no_gradient(original):
             continue
         gradients[name] = _gradient("divide.backward", which, G, X if which == _GRAD_Y else None, Y, operand(original).array, shape, fmt, dtype,
                                     rounding, overflow, workers)
@@ -458,8 +476,9 @@ def divide(x, y, *, dtype: Format | str | None = None, rounding: Rounding = Roun
     halfway between two values, which may round either way. A complex quotient's tolerance bounds
     Smith's method, with or without fused multiply-adds; it is large where one part of the
     quotient nearly cancels, where a correct implementation of that method can be that far
-    off. ``x`` and ``y`` may also be earlier results, as ``Result`` describes. Proof:
-    ``proofs/divide.md``.
+    off. ``x`` and ``y`` may also be earlier results, as ``Result`` describes. A scalar operand, or one of shape ()
+    beside an array with dimensions, is taken by its value; PyTorch's CPU reads it first, as
+    ``divide_held_scalar`` describes. Proof: ``proofs/divide.md``.
     """
     x, y = _sources(x, y)
 
@@ -484,6 +503,23 @@ def reciprocal(x, *, dtype: Format | str | None = None, rounding: Rounding = Rou
 
 divide.backward = _divide_backward
 reciprocal.backward = _reciprocal_backward
+
+
+def divide_held_scalar(held) -> HeldPairAlgorithm:
+    """``divide`` with its scalar operand first rounded to nearest even to ``held``, forward and backward
+    (``HeldPairAlgorithm``; ``proofs/divide.md``, Held scalars). Real floating-point operands. PyTorch's CPU (2.15.0)
+    beside a float16 or bfloat16 array:
+
+    - a divisor that is a Python float or a CPU tensor of shape (): ``"float32"``, read in float32 by its true
+      division's scalar path (``div_true_kernel``) whatever the query's ``compute``, with the default ``compute``; a
+      bfloat16 array's gradient of a divisor of shape () with ``compute="bfloat16"``;
+    - a dividend of shape (): ``"operand"``, cast to the array's format first (a float64 value reaches bfloat16
+      through float32 everywhere, and float16 through float32 on Linux and Windows: ``("float32", "operand")``), with
+      any ``compute``.
+
+    Beside a float32 or float64 array both are the array's format, ``"operand"``. ``"compute"`` follows the query's
+    ``compute``, so it is float32 only with the default compute of the 16-bit formats."""
+    return HeldPairAlgorithm("divide", "divide_held_scalar", held, divide, divide.backward)
 
 
 class ReciprocalEstimate(EstimateAlgorithm):
@@ -521,4 +557,4 @@ def reciprocal_estimate() -> ReciprocalEstimate:
     return ReciprocalEstimate()
 
 
-__all__ = ["divide", "reciprocal", "reciprocal_estimate", "ReciprocalEstimate"]
+__all__ = ["divide", "divide_held_scalar", "reciprocal", "reciprocal_estimate", "ReciprocalEstimate"]

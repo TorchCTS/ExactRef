@@ -7,7 +7,7 @@ from collections.abc import Sequence
 from fractions import Fraction
 
 from .. import _native
-from .._array import Array, as_parts_layout, interleave_elements, take_elements
+from .._array import Array, as_parts_layout, joined_elements, take_elements
 from ..convert import asarray
 from ..formats import (
     ComplexFormat,
@@ -249,18 +249,21 @@ def stacked(operands: list, shape: tuple) -> Operand:
     in turn), as one operand of ``shape``."""
     if len({(x.array.dtype, x.array.size) for x in operands}) != 1:
         raise RuntimeError(f"internal error: stacked operands of {', '.join(f'{x.array.dtype.name} {x.array.shape}' for x in operands)}")
+    size, count = operands[0].array.size, len(operands)
+    positions = _native.strided_positions((size, count), (1, size))  # element i of operand j at j * size + i
+
     def stacked_bounds(compute, ulps, flush, standard, workers=None):
         found = [None if x._bounds is None else x._bounds(compute, ulps, flush, standard, workers) for x in operands]
         if all(f is None for f in found):
             return None
-        return Bounds.interleaved([exact_bounds(x.array) if f is None else f for x, f in zip(operands, found)], shape)
+        return Bounds.joined([exact_bounds(x.array) if f is None else f for x, f in zip(operands, found)], positions, shape)
 
     def stacked_normal(compute, flush, workers=None):
-        return interleave_elements([x.normal(compute, flush, workers) for x in operands], shape)
+        return joined_elements([x.normal(compute, flush, workers) for x in operands], positions, shape)
 
     bounds = stacked_bounds if any(x._bounds is not None for x in operands) else None
     normal = stacked_normal if any(x._normal is not None for x in operands) else None
-    return Operand(interleave_elements([x.array for x in operands], shape), bounds, normal, any(x.uncertain for x in operands))
+    return Operand(joined_elements([x.array for x in operands], positions, shape), bounds, normal, any(x.uncertain for x in operands))
 
 
 _STANDARD = {
@@ -272,21 +275,17 @@ _STANDARD = {
 
 def concatenated(first: Operand, second: Operand) -> Operand:
     """Two operands of one dtype as one flat operand: ``first``'s elements, then ``second``'s."""
-    n1, n2 = first.array.size, second.array.size
-    total = (n1 + n2,)
-
-    def flat(array: Array) -> bytes:
-        return bytes(take_elements(array, range(array.size), (array.size,)).buffer)  # little-endian
+    total = (first.array.size + second.array.size,)
+    positions = range(total[0])
 
     def both(a: Array, b: Array) -> Array:
-        return Array(a.dtype, total, flat(a) + flat(b))
+        return joined_elements([a, b], positions, total)
 
     def bounds(compute, ulps, flush, standard, workers=None):
         found = [None if x._bounds is None else x._bounds(compute, ulps, flush, standard, workers) for x in (first, second)]
         if found == [None, None]:
             return None
-        found = [exact_bounds(x.array) if f is None else f for x, f in zip((first, second), found)]
-        return Bounds(*(both(a, b) for a, b in zip(found[0]._arrays(), found[1]._arrays())))
+        return Bounds.joined([exact_bounds(x.array) if f is None else f for x, f in zip((first, second), found)], positions, total)
 
     def normal(compute, flush, workers=None):
         return both(first.normal(compute, flush, workers), second.normal(compute, flush, workers))
@@ -336,31 +335,89 @@ def integers_read_as(X: Operand, fmt: FloatFormat) -> Operand:
     reference is theirs, with a radius per element covering the conversion rounded to nearest, both directly and
     through float32 (as PyTorch converts to its 16-bit formats), 0 where ``fmt`` holds the integer, and an infinity's
     flag where the conversion overflows; the converted values (through float32 for a format float32 holds) are the
-    normal ones. An earlier result's integers are exact (integer arithmetic is), and keep no bounds of their own."""
+    normal ones. An earlier result's stored integers lie in its range [l, h], and the conversion rounds monotonically,
+    so each converted value lies between the ends' conversions: the radius is the result's own plus the larger of the
+    ends' conversion gaps, rounded up, with the result's flags and the ends'; its normal values are converted."""
     array = X.array
     through = fmt != float32 and holds(float32, fmt)
     limit = 2**fmt.precision
-    errors = None
     # every integer of magnitude at most 2**precision converts exactly: only a wider dtype needs the per-element gaps
-    if -array.dtype.min_value > limit or array.dtype.max_value > limit:
-        found = _native.conversion_gaps(bytes(array.buffer), array.byteorder == "big", array.dtype._layout, fmt._layout,
+    wide = -array.dtype.min_value > limit or array.dtype.max_value > limit
+
+    def gaps(values: Array) -> tuple | None:
+        # per element the conversion's distance from the integer (float64, rounded up) and its flags; None: all exact
+        if not wide:
+            return None
+        found = _native.conversion_gaps(bytes(values.buffer), values.byteorder == "big", values.dtype._layout, fmt._layout,
                                         float32._layout if through else None, float64._layout)
-        if found is not None:
-            errors = (Array(float64, array.shape, found[0]), Array(uint8, array.shape, found[1]))
-    converted = []
+        return None if found is None else (Array(float64, values.shape, found[0]), Array(uint8, values.shape, found[1]))
+
+    errors = gaps(array)
 
     def bounds(compute, ulps, flush, standard, workers=None):
-        if errors is None:
-            return None
-        return Bounds(errors[0], array, array, errors[1])
+        own = X.bounds(compute, ulps, flush, standard, workers) if X.uncertain else None
+        if own is None:
+            return None if errors is None else Bounds(errors[0], array, array, errors[1])
+        ends = [found for found in (gaps(own.low), gaps(own.high)) if found is not None]
+        if not ends:
+            return own
+        widest = [max(g) for g in zip(*(_floats(found[0]) for found in ends))]
+        radius = [_sum_up(r, g) for r, g in zip(_floats(own.tolerance), widest)]
+        flags = bytearray(own.flags.buffer)
+        for found in ends:
+            flags = bytearray(a | b for a, b in zip(flags, found[1].buffer))
+        return Bounds(Array.from_values(float64, array.shape, radius), own.low, own.high, Array(uint8, array.shape, bytes(flags)))
+
+    converted = []
 
     def normal(compute, flush, workers=None):
+        if X.uncertain:
+            found = X.normal(compute, flush, workers)
+            return asarray(asarray(found, float32) if through else found, fmt)
         # converted once, on the first call
         if not converted:
             converted.append(asarray(asarray(array, float32) if through else array, fmt))
         return converted[0]
 
-    return Operand(array, bounds, normal, earlier=errors is not None)
+    return Operand(array, bounds, normal, earlier=X.uncertain or errors is not None)
+
+
+def _floats(values: Array) -> list:
+    """A float64 array's elements as Python floats, in row-major order."""
+    return values.reshape((values.size,)).tolist()
+
+
+def _sum_up(a: float, b: float) -> float:
+    """a + b rounded up in float64 (a radius plus a gap); an infinity or NaN stays as it is."""
+    if not (math.isfinite(a) and math.isfinite(b)):
+        return a + b
+    found = a + b
+    if Fraction(found) < Fraction(a) + Fraction(b):
+        found = math.nextafter(found, math.inf)
+    return found
+
+
+def index_array(op: str, x, what: str) -> Array:
+    """An operand that selects (indices, offsets, a class-index target) as exact data: an earlier result's stored
+    integers may differ from its values, and a selection that may differ is not modeled, so it raises TypeError, as
+    ``asarray`` does for ``gather`` and ``index_select``; ``result.rounded`` takes its stored values as exact."""
+    X = operand(x)
+    if X.uncertain:
+        raise TypeError(f"{op}'s {what} must be exact data, not an earlier result; pass result.rounded to use its stored values")
+    return X.array
+
+
+def bools_as_integers(X: Operand) -> Operand:
+    """A bool operand as the integers 0 and 1 in uint8, an earlier result's bounds carried (False 0, True 1); any other
+    operand as it is."""
+    if X.array.dtype.kind != "bool":
+        return X
+
+    def counted(values: Array) -> Array:
+        # a bool's byte is 0 or 1, which uint8 reads as the integer
+        return Array(uint8, values.shape, bytes(values.buffer))
+
+    return X._mapped(counted, lambda found: Bounds(found.tolerance, counted(found.low), counted(found.high), found.flags))
 
 
 def integers_in(X: Operand, fmt: FloatFormat) -> Operand:
@@ -581,9 +638,9 @@ def operand(x) -> Operand:
 
 
 def unflagged_radius(x: Operand, compute, ulps, flush: bool, standard: str, workers=None) -> Array | None:
-    """``x.radius``, with inf where a stored value may be non-finite (``marks``): for the
-    operations whose exp or division can turn such a value back into a finite one, which
-    then give no bound there (attention, matrix_exp)."""
+    """``x.radius``, with inf where a stored part may be non-finite: for kernels that
+    take radii alone and give no bound where they read such a part."""
+    x = x.settled(compute, ulps, flush, standard, workers)
     radius, marks = x.radius(compute, ulps, flush, standard, workers), x.marks(compute, ulps, flush, standard, workers)
     if marks is None:
         return radius

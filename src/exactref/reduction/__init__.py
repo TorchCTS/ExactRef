@@ -1,5 +1,5 @@
 """Reductions (category ``reduction``)."""
 
-from . import arithmetic
+from . import arithmetic, extrema, logical
 
-__all__ = ["arithmetic"]
+__all__ = ["arithmetic", "extrema", "logical"]

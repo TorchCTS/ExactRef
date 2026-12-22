@@ -143,7 +143,7 @@ elsewhere:
   hands to its own kernels instead (`_select_batch_norm_backend` takes cuDNN
   only for N <= 880801 in training), whose statistics `cuda_tree` models; and
   in evaluation: cuDNN then runs its inference kernel, which
-  `cudnn-batchnorm-model.md` does not map.
+  is not mapped.
 - Both in training, forward and backward, for an input of 2**31 - 1
   elements or more: PyTorch hands cuDNN only fewer (`_select_batch_norm_backend`,
   some cuDNN kernels index in 32 bits), and `batch_norm_choose_impl` then
@@ -176,8 +176,8 @@ without weight; fma(x - m, invstd, b) with a bias alone), except under
 `singleread`, whose output is the folded y = fma(x, s, fl(b - fl(m s))), s =
 fl(w invstd): the default's alpha and beta form.
 
-The backward takes each kernel's own steps (`Normalization.cuh`,
-`cudnn-batchnorm-model.md`), on the mean and invstd as the method holds them,
+The backward takes each kernel's own steps (`Normalization.cuh`, and
+cuDNN's as `var.md`, The combination lemma, maps them), on the mean and invstd as the method holds them,
 from SA = the channel's sum of g and SB = its sum of g fl(x - m), each over
 the kernel's tree (below), d = fl(x - m), and r = fl(1 / n), each <a b + c>
 fused or the product rounded first:

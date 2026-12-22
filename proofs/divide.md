@@ -461,6 +461,21 @@ element is a sum, whose exact zero is +0 (-0 when rounding toward -inf), as
 divisions by this file's formulas and the products by `multiply.md`'s, each
 by IEEE rules on exact values.
 
+## Held scalars
+
+`divide_held_scalar(H)` is the held pair of `foundations.md` (A scalar parameter, Held pairs): its scalar operand s, a
+Python float or a floating-point array of shape () beside a floating-point array with dimensions, is read as s' =
+fl_H(s), and the model above runs on x and s'. Its bounds are measured from the reference at s by Lemma 3, so the
+tolerance holds the scalar's rounding. An array s's gradient is the backward at (x, s'), in s's format, with its copy
+sums. PyTorch 2.15.0's CPU beside a float16 or bfloat16 array reads a divisor of shape () or a Python scalar divisor
+in float32 (`div_true_kernel`'s scalar path, How a number reaches a 16-bit type, path (1)), H = float32, and a
+dividend of shape () in the array's format, H = the operands' format; at 4096 elements and 0.3 as a float64 or float32
+operand these cover its forward and gradients, a bfloat16 array's gradient of a divisor of shape () with compute
+bfloat16. Where H is the operands' format, a float64 operand reaches a bfloat16 array's format through float32 on every
+platform (How a number reaches a 16-bit type, path (2)), H = (float32, the operands' format), and reaches float16 so on
+Linux and Windows; at s = 1 + 2**-8 + 2**-30, where the two readings differ, that reading covers the same outputs
+over 5 seeds.
+
 ## reciprocal
 
 `reciprocal(x)` is `divide(1, x)`, with 1 taken by its value. Its backward

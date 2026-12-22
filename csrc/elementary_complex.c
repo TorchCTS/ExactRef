@@ -679,21 +679,6 @@ static int glibc_t(const floatfmt *c, int halve, int64_t *t) {
    for that function's ulps, and every operation's within Lemma 1 of a correct rounding or is left unrounded, which
    also holds a product fused into the sum that follows it. */
 
-#define L_EXP 0
-#define L_EXPM1 1
-#define L_LOG 2
-#define L_LOG1P 3
-#define L_COS 4
-#define L_SIN 5
-#define L_TAN 6
-#define L_SINH 7
-#define L_COSH 8
-#define L_TANH 9
-#define L_HYPOT 10
-#define L_ATAN2 11
-#define L_SQRT 12
-#define L_COUNT 13
-
 typedef struct {
     const floatfmt *compute;
     int64_t w;
@@ -5274,15 +5259,44 @@ static sclass sc_neg(sclass a) {
     return a;
 }
 
+/* a + b for two finite terms where one is 0 (all Annex G's recovery below needs) */
+static sclass sc_add_finite(sclass a, sclass b) {
+    if (a.t == SC_ZERO && b.t == SC_ZERO) {
+        sclass r = {SC_ZERO, a.neg && b.neg};
+        return r;
+    }
+    if (a.t == SC_ZERO) return b;
+    if (b.t == SC_ZERO) return a;
+    sclass r = {SC_NAN, 0}; /* two nonzero terms: not reached (one part of log z is 0 wherever the recovery runs) */
+    if (a.neg == b.neg) r.t = SC_VALUE, r.neg = a.neg;
+    return r;
+}
+
+/* Annex G's box of a factor with an infinite part (G.5.1): an infinite part becomes 1, a finite one 0, with its sign */
+static sclass sc_box(sclass a) {
+    sclass r = {a.t == SC_INF ? SC_VALUE : SC_ZERO, a.t == SC_NAN ? 0 : a.neg};
+    return r;
+}
+
+/* INFINITY times a finite class: an infinity of its sign, NaN for a zero */
+static sclass sc_inf_times(sclass a) {
+    int zero = a.t == SC_ZERO || a.t == SC_NAN;
+    sclass r = {zero ? SC_NAN : SC_INF, zero ? 0 : a.neg};
+    return r;
+}
+
 static sclass sc_of(const value *v) {
     sclass r = {v->kind == VALUE_NAN ? SC_NAN : v->kind == VALUE_INFINITE ? SC_INF : v->v.m.n ? SC_VALUE : SC_ZERO, v->kind == VALUE_NAN ? 0 : v->neg};
     return r;
 }
 
-/* z**w for a non-finite z or w (no NaN, z != 0 and z != 1, w != 0): the composition exp(w log z), with Annex G's
-   values for log and exp and IEEE 754's rules for the product's terms. Each part of the product has a term that is
-   not finite, so only signs and zeros of log z's parts matter. */
-static int cpow_composed(cpart *part, const value *a, const value *b, const value *c, const value *d, int64_t p, cwork *k) {
+/* z**w for a non-finite z or w (no NaN, z != 1, w != 0), or z = 0 with Re w = 0 or an infinite Im w: the composition
+   exp(w log z), with Annex G's values for log and exp (log 0 = -inf + i arg z) and IEEE 754's rules for the product's
+   terms. Each part of the product has a term that is not finite, so only signs and zeros of log z's parts matter. With
+   annex_g, the product is Annex G's (G.5.1, glibc's and libc++'s): where both its parts are NaN, each factor with an
+   infinite part is boxed (an infinite part 1, a finite one 0, signs kept) and each part is INFINITY times the boxed
+   factors' product; there one part of log z is 0, so each sum has a zero term and its sign is the other's. */
+static int cpow_composed(cpart *part, const value *a, const value *b, const value *c, const value *d, int64_t p, int annex_g, cwork *k) {
     sclass lr, li, C = sc_of(c), D = sc_of(d);
     int a_inf = a->kind == VALUE_INFINITE, b_inf = b->kind == VALUE_INFINITE, rc = 0;
     if (a_inf || b_inf) {
@@ -5292,19 +5306,33 @@ static int cpow_composed(cpart *part, const value *a, const value *b, const valu
         li.t = zero_angle ? SC_ZERO : SC_VALUE;
         li.neg = b->neg;
     } else {
-        /* log |z| against 0 by |z|**2 against 1; the angle */
-        if ((rc = dyad_mul_exact(&k->S, &a->v, &a->v)) || (rc = dyad_mul_exact(&k->tmp, &b->v, &b->v)) || (rc = dyad_add_exact(&k->S, &k->S, &k->tmp)) ||
-            (rc = dyad_set_si(&k->tmp, 1, 0)))
-            return rc;
-        int side = dyad_cmp(&k->S, &k->tmp);
-        lr.t = side ? SC_VALUE : SC_ZERO;
-        lr.neg = side < 0;
+        if (!a->v.m.n && !b->v.m.n) {
+            /* log 0 = -inf */
+            lr.t = SC_INF;
+            lr.neg = 1;
+        } else {
+            /* log |z| against 0 by |z|**2 against 1 */
+            if ((rc = dyad_mul_exact(&k->S, &a->v, &a->v)) || (rc = dyad_mul_exact(&k->tmp, &b->v, &b->v)) ||
+                (rc = dyad_add_exact(&k->S, &k->S, &k->tmp)) || (rc = dyad_set_si(&k->tmp, 1, 0)))
+                return rc;
+            int side = dyad_cmp(&k->S, &k->tmp);
+            lr.t = side ? SC_VALUE : SC_ZERO;
+            lr.neg = side < 0;
+        }
+        /* the angle: +-0 at +0 +- 0i, +-pi at -0 +- 0i */
         int zero_angle = !b->v.m.n && !a->neg;
         li.t = zero_angle ? SC_ZERO : SC_VALUE;
         li.neg = b->neg;
     }
     /* w log z = (c lr - d li) + (c li + d lr) i */
     sclass re = sc_add(sc_mul(C, lr), sc_neg(sc_mul(D, li))), im = sc_add(sc_mul(C, li), sc_mul(D, lr));
+    if (annex_g && re.t == SC_NAN && im.t == SC_NAN) {
+        sclass bc = C, bd = D, br = lr, bi = li;
+        if (C.t == SC_INF || D.t == SC_INF) bc = sc_box(C), bd = sc_box(D);
+        if (lr.t == SC_INF || li.t == SC_INF) br = sc_box(lr), bi = sc_box(li);
+        re = sc_inf_times(sc_add_finite(sc_mul(bc, br), sc_neg(sc_mul(bd, bi))));
+        im = sc_inf_times(sc_add_finite(sc_mul(bc, bi), sc_mul(bd, br)));
+    }
     value u, v;
     dyad_init(&u.v);
     dyad_init(&v.v);
@@ -5426,12 +5454,14 @@ static int cpow_finite(cpart *part, int *again, const value *a, const value *b, 
 }
 
 /* The reference of elements i0 .. i1 - 1 of z**w (proofs/pow.md, Complex inputs, Special values): z**0 = 1 for every z
-   and 1**w = 1 for every w, NaN included; a NaN part elsewhere gives NaN; at z = 0, 0 for Re w > 0, +inf for a real
-   w < 0, NaN for the rest; a finite power by cpow_finite; the other non-finite operands by the composition
-   exp(w log z). Two parts per element. */
+   and 1**w = 1 for every w, NaN included; a NaN part elsewhere gives NaN; at z = 0, with both parts of w infinite 0 for
+   Re w = +inf and NaN for Re w = -inf, with Im w finite 0 for Re w > 0 and the infinity +inf + NaN i for Re w < 0, and
+   the composition exp(w log z) for the rest; a finite power by cpow_finite; the other non-finite operands by the
+   composition. Two parts per element. With product 1 or 2, the composition by IEEE 754's (1) or Annex G's (2) complex
+   product wherever it differs: at z = 0 with both parts of w infinite too. */
 int complex_pow_reference(unsigned char *enc, unsigned char *flags, unsigned char *mids, const partfmt *pz, const unsigned char *z, int z_big,
                           const partfmt *pw, const unsigned char *wv, int w_big, size_t i0, size_t i1, const floatfmt *out, size_t size, int rnd,
-                          int ovf, int64_t cap, size_t *at) {
+                          int ovf, int64_t cap, int product, size_t *at) {
     value a, b, c, d;
     value *vs[] = {&a, &b, &c, &d};
     for (int s = 0; s < 4; s++) dyad_init(&vs[s]->v);
@@ -5463,20 +5493,26 @@ int complex_pow_reference(unsigned char *enc, unsigned char *flags, unsigned cha
             set_special(&part[0], VALUE_NAN, 0);
             set_special(&part[1], VALUE_NAN, 0);
         } else if (z_zero) {
-            int c_pos = c.kind == VALUE_INFINITE ? !c.neg : c.v.m.n && !c.neg, d_zero = d.kind == VALUE_FINITE && !d.v.m.n;
+            int c_pos = c.kind == VALUE_INFINITE ? !c.neg : c.v.m.n && !c.neg;
             int c_neg = c.kind == VALUE_INFINITE ? c.neg : c.v.m.n && c.neg;
-            if (c_pos) {
+            int c_inf = c.kind == VALUE_INFINITE, d_inf = d.kind == VALUE_INFINITE;
+            if (c_inf && d_inf && product) {
+                rc = cpow_composed(part, &a, &b, &c, &d, first, product == 2, &k);
+            } else if (c_inf && d_inf) {
+                set_special(&part[0], c_pos ? VALUE_FINITE : VALUE_NAN, 0);
+                set_special(&part[1], c_pos ? VALUE_FINITE : VALUE_NAN, 0);
+            } else if (!d_inf && c_pos) {
                 set_special(&part[0], VALUE_FINITE, 0);
                 set_special(&part[1], VALUE_FINITE, 0);
-            } else if (c_neg && d_zero) {
+            } else if (!d_inf && c_neg) {
+                /* an infinity (the bounds take any value with an infinite real part) */
                 set_special(&part[0], VALUE_INFINITE, 0);
-                set_special(&part[1], VALUE_FINITE, 0);
-            } else {
-                set_special(&part[0], VALUE_NAN, 0);
                 set_special(&part[1], VALUE_NAN, 0);
+            } else {
+                rc = cpow_composed(part, &a, &b, &c, &d, first, product == 2, &k);
             }
         } else if (!finite) {
-            rc = cpow_composed(part, &a, &b, &c, &d, first, &k);
+            rc = cpow_composed(part, &a, &b, &c, &d, first, product == 2, &k);
         } else {
             special = 0;
         }

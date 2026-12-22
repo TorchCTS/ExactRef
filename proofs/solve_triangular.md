@@ -96,8 +96,17 @@ method, the rounded reciprocal's product, and the textbook formula; a divisor
 below the textbook formula's cutoff leaves the element to the forward bound),
 the flush terms with `flush_to_zero`, and the terms for inputs
 given as results and for a wider compute format. A non-finite element, or
-one whose step reads a non-finite element or input, is covered where
-`may_be()` allows its value.
+one whose step reads a non-finite element or input, is judged by the forward
+bound's range and flags.
+
+An earlier result can allow an infinity or NaN even with a finite midpoint
+and radius zero. The finite residual estimate does not apply to that choice.
+For example, 1 divided by an infinite diagonal is zero. In both the residual
+check and the forward bound the input part then carries infinite radius.
+The step falls back to the forward bound, which allows every value from that
+row on in substitution order for the affected right-hand side. A coefficient
+is common to all right-hand sides. Unread entries, including a unit diagonal,
+contribute nothing. This also applies to the adjoint solve in the backward.
 
 **Every correct implementation is covered.** An implementation computes
 each x'_i by summing b_i and the products of its own earlier outputs in some
@@ -113,7 +122,10 @@ are normal. []
 R the vector of the steps' bounds (complex rows with Lemma Rq's part below the
 normal range, |s'| <= 2 (|b_i| + sum |t_ij| (|x_j| + e_j)) and
 |y| <= |x_i| + e_i; a row whose divisor is below the textbook formula's cutoff,
-and every row after it, unbounded), Z >= |T^-1| (from an approximate inverse at
+or whose divisor's range |t_ii| -+ rho_ii holds 0, and every row after it,
+unbounded; with T an earlier result, G takes its radii's terms of the residual,
+rho_ij |x'_j| for each product and rho_ii |x'_i| for the divisor, besides the
+radii in the masses), Z >= |T^-1| (from an approximate inverse at
 one limb on interval matrices, or two, else <T>^-1 by Higham's Theorem 8.12;
 the reference's stage-2 Z where it computed one), only its lower triangle used, and
 e = (I - M)^-1 Z (r0 + G |x|), an output every element of which is covered

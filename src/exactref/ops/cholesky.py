@@ -15,7 +15,7 @@ from ..exact import ExactArray
 from ..formats import Format, Rounding, _float_codes, _part_format, float64, uint8
 from ..result import Bounds, Result, checked_output
 from . import _positions
-from ._operands import Operand, operand
+from ._operands import Operand, operand, unflagged_radius
 from ._rounding import compute_format, encode_options, output_format, tolerance_ulps
 
 register(
@@ -132,7 +132,7 @@ def _bounds(Ak: Operand, Lk: Array, count: int, n: int, out, options: dict, comp
     """The forward bound (Lemma Fb, ``csrc/cholesky.c``) in the kernel's lower order."""
     parts = 2 if Ak.array.dtype.kind == "complex" else 1
     component, fmt = _part_format(out), _part_format(Ak.array.dtype)
-    ra = Ak.radius(compute, ulps, flush, standard, workers)
+    ra = unflagged_radius(Ak, compute, ulps, flush, standard, workers)
     x = _native.cholesky_bounds(bytes(Ak.array.buffer), Ak.array.byteorder == "big", bytes(Lk.buffer), Lk.byteorder == "big",
                                 None if ra is None else bytes(ra.buffer), ra is not None and ra.byteorder == "big", fmt._layout, component._layout,
                                 float64._layout, compute_format(compute, Ak.array.dtype)._layout, count, n, parts, flush,
@@ -151,7 +151,7 @@ def _check(Ak: Operand, Lk: Array, count: int, n: int, out, compute, ulps, flush
     """The residual check's status per element (``csrc/steps.c``) in the kernel's lower order; code as
     ``triangular._check``'s."""
     parts = 2 if Ak.array.dtype.kind == "complex" else 1
-    ra = Ak.radius(compute, ulps, flush, "any_order" if code == 1 else "normal", workers)
+    ra = unflagged_radius(Ak, compute, ulps, flush, "any_order" if code == 1 else "normal", workers)
     x = _native.cholesky_check(bytes(Ak.array.buffer), Ak.array.byteorder == "big", bytes(Lk.buffer), Lk.byteorder == "big",
                                _part_format(Ak.array.dtype)._layout, _part_format(out)._layout, compute_format(compute, Ak.array.dtype)._layout,
                                float64._layout, None if ra is None else bytes(ra.buffer), ra is not None and ra.byteorder == "big", count, n, parts, flush,

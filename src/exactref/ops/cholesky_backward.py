@@ -12,7 +12,7 @@ from ..exact import ExactArray
 from ..formats import Format, Rounding, _float_codes, _part_format, float64, uint8
 from ..result import Bounds, Result, checked_output
 from . import _positions
-from ._operands import operand
+from ._operands import operand, unflagged_radius
 from ._rounding import compute_format, encode_options, output_format
 from .cholesky import _check_input, _emulate, _lower_positions
 
@@ -67,7 +67,7 @@ def cholesky_backward(A, grad, *, upper: bool = False, L=None, dtype: Format | s
             forward_ref.append(Array(out, (count, n, n), _reference(Ak.array, count, n, out, options, workers, upper)[0]))
         lr = forward_ref[0]
         tl = _parts(_bounds(Ak, lr, count, n, out, options, compute, ulps, flush, standard, workers).tolerance)
-        rg = gk.radius(compute, ulps, flush, standard, workers)
+        rg = unflagged_radius(gk, compute, ulps, flush, standard, workers)
         bx = _native.cholesky_grad_bounds(bytes(lr.buffer), lr.byteorder == "big", bytes(tl.buffer), tl.byteorder == "big", bytes(gk.array.buffer),
                                           gk.array.byteorder == "big", None if rg is None else bytes(rg.buffer), rg is not None and rg.byteorder == "big",
                                           bytes(grad_A.buffer), grad_A.byteorder == "big", fmt._layout, component._layout, float64._layout,
@@ -89,7 +89,7 @@ def cholesky_backward(A, grad, *, upper: bool = False, L=None, dtype: Format | s
         La = checked_output(operand(L).array, out, Aa.shape)
         Lk = take_elements(La, positions, (count, n, n), conjugate=upper)
         Ga = outputs["grad_A"]
-        rg = gk.radius(compute, ulps, flush, standard, workers)
+        rg = unflagged_radius(gk, compute, ulps, flush, standard, workers)
         cx = _native.cholesky_grad_check(bytes(Lk.buffer), Lk.byteorder == "big", bytes(Ga.buffer), Ga.byteorder == "big", bytes(gk.array.buffer),
                                          gk.array.byteorder == "big", component._layout, fmt._layout, float64._layout,
                                          compute_format(compute, Aa.dtype)._layout, None if rg is None else bytes(rg.buffer),

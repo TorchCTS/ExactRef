@@ -28,8 +28,10 @@ itself, rounded once.
 
 **Range.** |log x| is at most 745 for every x a format holds, and next to 1
 it is at least half of |x - 1|, far above every format's smallest normal
-number. So the value overflows no format, and is subnormal only in an O
-narrower than the input's format.
+number but float8_e3m4's (0.25): log(1.0625) = 0.0606 is below it. So the
+value overflows no format, and is subnormal only in an O narrower than the
+input's format or a compute format of float8_e3m4. The bounds are unaffected:
+the model has no exponent limit.
 
 ## The model, uncertain inputs, and the normal answer
 

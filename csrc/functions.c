@@ -1038,3 +1038,514 @@ int atan2_range(dyad *lo, dyad *hi, const dyad *a_lo, const dyad *a_hi, const dy
     dyad_free(&h);
     return rc;
 }
+
+/* ---- The functions of one library call (proofs/hyperbolic.md, proofs/reciprocal_trig.md, proofs/inverse_trig.md,
+   proofs/inverse_hyperbolic.md, proofs/exp2_log2.md, proofs/deg2rad.md): signed enclosures at a dyadic x, each
+   operation rounded down for a lower end and up for an upper one at w = p + 16 bits, on operands that bound their
+   values from the same sides */
+
+#define TRY(e)                                                                                                                                       \
+    do {                                                                                                                                             \
+        if ((rc = (e))) goto done;                                                                                                                   \
+    } while (0)
+
+/* lo = hi = s 2**e: a point beyond every format (e = +-4 EXACT_LIMIT), which stands for a value past it */
+static int far_point(dyad *lo, dyad *hi, int neg, int64_t e) {
+    int rc = dyad_set_si(lo, neg ? -1 : 1, e);
+    return rc ? rc : dyad_copy(hi, lo);
+}
+
+/* [lo, hi] = -[lo, hi] */
+static int negate_ends(dyad *lo, dyad *hi) {
+    dyad t;
+    dyad_init(&t);
+    int rc = dyad_neg(&t, lo);
+    if (!rc) rc = dyad_neg(lo, hi);
+    if (!rc) rc = dyad_copy(hi, &t);
+    dyad_free(&t);
+    return rc;
+}
+
+/* [lo, hi] = the magnitudes of a one-signed interval [l, h]; *neg its sign, *ok 0 where it holds 0 */
+static int magnitude_of(dyad *lo, dyad *hi, int *neg, int *ok, const dyad *l, const dyad *h) {
+    *neg = dyad_sign(h) < 0;
+    if (!*neg && dyad_sign(l) <= 0) {
+        *ok = 0;
+        return 0;
+    }
+    int rc = *neg ? dyad_neg(lo, h) : dyad_copy(lo, l);
+    return rc ? rc : *neg ? dyad_neg(hi, l) : dyad_copy(hi, h);
+}
+
+/* ln 2 (b = 2) or ln 10 (b = 10) in [lo, hi]: Lemma Q, or Lemma Y at the dyadic 10 */
+static int ln_base_bounds(dyad *lo, dyad *hi, int b, int64_t w) {
+    if (b == 2) return ln2_bounds(lo, hi, w);
+    dyad ten;
+    dyad_init(&ten);
+    int rc = dyad_set_si(&ten, 10, 0);
+    if (!rc) rc = log_end(lo, &ten, w, 0);
+    if (!rc) rc = log_end(hi, &ten, w, 1);
+    dyad_free(&ten);
+    return rc;
+}
+
+/* tanh a in [lo, hi] for a dyadic a > 0 below 2**EXP_FAR_BITS: E / (E + 2) with E = exp(2 a) - 1 (Lemma J), which
+   grows with E */
+static int tanh_magnitude(dyad *lo, dyad *hi, const dyad *a, int64_t w) {
+    dyad d, el, eh, t;
+    dyad *ds[] = {&d, &el, &eh, &t};
+    for (size_t i = 0; i < sizeof ds / sizeof *ds; i++) dyad_init(ds[i]);
+    int rc = 0;
+    TRY(dyad_copy(&d, a));
+    TRY(dyad_shift(&d, 1));
+    TRY(expm1_bounds(&el, &eh, &d, w));
+    TRY(dyad_set_si(&d, 2, 0));
+    TRY(dyad_add(&t, &el, &d, w, 1));
+    TRY(dyad_div(lo, &el, &t, w, 0));
+    TRY(dyad_add(&t, &eh, &d, w, 0));
+    TRY(dyad_div(hi, &eh, &t, w, 1));
+done:
+    for (size_t i = 0; i < sizeof ds / sizeof *ds; i++) dyad_free(ds[i]);
+    return rc;
+}
+
+/* The magnitude of a hyperbolic function at a = |x| > 0 below 2**EXP_FAR_BITS (proofs/hyperbolic.md), p the
+   enclosure's precision (coth's far form) */
+static int hyperbolic_magnitude(dyad *lo, dyad *hi, int fn, const dyad *a, int64_t p, int64_t w) {
+    dyad one, two, al, ah, t, u, v;
+    dyad *ds[] = {&one, &two, &al, &ah, &t, &u, &v};
+    for (size_t i = 0; i < sizeof ds / sizeof *ds; i++) dyad_init(ds[i]);
+    int rc = 0;
+    TRY(dyad_set_si(&one, 1, 0));
+    TRY(dyad_set_si(&two, 2, 0));
+    if (fn == FN_COSH) {
+        /* h(E) = (E + 1 / E) / 2 at E = exp(a), E_lo no lower than 1, the value no lower than 1 */
+        TRY(exp_end(&al, a, w, 0));
+        TRY(exp_end(&ah, a, w, 1));
+        if (dyad_cmp(&al, &one) < 0) TRY(dyad_copy(&al, &one));
+        TRY(dyad_div(&t, &one, &al, w, 0));
+        TRY(dyad_add(lo, &al, &t, w, 0));
+        TRY(dyad_div(&t, &one, &ah, w, 1));
+        TRY(dyad_add(hi, &ah, &t, w, 1));
+        TRY(dyad_shift(lo, -1));
+        TRY(dyad_shift(hi, -1));
+        if (dyad_cmp(lo, &one) < 0) TRY(dyad_copy(lo, &one));
+    } else if (fn == FN_SINH) {
+        /* (A + A / (1 + A)) / 2 at A = exp(a) - 1, no lower than a */
+        TRY(expm1_bounds(&al, &ah, a, w));
+        TRY(dyad_add(&t, &one, &al, w, 1));
+        TRY(dyad_div(&u, &al, &t, w, 0));
+        TRY(dyad_add(lo, &al, &u, w, 0));
+        TRY(dyad_add(&t, &one, &ah, w, 0));
+        TRY(dyad_div(&u, &ah, &t, w, 1));
+        TRY(dyad_add(hi, &ah, &u, w, 1));
+        TRY(dyad_shift(lo, -1));
+        TRY(dyad_shift(hi, -1));
+        if (dyad_cmp(lo, a) < 0) TRY(dyad_copy(lo, a));
+    } else if (fn == FN_SECH) {
+        /* 2 e / (1 + e**2) at e = exp(-a), e_hi no higher than 1, the value no higher than 1 */
+        TRY(dyad_neg(&v, a));
+        TRY(exp_end(&al, &v, w, 0));
+        TRY(exp_end(&ah, &v, w, 1));
+        if (dyad_cmp(&ah, &one) > 0) TRY(dyad_copy(&ah, &one));
+        TRY(dyad_mul(&t, &al, &al, w, 1));
+        TRY(dyad_add(&t, &t, &one, w, 1));
+        TRY(dyad_div(lo, &al, &t, w, 0));
+        TRY(dyad_mul(&t, &ah, &ah, w, 0));
+        TRY(dyad_add(&t, &t, &one, w, 0));
+        TRY(dyad_div(hi, &ah, &t, w, 1));
+        TRY(dyad_shift(lo, 1));
+        TRY(dyad_shift(hi, 1));
+        if (dyad_cmp(hi, &one) > 0) TRY(dyad_copy(hi, &one));
+    } else if (fn == FN_CSCH) {
+        /* 1 / A + 1 / (A + 2) at A = exp(a) - 1, both terms falling as A grows; no higher than 1 / a */
+        TRY(expm1_bounds(&al, &ah, a, w));
+        TRY(dyad_div(&t, &one, &ah, w, 0));
+        TRY(dyad_add(&u, &ah, &two, w, 1));
+        TRY(dyad_div(&u, &one, &u, w, 0));
+        TRY(dyad_add(lo, &t, &u, w, 0));
+        TRY(dyad_div(&t, &one, &al, w, 1));
+        TRY(dyad_add(&u, &al, &two, w, 0));
+        TRY(dyad_div(&u, &one, &u, w, 1));
+        TRY(dyad_add(hi, &t, &u, w, 1));
+        TRY(dyad_div(&t, &one, a, w, 1));
+        if (dyad_cmp(hi, &t) > 0) TRY(dyad_copy(hi, &t));
+    } else {
+        /* coth: 1 + 2 / B at B = exp(2 a) - 1, falling as B grows, no lower than 1 / a; for a >= p, [1, 1 + 2**-(2 p)] */
+        TRY(dyad_set_si(&t, p, 0));
+        if (dyad_cmp(a, &t) >= 0) {
+            TRY(dyad_copy(lo, &one));
+            TRY(dyad_set_si(&t, 1, -2 * p));
+            TRY(dyad_add_exact(hi, &one, &t));
+            goto done;
+        }
+        TRY(dyad_copy(&v, a));
+        TRY(dyad_shift(&v, 1));
+        TRY(expm1_bounds(&al, &ah, &v, w));
+        TRY(dyad_div(&t, &two, &ah, w, 0));
+        TRY(dyad_add(lo, &one, &t, w, 0));
+        TRY(dyad_div(&t, &two, &al, w, 1));
+        TRY(dyad_add(hi, &one, &t, w, 1));
+        TRY(dyad_div(&t, &one, a, w, 0));
+        if (dyad_cmp(lo, &t) < 0) TRY(dyad_copy(lo, &t));
+    }
+done:
+    for (size_t i = 0; i < sizeof ds / sizeof *ds; i++) dyad_free(ds[i]);
+    return rc;
+}
+
+/* lo <= f(x) <= hi for the functions of one library call and their derivatives' factors, at a dyadic x where f is
+   defined, finite, and not an exact case; *ok 0 where this precision does not yet bound it (a divisor's enclosure
+   holding 0). A value past every format is a point beyond it, which stands for the value: cosh, sinh, exp2, and exp10
+   above (their argument's exponential at 2**EXP_FAR_BITS or more), sech and csch below. FN_PI is |x| pi. */
+int elem_bounds(dyad *lo, dyad *hi, int *ok, int fn, const dyad *x, int64_t p) {
+    int64_t w = p + 16;
+    dyad a, one, t, u, l0, l1, c[2], s[2], m0, m1;
+    dyad *ds[] = {&a, &one, &t, &u, &l0, &l1, &c[0], &c[1], &s[0], &s[1], &m0, &m1};
+    for (size_t i = 0; i < sizeof ds / sizeof *ds; i++) dyad_init(ds[i]);
+    int neg = dyad_sign(x) < 0, rc = 0, far = x->m.n && top_bit(x) >= EXP_FAR_BITS, cn = 0, sn = 0;
+    *ok = 1;
+    TRY(dyad_abs(&a, x));
+    TRY(dyad_set_si(&one, 1, 0));
+    switch (fn) {
+    case FN_COSH:
+    case FN_SINH:
+    case FN_SECH:
+    case FN_CSCH:
+    case FN_COTH:
+        if (far && fn != FN_COTH) {
+            TRY(far_point(lo, hi, 0, fn == FN_COSH || fn == FN_SINH ? 4 * EXACT_LIMIT : -4 * EXACT_LIMIT));
+        } else {
+            TRY(hyperbolic_magnitude(lo, hi, fn, &a, p, w));
+        }
+        if (neg && fn != FN_COSH && fn != FN_SECH) TRY(negate_ends(lo, hi));
+        break;
+    case FN_DSECH:
+    case FN_DCSCH:
+    case FN_DCOTH:
+        /* sech tanh, |csch| |coth|, and csch**2, negated */
+        if (far) {
+            TRY(far_point(lo, hi, 0, -4 * EXACT_LIMIT));
+        } else {
+            TRY(hyperbolic_magnitude(&l0, &l1, fn == FN_DSECH ? FN_SECH : FN_CSCH, &a, p, w));
+            if (fn == FN_DSECH) TRY(tanh_magnitude(&m0, &m1, &a, w));
+            else if (fn == FN_DCSCH) TRY(hyperbolic_magnitude(&m0, &m1, FN_COTH, &a, p, w));
+            else {
+                TRY(dyad_copy(&m0, &l0));
+                TRY(dyad_copy(&m1, &l1));
+            }
+            TRY(dyad_mul(lo, &l0, &m0, w, 0));
+            TRY(dyad_mul(hi, &l1, &m1, w, 1));
+        }
+        if (fn != FN_DSECH || !neg) TRY(negate_ends(lo, hi));
+        break;
+    case FN_TAN:
+    case FN_SEC:
+    case FN_CSC:
+    case FN_COT:
+    case FN_DTAN:
+    case FN_DSEC:
+    case FN_DCSC:
+    case FN_DCOT:
+        /* from Lemma Z's cos and sin, cos no higher than 1, each divisor once its enclosure excludes 0 */
+        TRY(cos_sin_bounds(c, s, x, w));
+        if (dyad_cmp(&c[1], &one) > 0) TRY(dyad_copy(&c[1], &one));
+        TRY(magnitude_of(&l0, &l1, &cn, ok, &c[0], &c[1]));
+        if (*ok) TRY(magnitude_of(&m0, &m1, &sn, ok, &s[0], &s[1]));
+        if (!*ok) goto done;
+        if (fn == FN_TAN || fn == FN_COT) {
+            /* |s| / |c|, or |c| / |s| */
+            const dyad *n0 = fn == FN_TAN ? &m0 : &l0, *n1 = fn == FN_TAN ? &m1 : &l1, *d0 = fn == FN_TAN ? &l0 : &m0, *d1 = fn == FN_TAN ? &l1 : &m1;
+            TRY(dyad_div(lo, n0, d1, w, 0));
+            TRY(dyad_div(hi, n1, d0, w, 1));
+            /* tan a > a and cot a < 1 / a for 0 < a < 1 */
+            if (dyad_cmp(&a, &one) < 0 && fn == FN_TAN && dyad_cmp(lo, &a) < 0) TRY(dyad_copy(lo, &a));
+            if (dyad_cmp(&a, &one) < 0 && fn == FN_COT) {
+                TRY(dyad_div(&t, &one, &a, w, 1));
+                if (dyad_cmp(hi, &t) > 0) TRY(dyad_copy(hi, &t));
+            }
+            if (cn != sn) TRY(negate_ends(lo, hi));
+        } else if (fn == FN_SEC || fn == FN_CSC) {
+            const dyad *d0 = fn == FN_SEC ? &l0 : &m0, *d1 = fn == FN_SEC ? &l1 : &m1;
+            TRY(dyad_div(lo, &one, d1, w, 0));
+            TRY(dyad_div(hi, &one, d0, w, 1));
+            /* csc a > 1 / a for 0 < a < 1 */
+            if (dyad_cmp(&a, &one) < 0 && fn == FN_CSC) {
+                TRY(dyad_div(&t, &one, &a, w, 0));
+                if (dyad_cmp(lo, &t) < 0) TRY(dyad_copy(lo, &t));
+            }
+            if (fn == FN_SEC ? cn : sn) TRY(negate_ends(lo, hi));
+        } else {
+            /* 1 / c**2, |s| / c**2, |c| / s**2, 1 / s**2 */
+            int on_cos = fn == FN_DTAN || fn == FN_DSEC;
+            const dyad *d0 = on_cos ? &l0 : &m0, *d1 = on_cos ? &l1 : &m1;
+            const dyad *n0 = fn == FN_DSEC ? &m0 : fn == FN_DCSC ? &l0 : &one, *n1 = fn == FN_DSEC ? &m1 : fn == FN_DCSC ? &l1 : &one;
+            TRY(dyad_mul(&t, d1, d1, w, 1));
+            TRY(dyad_div(lo, n0, &t, w, 0));
+            TRY(dyad_mul(&t, d0, d0, w, 0));
+            TRY(dyad_div(hi, n1, &t, w, 1));
+            if (fn == FN_DTAN && dyad_cmp(lo, &one) < 0) TRY(dyad_copy(lo, &one)); /* sec**2 >= 1 */
+            /* the signs: sec tan that of sin, -csc cot the opposite of cos's, -1 / sin**2 negative */
+            if ((fn == FN_DSEC && sn) || (fn == FN_DCSC && !cn) || fn == FN_DCOT) TRY(negate_ends(lo, hi));
+        }
+        break;
+    case FN_ATAN:
+        /* Lemma K at (x, 1), no higher than |x| in magnitude */
+        TRY(atan2_bounds(lo, hi, &a, &one, w));
+        if (dyad_cmp(hi, &a) > 0) TRY(dyad_copy(hi, &a));
+        if (neg) TRY(negate_ends(lo, hi));
+        break;
+    case FN_ASIN:
+    case FN_ACOS:
+        /* s = sqrt((1 - x)(1 + x)) in [s_lo, s_hi]; asin(a) = atan2(a, s), acos(x) = atan2(s, x) */
+        TRY(dyad_neg(&t, &a));
+        TRY(dyad_add_exact(&t, &one, &t));
+        TRY(dyad_add_exact(&u, &one, &a));
+        TRY(dyad_mul_exact(&t, &t, &u));
+        TRY(dyad_sqrt(&s[0], &t, w, 0));
+        TRY(dyad_sqrt(&s[1], &t, w, 1));
+        if (fn == FN_ASIN) {
+            TRY(atan2_bounds(lo, &t, &a, &s[1], w));
+            TRY(atan2_bounds(&t, hi, &a, &s[0], w));
+            if (dyad_cmp(lo, &a) < 0) TRY(dyad_copy(lo, &a)); /* asin a > a */
+            if (neg) TRY(negate_ends(lo, hi));
+        } else {
+            TRY(atan2_bounds(lo, &t, neg ? &s[1] : &s[0], x, w));
+            TRY(atan2_bounds(&t, hi, neg ? &s[0] : &s[1], x, w));
+        }
+        break;
+    case FN_ASINH:
+        /* log(1 + y), y = a + a**2 / (1 + sqrt(1 + a**2)), no higher than a */
+        TRY(dyad_mul_exact(&u, &a, &a));
+        TRY(dyad_add_exact(&t, &one, &u));
+        TRY(dyad_sqrt(&s[0], &t, w, 0));
+        TRY(dyad_sqrt(&s[1], &t, w, 1));
+        for (int side = 0; side < 2; side++) {
+            TRY(dyad_add_exact(&t, &one, &s[!side]));
+            TRY(dyad_div(&t, &u, &t, w, side));
+            TRY(dyad_add_exact(&t, &t, &a));
+            TRY(dyad_add_exact(&t, &t, &one));
+            TRY(log_end(side ? hi : lo, &t, w, side));
+        }
+        if (dyad_cmp(hi, &a) > 0) TRY(dyad_copy(hi, &a));
+        if (neg) TRY(negate_ends(lo, hi));
+        break;
+    case FN_ACOSH:
+        /* log(x + sqrt((x - 1)(x + 1))) for x > 1 */
+        TRY(dyad_neg(&t, &one));
+        TRY(dyad_add_exact(&t, x, &t));
+        TRY(dyad_add_exact(&u, x, &one));
+        TRY(dyad_mul_exact(&t, &t, &u));
+        for (int side = 0; side < 2; side++) {
+            TRY(dyad_sqrt(&u, &t, w, side));
+            TRY(dyad_add_exact(&u, &u, x));
+            TRY(log_end(side ? hi : lo, &u, w, side));
+        }
+        break;
+    case FN_ATANH:
+        /* log((1 + x) / (1 - x)) / 2 past 1/4, log(1 + 2 x / (1 - x)) / 2 inside; no lower than |x| in magnitude */
+        TRY(dyad_neg(&t, x));
+        TRY(dyad_add_exact(&t, &one, &t));
+        TRY(dyad_set_si(&u, 1, -2));
+        for (int side = 0; side < 2; side++) {
+            dyad *end = side ? hi : lo;
+            if (dyad_cmp(&a, &u) > 0) {
+                TRY(dyad_add_exact(&l0, &one, x));
+                TRY(dyad_div(&l0, &l0, &t, w, side));
+            } else {
+                TRY(dyad_copy(&l0, x));
+                TRY(dyad_shift(&l0, 1));
+                TRY(dyad_div(&l0, &l0, &t, w, side));
+                TRY(dyad_add_exact(&l0, &l0, &one));
+            }
+            TRY(log_end(end, &l0, w, side));
+            TRY(dyad_shift(end, -1));
+        }
+        if (!neg && dyad_cmp(lo, x) < 0) TRY(dyad_copy(lo, x));
+        if (neg && dyad_cmp(hi, x) > 0) TRY(dyad_copy(hi, x));
+        break;
+    case FN_LOGIT:
+    case FN_LOGITC:
+        /* for 0 < x < 1, x != 1/2 (proofs/logit.md, The enclosure): within 1/4 of 1/2 log1p(q), q = (2 x - 1) / (1 - x)
+           between its quotient's ends, both above -1, each end of the logarithm by Lemma Y on the exact sum 1 + q; outside
+           log(x) - log(1 - x), the lower end of one less the upper end of the other */
+        TRY(dyad_neg(&t, x));
+        TRY(dyad_add_exact(&t, &one, &t));
+        TRY(dyad_set_si(&u, -1, -1));
+        TRY(dyad_add_exact(&u, x, &u));
+        TRY(dyad_abs(&u, &u));
+        TRY(dyad_set_si(&l0, 1, -2));
+        if (dyad_cmp(&u, &l0) <= 0) {
+            TRY(dyad_set_si(&u, -1, 0));
+            TRY(dyad_add_exact(&u, x, &u));
+            TRY(dyad_add_exact(&u, x, &u));
+            for (int side = 0; side < 2; side++) {
+                TRY(dyad_div(&m0, &u, &t, w, side));
+                TRY(dyad_add_exact(&m0, &m0, &one));
+                TRY(log_end(side ? hi : lo, &m0, w, side));
+            }
+        } else {
+            for (int side = 0; side < 2; side++) {
+                TRY(log_end(&m0, x, w, side));
+                TRY(log_end(&m1, &t, w, !side));
+                TRY(dyad_neg(&m1, &m1));
+                TRY(dyad_add(side ? hi : lo, &m0, &m1, w, side));
+            }
+        }
+        break;
+    case FN_EXP2:
+    case FN_EXP10:
+    case FN_DEXP2:
+    case FN_DEXP10:
+        /* exp(x ln b) from t = x ln b in [t_lo, t_hi], exact products; times ln b for a derivative */
+        TRY(ln_base_bounds(&l0, &l1, fn == FN_EXP2 || fn == FN_DEXP2 ? 2 : 10, w));
+        TRY(dyad_mul_exact(&m0, x, neg ? &l1 : &l0));
+        TRY(dyad_mul_exact(&m1, x, neg ? &l0 : &l1));
+        if ((m0.m.n && top_bit(&m0) >= EXP_FAR_BITS) || (m1.m.n && top_bit(&m1) >= EXP_FAR_BITS)) {
+            TRY(far_point(lo, hi, 0, neg ? -4 * EXACT_LIMIT : 4 * EXACT_LIMIT));
+            break;
+        }
+        TRY(exp_end(lo, &m0, w, 0));
+        TRY(exp_end(hi, &m1, w, 1));
+        if (fn == FN_DEXP2 || fn == FN_DEXP10) {
+            TRY(dyad_mul(lo, lo, &l0, w, 0));
+            TRY(dyad_mul(hi, hi, &l1, w, 1));
+        }
+        break;
+    case FN_LOG2:
+    case FN_LOG10:
+        /* log(x) / ln b for x > 0, x != 1, each quotient with the divisor's end its sign calls for */
+        TRY(ln_base_bounds(&l0, &l1, fn == FN_LOG2 ? 2 : 10, w));
+        TRY(log_end(&m0, x, w, 0));
+        TRY(log_end(&m1, x, w, 1));
+        TRY(dyad_div(lo, &m0, dyad_sign(&m0) < 0 ? &l0 : &l1, w, 0));
+        TRY(dyad_div(hi, &m1, dyad_sign(&m1) < 0 ? &l1 : &l0, w, 1));
+        break;
+    case FN_DLOG2:
+    case FN_DLOG10:
+        /* 1 / (x ln b) */
+        TRY(ln_base_bounds(&l0, &l1, fn == FN_DLOG2 ? 2 : 10, w));
+        TRY(dyad_mul_exact(&t, &a, &l1));
+        TRY(dyad_div(lo, &one, &t, w, 0));
+        TRY(dyad_mul_exact(&t, &a, &l0));
+        TRY(dyad_div(hi, &one, &t, w, 1));
+        if (neg) TRY(negate_ends(lo, hi));
+        break;
+    case FN_DEG2RAD:
+    case FN_RAD2DEG:
+    case FN_LN2X:
+    case FN_LN10X:
+    case FN_PI:
+        /* |x| times pi / 180, 180 / pi, ln 2, ln 10, or pi */
+        if (fn == FN_LN2X || fn == FN_LN10X) TRY(ln_base_bounds(&l0, &l1, fn == FN_LN2X ? 2 : 10, w));
+        else TRY(pi_bounds(&l0, &l1, w));
+        TRY(dyad_set_si(&t, 180, 0));
+        if (fn == FN_RAD2DEG) {
+            TRY(dyad_mul_exact(&u, &a, &t));
+            TRY(dyad_div(lo, &u, &l1, w, 0));
+            TRY(dyad_div(hi, &u, &l0, w, 1));
+        } else {
+            TRY(dyad_mul_exact(lo, &a, &l0));
+            TRY(dyad_mul_exact(hi, &a, &l1));
+            if (fn == FN_DEG2RAD) {
+                TRY(dyad_div(lo, lo, &t, w, 0));
+                TRY(dyad_div(hi, hi, &t, w, 1));
+            }
+        }
+        if (neg && fn != FN_PI) TRY(negate_ends(lo, hi));
+        break;
+    default:
+        rc = EXACTREF_INTERNAL;
+    }
+done:
+    for (size_t i = 0; i < sizeof ds / sizeof *ds; i++) dyad_free(ds[i]);
+    return rc;
+}
+
+/* t_lo <= 2 pi a / n <= t_hi for every a in [a_lo, a_hi] and an integer n > 0 (proofs/trig_pi.md, The enclosure): each
+   product exact and each quotient rounded outward, with the end of Lemma M's pi that the end's sign calls for */
+int trig_pi_angle(dyad *t_lo, dyad *t_hi, const dyad *a_lo, const dyad *a_hi, const dyad *n, int64_t w) {
+    dyad pl, ph, t;
+    dyad *ds[] = {&pl, &ph, &t};
+    for (size_t i = 0; i < sizeof ds / sizeof *ds; i++) dyad_init(ds[i]);
+    int rc = 0;
+    TRY(pi_bounds(&pl, &ph, w));
+    TRY(dyad_mul_exact(&t, a_lo, dyad_sign(a_lo) >= 0 ? &pl : &ph));
+    TRY(dyad_shift(&t, 1));
+    TRY(dyad_div(t_lo, &t, n, w, 0));
+    TRY(dyad_mul_exact(&t, a_hi, dyad_sign(a_hi) >= 0 ? &ph : &pl));
+    TRY(dyad_shift(&t, 1));
+    TRY(dyad_div(t_hi, &t, n, w, 1));
+done:
+    for (size_t i = 0; i < sizeof ds / sizeof *ds; i++) dyad_free(ds[i]);
+    return rc;
+}
+
+/* lo <= f <= hi at the turns' remainder s = a / n, |s| <= 1/2, n > 0 (proofs/trig_pi.md, The enclosure and The
+   backward), at p bits: sin, cos, or tan of t = 2 pi s for FN_SINPI, FN_COSPI, and FN_TANPI; for the derivatives
+   without the period's sign, cos(t), -sin(t), and 1 / cos(t)**2 times pi scale / n (scale = 2 |Du|, n = |Nu|), and
+   FN_PIRATIO's |a| pi scale / n. Lemma Z over the angle's interval, cos no higher than 1; *ok 0 where a divisor's
+   enclosure holds 0. */
+int trig_pi_bounds(dyad *lo, dyad *hi, int *ok, int fn, const dyad *a, const dyad *n, const dyad *scale, int64_t p) {
+    int64_t w = p + 16;
+    dyad tl, th, one, t, pl, ph, f0, f1, c[2], s[2];
+    dyad *ds[] = {&tl, &th, &one, &t, &pl, &ph, &f0, &f1, &c[0], &c[1], &s[0], &s[1]};
+    for (size_t i = 0; i < sizeof ds / sizeof *ds; i++) dyad_init(ds[i]);
+    int rc = 0;
+    *ok = 1;
+    TRY(dyad_set_si(&one, 1, 0));
+    if (fn == FN_PIRATIO) {
+        TRY(dyad_abs(&f0, a));
+        TRY(dyad_copy(&f1, &f0));
+    } else {
+        TRY(trig_pi_angle(&tl, &th, a, a, n, w));
+        TRY(cos_sin_range(c, s, &tl, &th, w));
+        if (dyad_cmp(&c[1], &one) > 0) TRY(dyad_copy(&c[1], &one));
+        if (fn == FN_SINPI || fn == FN_COSPI) {
+            TRY(dyad_copy(lo, fn == FN_SINPI ? &s[0] : &c[0]));
+            TRY(dyad_copy(hi, fn == FN_SINPI ? &s[1] : &c[1]));
+            goto done;
+        }
+        if ((fn == FN_TANPI || fn == FN_DTANPI) && dyad_sign(&c[0]) <= 0 && dyad_sign(&c[1]) >= 0) {
+            *ok = 0;
+            goto done;
+        }
+        if (fn == FN_TANPI) {
+            /* [s_lo, s_hi] / [c_lo, c_hi] with c one-signed: the four quotients' hull */
+            const dyad *cd[2] = {&c[0], &c[1]};
+            for (int k = 0; k < 4; k++) {
+                TRY(dyad_div(&t, &s[k >> 1], cd[k & 1], w, 0));
+                if (!k || dyad_cmp(&t, lo) < 0) TRY(dyad_copy(lo, &t));
+                TRY(dyad_div(&t, &s[k >> 1], cd[k & 1], w, 1));
+                if (!k || dyad_cmp(&t, hi) > 0) TRY(dyad_copy(hi, &t));
+            }
+            goto done;
+        }
+        if (fn == FN_DSINPI) {
+            TRY(dyad_copy(&f0, &c[0]));
+            TRY(dyad_copy(&f1, &c[1]));
+        } else if (fn == FN_DCOSPI) {
+            TRY(dyad_neg(&f0, &s[1]));
+            TRY(dyad_neg(&f1, &s[0]));
+        } else {
+            /* 1 / c**2 with c one-signed: its magnitudes' ends exchanged */
+            const dyad *near = dyad_sign(&c[0]) > 0 ? &c[0] : &c[1], *far = dyad_sign(&c[0]) > 0 ? &c[1] : &c[0];
+            TRY(dyad_mul(&t, far, far, w, 1));
+            TRY(dyad_div(&f0, &one, &t, w, 0));
+            TRY(dyad_mul(&t, near, near, w, 0));
+            TRY(dyad_div(&f1, &one, &t, w, 1));
+        }
+    }
+    /* times pi scale / n, the factor positive: each end with the factor's end its sign calls for */
+    TRY(pi_bounds(&pl, &ph, w));
+    TRY(dyad_mul_exact(&pl, &pl, scale));
+    TRY(dyad_mul_exact(&ph, &ph, scale));
+    TRY(dyad_div(&tl, &pl, n, w, 0));
+    TRY(dyad_div(&th, &ph, n, w, 1));
+    TRY(dyad_mul(lo, &f0, dyad_sign(&f0) >= 0 ? &tl : &th, w, 0));
+    TRY(dyad_mul(hi, &f1, dyad_sign(&f1) >= 0 ? &th : &tl, w, 1));
+done:
+    for (size_t i = 0; i < sizeof ds / sizeof *ds; i++) dyad_free(ds[i]);
+    return rc;
+}
+#undef TRY

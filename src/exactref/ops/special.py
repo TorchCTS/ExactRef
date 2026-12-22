@@ -17,10 +17,11 @@ from ..result import Bounds, Result, check_ulps
 from ._operands import grad_operand, operand
 from ._paths import ElementwiseAlgorithm
 from ._product_core import combined
-from ._rounding import MAX_PRECISION, bound_precision, compute_format, encode_options, output_format, tolerance_ulps
+from ._rounding import bound_precision, compute_format, encode_options, output_format, tolerance_ulps
 from .any_of import _widest
 from .elementwise import multiply, subtract
-from .functions import _CODES, _TILE, DEFAULT_ULPS, _data, _decided, _forward, _input, _reference
+from .functions import _TILE, DEFAULT_ULPS, _data, _forward, _input, _reference
+from .functions import _product_gradient as _default_gradient  # fl(g D~), erf's default model (proofs/erf.md)
 
 _DERIVATIVES = {"erf": "(2 / sqrt(pi)) e**(-x x)", "erfc": "-(2 / sqrt(pi)) e**(-x x)", "erfcx": "2 x erfcx(x) - 2 / sqrt(pi)"}
 for _name in ("erf", "erfc", "erfcx"):
@@ -115,46 +116,6 @@ def _squared(x, dtype, rounding, overflow, workers, fit_ulps, given_ulps=None) -
         raise NotImplementedError("erfcx's squared method has no normal answer: its fits and exponential are library functions")
 
     return Result("erfcx", "correctly_rounded", {"y": reference.rounded}, {"y": reference.exact}, tolerance, None, normal)
-
-
-def _default_gradient(op: str, x, grad, dtype, rounding, overflow, workers, given_ulps=None) -> Result:
-    """The gradient of ``op`` (erf or erfc) with its default model, fl(g D) (proofs/erf.md, The default model)."""
-    X = operand(x)
-    fmt = X.array.dtype
-    if fmt.kind == "complex":
-        raise TypeError(f"{op} takes real inputs, not {fmt.name}")
-    G = grad_operand(op, grad, X.array.shape, fmt)
-    out = output_format(dtype, fmt)
-    rounded, encodings, exact, codes = _reference(f"{op}.backward", op, G, X, out, rounding, overflow, workers)
-    shape = X.array.shape
-    tiles = _native.tiles(math.prod(shape), _TILE)
-    xd, gd = _data(X.array), _data(G.array)
-
-    def tolerance(compute, ulps, flush, standard, workers=None) -> dict[str, Bounds]:
-        C = compute_format(compute, fmt)
-        u = tolerance_ulps(given_ulps if ulps is None else ulps, DEFAULT_ULPS[op])
-        arguments = (compute, ulps, flush, standard, workers)
-        found = []
-        for O in (G, X):
-            radius, marks = O.radius(*arguments), O.marks(*arguments)
-            found.append(((None, False) if radius is None else (bytes(radius.buffer), radius.byteorder == "big"), None if marks is None else bytes(marks)))
-        w = bound_precision(C, out)
-        calls = [functools.partial(_native.function_gradient_bounds, _CODES[op], *gd, *found[0][0], found[0][1], *xd, *found[1][0], found[1][1], C._layout,
-                                   flush, u.numerator, u.denominator, out._layout, float64._layout, *codes, encodings, w, MAX_PRECISION, i0, i1)
-                 for i0, i1 in tiles]
-        tols, lows, highs, set_flags = _native.joined(_decided(_native.run(calls, workers), f"{op}.backward", shape), 4)
-        b = Bounds(Array(float64, shape, tols), Array(out, shape, lows), Array(out, shape, highs), Array(uint8, shape, set_flags))
-        return {"g": _widest(rounded, [b], workers, hold=True)}
-
-    def normal(compute, flush, workers=None) -> dict[str, Array]:
-        C = compute_format(compute, fmt)
-        xn, gn = _data(X.normal(compute, flush, workers)), _data(G.normal(compute, flush, workers))
-        calls = [functools.partial(_native.function_gradient_normal, _CODES[op], *gn, *xn, C._layout, flush, out._layout, *codes, MAX_PRECISION, i0, i1)
-                 for i0, i1 in tiles]
-        return {"g": Array(out, shape, b"".join(_decided(_native.run(calls, workers), f"{op}.backward", shape)))}
-
-    inner = Result(f"{op}.backward", "correctly_rounded", {"g": rounded}, {"g": exact}, tolerance, None, normal)
-    return combined(f"{op}.backward", {"grad_x": inner})
 
 
 def _formula_gradient(op: str, x, grad, dtype, rounding, overflow, workers, fit_ulps=None, given_ulps=None) -> Result:

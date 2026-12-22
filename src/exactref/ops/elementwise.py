@@ -14,23 +14,27 @@ values, its bounds measured from the operation's reference (Held scalars).
 
 from __future__ import annotations
 
+import math
+import operator
 from collections.abc import Sequence
 from fractions import Fraction
 
 from .._fenv import ieee
 from ..algorithm import Algorithm
-from .._array import Array, as_parts_layout
+from .. import _native
+from .._array import Array, as_parts_layout, take_elements
 from ..boundaries import NO_INTEGER_GRADIENT, OpSpec, Uses, register
 from ..convert import asarray
-from ..formats import FORMATS, ComplexFormat, FloatFormat, Format, Rounding, _part_format, complex64, float64, get_format
+from ..formats import FORMATS, ComplexFormat, FloatFormat, Format, Rounding, _part_format, bool_, complex64, float64, get_format, int64, uint8, uint64
 from ..result import Result, check_kind, check_standard, check_ulps
 from ..values import ComplexValue, FloatValue
 from ._operands import (Operand, _float_value, broadcast_to, concatenated, exact_scalar, folded_operand, grad_operand, holding_format, holds,
                         integer_promotion, integers_in, integers_read_as, is_unit, joint_format, operand, promoted_format, repeated_operand,
                         scalar_operand, stacked, storable)
 from ._rounding import compute_format, encode_options, output_format
-from ._shapes import broadcast_shapes
-from ._product_core import combined, conjugate_scalar, gradient, product, reshaped
+from ._shapes import broadcast_copies, broadcast_shapes
+from ._paths import BinaryAlgorithm
+from ._product_core import chained, combined, conjugate_scalar, gradient, patched, product, renamed, reshaped
 
 _LIMITATIONS = (
     "array operands must be of one kind (integer, floating-point or complex); other mixes are converted by the consumer",
@@ -191,22 +195,53 @@ def _sources(*xs) -> tuple:
     as given, and an array of shape () beside an array with dimensions of a wider kind (an integer
     beside a floating-point or complex one, a floating-point beside a complex one) as its value, a
     scalar, as PyTorch reads it there. An earlier result of shape () stays an operand with its
-    bounds, but for an integer one, whose value is the one stored (integer arithmetic is exact).
+    bounds; an integer one there is read as converted to the arrays' format (their parts' for
+    complex ones), as PyTorch converts a 0-d tensor (``integers_read_as``), its exact value held in
+    float64 (TypeError past 2**53 in magnitude), and gets no gradient.
     The backward is computed from these, so a caller's later change to an input does not reach it."""
     found = tuple(x if isinstance(x, _SCALARS) else operand(x) for x in xs)
-    top = max((_KIND_ORDER.get(X.array.dtype.kind, -1) for X in found if not isinstance(X, _SCALARS) and X.array.ndim), default=-1)
+    lead = [X.array.dtype for X in found if not isinstance(X, _SCALARS) and X.array.ndim]
+    top = max((_KIND_ORDER.get(f.kind, -1) for f in lead), default=-1)
 
-    def by_value(X) -> bool:
-        kind = X.array.dtype.kind
-        return not X.array.ndim and _KIND_ORDER.get(kind, top) < top and (kind == "int" or not X.uncertain)
+    def lower(X) -> bool:
+        return not isinstance(X, _SCALARS) and not X.array.ndim and _KIND_ORDER.get(X.array.dtype.kind, top) < top
 
-    return tuple(exact_scalar(X.array) if not isinstance(X, _SCALARS) and by_value(X) else X for X in found)
+    def read(X):
+        if not lower(X):
+            return X
+        if not X.uncertain:
+            return exact_scalar(X.array)
+        if X.array.dtype.kind != "int":
+            return X
+        if abs(X.array.value(())) > 2**53:
+            raise TypeError(f"an {X.array.dtype.name} earlier result past 2**53 in magnitude beside floating-point or complex arrays "
+                            "needs converting to a floating-point format first (int_to_float)")
+        part = promoted_format([_part_format(f) for f in lead if _KIND_ORDER.get(f.kind) == top])
+        return _IntegerRead(integers_in(integers_read_as(X, part), float64), X)
+
+    return tuple(read(X) for X in found)
+
+
+class _IntegerRead(Operand):
+    """An integer earlier result of shape () read as converted to a floating-point format (``_sources``), with
+    ``origin``, the integer operand, which has no gradient."""
+
+    __slots__ = ("origin",)
+
+    def __init__(self, converted: Operand, origin: Operand) -> None:
+        super().__init__(converted.array, converted._bounds, converted._normal, converted._earlier, converted.held)
+        self.origin = origin
 
 
 def _array_sources(*sources) -> list[Operand]:
     """The sources (``_sources``') that are arrays or earlier results, as operands in their own formats: a backward
-    checks these, as an integer of shape () may be read as a floating-point scalar."""
+    checks these, as an integer of shape () may be read as a floating-point scalar or converted."""
     return [operand(s) for s in sources if not isinstance(s, _SCALARS)]
+
+
+def _no_gradient(source) -> bool:
+    """Whether a source (``_sources``') gets no gradient: a scalar, or an integer earlier result read as converted."""
+    return isinstance(source, (*_SCALARS, _IntegerRead))
 
 
 def _inputs(op: str, *xs, dtype=None, rounding: Rounding = Rounding.NEAREST_EVEN, overflow: str | None = None,
@@ -761,7 +796,7 @@ def _multiply_backward(x, y, grad, *, dtype: Format | str | None = None, roundin
     base = promoted_format([G.array.dtype, fmt])
     gradients = {}
     for name, original, other in (("grad_x", x, Y), ("grad_y", y, X)):
-        if isinstance(original, _SCALARS):
+        if _no_gradient(original):
             continue
         target = operand(original).array
         if fmt.kind == "complex" and other.array.dtype.kind == "int":
@@ -803,7 +838,7 @@ def _add_gradients(op: str, x, y, grad, a, dtype, rounding, overflow, workers) -
     G = grad_operand(op, grad, shape, fmt, operands=_array_sources(x, y))
     gradients = {}
     for name, original, c in (("grad_x", x, FloatValue("finite", False, 1, 0)), ("grad_y", y, conjugate_scalar(a))):
-        if isinstance(original, _SCALARS):
+        if _no_gradient(original):
             continue
 
         def column(gather, width, c=c):
@@ -1017,6 +1052,120 @@ def _held_value(v, parts: list[FloatFormat]):
     return ComplexValue(held(v.real), held(v.imag)) if isinstance(v, ComplexValue) else held(v)
 
 
+def held_place(name: str, x, y) -> tuple:
+    """Which operand of a pair a held method rounds, and the format of the other: exactly one is a scalar operand, a
+    Python real non-integer scalar (a float, ``Fraction`` or ``FloatValue``) or a real floating-point array of shape ()
+    beside an array with dimensions, and the other is a real floating-point array with dimensions (TypeError otherwise).
+    A bool or an integer is taken by its value. An earlier result of shape () may be stored anywhere its bounds allow,
+    so it has no one value to round: ValueError."""
+    found = [v if isinstance(v, _SCALARS) else operand(v) for v in (x, y)]
+    dims = [not isinstance(v, _SCALARS) and v.array.ndim > 0 for v in found]
+
+    def scalar(v, beside: bool) -> bool:
+        if isinstance(v, _SCALARS):
+            return isinstance(v, (float, Fraction, FloatValue))
+        return beside and not v.array.ndim and v.array.dtype.kind == "float"
+
+    places = [scalar(found[0], dims[1]), scalar(found[1], dims[0])]
+    if places.count(True) != 1 or not dims[1 - places.index(True)] or found[1 - places.index(True)].array.dtype.kind != "float":
+        kinds = ", ".join(type(v).__name__ if isinstance(v, _SCALARS) else f"{v.array.dtype.name} of shape {v.array.shape}" for v in found)
+        raise TypeError(f"{name} rounds one scalar operand, a Python float or a floating-point array of shape (), beside a floating-point "
+                        f"array with dimensions; got {kinds}")
+    k = places.index(True)
+    if not isinstance(found[k], _SCALARS) and found[k].uncertain:
+        raise ValueError(f"{name} rounds a scalar operand, but an earlier result of shape () may be stored anywhere its bounds allow; hold it "
+                         "with the chain multiply(s, 1, dtype=...) and pass that")
+    return k, found[1 - k].array.dtype
+
+
+def held_pair(name: str, steps: list, x, y, compute) -> tuple:
+    """The pair ``x, y`` with its scalar operand (``held_place``) rounded to nearest even to each format of ``steps`` in
+    turn (``held_format``, the compute format ``compute``), as an implementation reads it: a Python scalar as that
+    ``FloatValue``, an array of shape () in its own format, which must hold the held value (ValueError otherwise:
+    float16 65504 read in bfloat16 is 65536)."""
+    k, base = held_place(name, x, y)
+    parts = [_part_format(held_format(name, step, base, compute)) for step in steps]
+    v = (x, y)[k]
+    if isinstance(v, _SCALARS):
+        found = _held_value(exact_scalar(v), parts)
+    else:
+        own = operand(v).array.dtype
+        found = _held_value(exact_scalar(operand(v).array), parts)
+        if own.decode(own.encode(found, overflow="ieee" if own.has_infinity else "nan")) != found:
+            raise ValueError(f"{name} reads the {own.name} scalar operand as {float(found.to_fraction()) if found.kind == 'finite' else found.kind}, "
+                             f"which {own.name} does not hold")
+        found = Array.from_values(own, (), [found])
+    return (found, y) if k == 0 else (x, found)
+
+
+class HeldPairAlgorithm(BinaryAlgorithm):
+    """An implementation of an elementwise operation of two operands that first rounds its scalar operand to nearest
+    even to a format, ``held``, or to each of a sequence of formats in turn, then computes the operation's model, or a
+    named method's (``method``), on the held value, forward and backward (``proofs/foundations.md``, A scalar
+    parameter, held pairs). The scalar operand is a Python float, or a real floating-point array of shape () beside a
+    floating-point array with dimensions (``held_place``); an array keeps its own format, which must hold the held
+    value. ``held`` is ``"operand"`` (the array's format), ``"compute"`` (the compute format, the queries' ``compute``),
+    a floating-point format, or a sequence of these. The bounds are measured from the operation's reference with the
+    scalar as given, so the tolerance holds the scalar's rounding; ``normal()`` is the normal answer at the held value.
+    The gradient of an array of shape () is its gradient at the held value, summed over its copies as the operation
+    sums them. Queries take the operands as the operation does, and the backward's ``grad`` after them. No ``run()``.
+
+    The factories, whose docstrings name what each operation's held method covers:
+
+    - ``divide_held_scalar(held)``;
+    - ``squared_difference_held_scalar(held)``;
+    - ``hypot_algorithm(held=...)``;
+    - ``atan2_algorithm(held=...)``;
+    - ``xlogy_algorithm(held=...)``;
+    - ``xlog1py_algorithm(held=...)``;
+    - ``logaddexp_algorithm(held=...)``;
+    - ``logaddexp2_algorithm(held=...)``;
+    - ``fmod_algorithm(formula=True, held=...)``;
+    - ``remainder_algorithm(formula=True, held=...)``."""
+
+    def __init__(self, op: str, name: str, held, forward, backward, method=None) -> None:
+        self.op = op
+        self.name = name
+        self.held, self._steps = held_steps(name, held, ("operand", "compute"))
+        self.method = method
+        self._run_forward, self._run_backward = forward, backward
+        model = method.description if method is not None else f"{op}'s model"
+        self.description = f"{op} with its scalar operand rounded to nearest even to {held_targets(self._steps)}, then {model}"
+
+    def _forward(self, pair, dtype, rounding, overflow, workers) -> Result:
+        from .remainder import _per_compute
+
+        x, y = pair
+        _, base = held_place(self.name, x, y)
+        options = dict(dtype=dtype, rounding=rounding, overflow=overflow, workers=workers)
+
+        def form(C: Format) -> Result:
+            held = held_pair(self.name, self._steps, x, y, C)
+            if self.method is not None:
+                return self.method._forward(held, dtype, rounding, overflow, workers)
+            return self._run_forward(*held, **options)
+
+        return _per_compute(self._run_forward(x, y, **options), base, form)
+
+    def _backward(self, pair, grad, dtype, rounding, overflow, workers) -> Result:
+        from .remainder import _per_compute
+
+        x, y = pair
+        _, base = held_place(self.name, x, y)
+        options = dict(dtype=dtype, rounding=rounding, overflow=overflow, workers=workers)
+        found = self._run_backward(x, y, grad, **options)
+        built = {}
+
+        def at(C: Format) -> Result:
+            if C not in built:
+                held = held_pair(self.name, self._steps, x, y, C)
+                built[C] = (self.method._backward(held, grad, dtype, rounding, overflow, workers) if self.method is not None
+                            else self._run_backward(*held, grad, **options))
+            return built[C]
+
+        return combined(f"{self.op}.backward", {name: _per_compute(found[name], base, lambda C, name=name: at(C)[name]) for name in found._rounded})
+
+
 class MultiplyHeldScalar(_HeldScalar):
     """``multiply`` with each scalar operand first rounded to nearest even to ``held`` (``proofs/multiply.md``, Held
     scalars). A scalar operand is one ``multiply`` takes by its value: a Python scalar, ``FloatValue`` or
@@ -1187,3 +1336,1152 @@ def add_held_scalar(held: Format | str | Sequence[Format | str]) -> AddHeldScala
     """``add`` with each scalar operand and ``alpha`` first rounded to ``held``, or to each format of a sequence in turn
     (``AddHeldScalar``)."""
     return AddHeldScalar(held)
+
+
+# One-call proxies of multiply, subtract, and add: square, squared_difference, fma, outer, kron, and diff (proofs/square.md,
+# squared_difference.md, fma.md, outer.md, kron.md, diff.md)
+
+register(OpSpec("square", boundaries={"product": Uses("multiply", "x * x: one product per element")}, guarantee="correctly_rounded",
+                limitations=("bool inputs are not supported",)))
+register(OpSpec("square.backward", boundaries={"grad_x": Uses("matmul", "grad * conj(x) twice: one sum of two equal terms per element")},
+                guarantee="correctly_rounded",
+                limitations=(NO_INTEGER_GRADIENT, "PyTorch's fl(grad fl(2 x)) is not covered where 2 x overflows the dtype")))
+register(OpSpec("squared_difference", boundaries={"difference": Uses("subtract", "d = x - y"), "square": Uses("multiply", "d * d")},
+                guarantee="correctly_rounded",
+                limitations=("real operands only: frameworks disagree on a complex one (the square or the squared modulus)",
+                             "bool operands are not supported")))
+register(OpSpec("squared_difference.backward",
+                boundaries={name: {"double": Uses("multiply", "t = 2 d, exact below the overflow threshold"),
+                                   "product": Uses("multiply", f"{sign}grad * t"),
+                                   "copies": Uses("sum", f"the products summed over {name[5:]}'s broadcast copies")}
+                            for name, sign in (("grad_x", ""), ("grad_y", "-"))},
+                guarantee="correctly_rounded", limitations=(NO_INTEGER_GRADIENT,)))
+register(OpSpec("fma", boundaries={}, guarantee="correctly_rounded",
+                limitations=("real operands only: IEEE 754 defines the fused operation on real values",
+                             "an implementation that rounds a * b first is the chain add(multiply(a, b), c), not fma")))
+register(OpSpec("fma.backward",
+                boundaries={"grad_a": Uses("multiply", "grad * b, summed over a's broadcast copies"),
+                            "grad_b": Uses("multiply", "grad * a, summed over b's broadcast copies"),
+                            "grad_c": Uses("sum", "grad, summed over c's broadcast copies")},
+                guarantee="correctly_rounded", limitations=(NO_INTEGER_GRADIENT,)))
+register(OpSpec("outer", boundaries={"product": Uses("multiply", "x_i * y_j: one product per element")}, guarantee="correctly_rounded",
+                limitations=_LIMITATIONS))
+register(OpSpec("outer.backward", boundaries={"grad_x": Uses("matmul", "the sum over j of grad_ij conj(y_j)"),
+                                              "grad_y": Uses("matmul", "the sum over i of grad_ij conj(x_i)")},
+                guarantee="correctly_rounded", limitations=(NO_INTEGER_GRADIENT,)))
+register(OpSpec("kron", boundaries={"product": Uses("multiply", "A[i, j] B[k, l]: one product per element")}, guarantee="correctly_rounded",
+                limitations=_LIMITATIONS))
+register(OpSpec("kron.backward", boundaries={"grad_A": Uses("matmul", "the sum over (k, l) of grad times conj(B[k, l])"),
+                                             "grad_B": Uses("matmul", "the sum over (i, j) of grad times conj(A[i, j])")},
+                guarantee="correctly_rounded", limitations=(NO_INTEGER_GRADIENT,)))
+register(OpSpec("diff", boundaries={"difference": Uses("subtract", "n differences of neighbouring elements, each of the step before")},
+                guarantee="correctly_rounded", limitations=("bool inputs take the exclusive or",)))
+register(OpSpec("diff.backward",
+                boundaries={"grad_x": Uses("subtract", "n differences of the zero-padded gradient, each of the step before")},
+                guarantee="correctly_rounded", limitations=(NO_INTEGER_GRADIENT,)))
+
+
+def _neg_zero_positions(array: Array) -> list[int]:
+    """The positions of a real floating-point array's elements that are -0."""
+    fmt = array.dtype
+    size = fmt.itemsize
+    pattern = fmt.encode(FloatValue.zero(True)).to_bytes(size, "little")
+    if not any(pattern):
+        return []  # a format with no -0
+    data = bytes(take_elements(array, range(array.size), array.shape).buffer)  # little-endian
+    found, start = [], data.find(pattern)
+    while start >= 0:
+        if start % size == 0:
+            found.append(start // size)
+            start = data.find(pattern, start + size)
+        else:
+            start = data.find(pattern, start - start % size + size)
+    return found
+
+
+def _nonfinite_positions(array: Array) -> list[int]:
+    """The positions of a real floating-point array's elements that are infinities or NaN."""
+    if not array.dtype.has_infinity:
+        return [p for p, v in enumerate(array.scalars()) if not math.isfinite(v)]
+    from .activation import _sign_mask
+    from .divide import _negated_array
+
+    # 1 above -inf: finite or +inf; and finite or -inf
+    up, down = _sign_mask(array, -math.inf), _sign_mask(_negated_array(array), -math.inf)
+    both = bytes(map(operator.and_, up, down))
+    found, start = [], both.find(0)
+    while start >= 0:
+        found.append(start)
+        start = both.find(0, start + 1)
+    return found
+
+
+def _zeroed(array: Array, positions: list) -> Array:
+    """``array`` with +0 at ``positions``."""
+    if not positions:
+        return array
+    size = array.dtype.itemsize
+    data = bytearray(take_elements(array, range(array.size), array.shape).buffer)  # little-endian
+    for p in positions:
+        data[p * size : (p + 1) * size] = bytes(size)
+    return Array(array.dtype, array.shape, bytes(data))
+
+
+def _exact_zeros_positive(rounded: Array, exact, rounding, overflow) -> tuple:
+    """A reference whose -0 elements that are exact zeros become +0 (the rule of a square, and of an exact zero
+    gradient of one): a -0 rounded from a negative value keeps its sign."""
+    fixes = {}
+    for p in _neg_zero_positions(rounded):
+        entry = exact._element(p)
+        if entry.midpoint.is_zero and entry.radius == 0 and not entry.out_of_range:
+            fixes[p] = FloatValue.zero()
+    return patched(rounded, exact, fixes, rounding, overflow)
+
+
+def _float_terms(op: str, operands: list) -> list:
+    """Operands of a floating-point promoted format with each integer one (``integers_read_as``) held exactly in float64,
+    its conversion radius kept; TypeError where float64 does not hold its format's integers."""
+    found = []
+    for T in operands:
+        f = T.array.dtype
+        if f.kind == "int":
+            if f.min_value < -(2**53) or f.max_value > 2**53:
+                raise TypeError(f"{op} takes {f.name} integers beside floating-point operands only once they are converted to a floating-point format")
+            T = integers_in(T, float64)
+        found.append(T)
+    return found
+
+
+def _copies_summed(per, target_shape: tuple, shape: tuple, out: Format, rounding, overflow, workers, forward: Format | None = None) -> Result:
+    """The default model of a gradient whose per-copy value ``per(dtype, rounding, overflow)`` (a result of ``shape``)
+    is summed over the copies broadcasting made of an operand of ``target_shape``: each copy stored in ``out``, then
+    ``sum`` over the copies (``foundations.md``, Gradients of exact-value operations, the broadcast sum); beside a
+    gradient of a narrower ``forward`` format, also each copy stored and summed in it, then converted
+    (``_image.narrow_joined``). With no copies, the per-copy value itself, rounded once to ``out``."""
+    from . import _image
+    from .reduction import sum as _sum
+
+    lead = len(shape) - len(target_shape)
+    axes = tuple(range(lead)) + tuple(lead + i for i, k in enumerate(target_shape) if k == 1 and shape[lead + i] != 1)
+    if not axes:
+        return per(out, rounding, overflow)
+    copies = per(out, Rounding.NEAREST_EVEN, None)
+    found = _sum(copies, axis=axes, keepdims=True, dtype=out, rounding=rounding, overflow=overflow, workers=workers).reshape(target_shape)
+    f = None if forward is None else _image.narrower(forward, out, target_shape, shape)
+    if f is None:
+        return found
+    narrow = _sum(per(f, Rounding.NEAREST_EVEN, None), axis=axes, keepdims=True, dtype=f, workers=workers).reshape(target_shape)
+    return _image.narrow_joined(found, narrow, out)
+
+
+def _copy_gradient(op: str, reference: Result, per, target_shape: tuple, shape: tuple, out: Format, rounding, overflow, workers,
+                   forward: Format | None = None) -> Result:
+    """A gradient whose reference is one product call over an operand's broadcast copies (``gradient``): with no copies
+    that call's own result; else the reference with the bounds of the per-copy model summed (``_copies_summed``),
+    widened to hold it."""
+    _, width = broadcast_copies(shape, target_shape)
+    if width == 1 and len(target_shape) == len(shape):
+        return reference
+
+    def chain():
+        return _copies_summed(per, target_shape, shape, out, rounding, overflow, workers, forward)
+
+    return chained(op, "g", reference._single(), reference.exact, chain)
+
+
+@ieee
+def square(x, *, dtype: Format | str | None = None, rounding: Rounding = Rounding.NEAREST_EVEN, overflow: str | None = None,
+           workers: int | None = None) -> Result:
+    """``x * x`` elementwise: ``multiply(x, x)`` under its own name (a proxy).
+
+    Each output element is the exact square rounded once to ``dtype`` (default: the input's format; an integer square
+    wraps unless ``overflow`` says otherwise); a complex ``x = a + bi`` gives ``a a - b b`` and ``a b + b a``, each a
+    two-term sum rounded once. The tolerance, the normal answer, and the rules for an earlier result as ``x`` are
+    ``multiply``'s: with ``x`` both operands, its bounds hold every pair of stored values. Any zero squares to +0, and
+    an infinity to +inf. Bool inputs raise TypeError. Proof: ``proofs/square.md``.
+    """
+    (x,) = _sources(x)
+
+    def backward(grad, **options):
+        return _square_backward(x, grad, **options)
+
+    inputs = _inputs("square", x, x, dtype=dtype, rounding=rounding, overflow=overflow)
+    return _multiply_result(inputs, rounding, overflow, workers, backward, op="square")
+
+
+@ieee
+def _square_backward(x, grad, *, dtype: Format | str | None = None, rounding: Rounding = Rounding.NEAREST_EVEN, overflow: str | None = None,
+                     workers: int | None = None) -> Result:
+    """Gradient of ``square(x)`` for the output gradient ``grad``.
+
+    ``grad_x = 2 grad conj(x)``, in ``x``'s shape and dtype, as one product of two equal terms, ``grad conj(x)`` twice
+    (``multiply``'s two operand gradients summed): each element the exact value rounded once, an exact zero with the
+    sign of ``grad conj(x)``. PyTorch's ``grad * (2 x)`` is covered wherever ``2 x`` does not overflow the dtype; where
+    it does (float16 ``x = 40000``), PyTorch returns an infinity or NaN for a finite exact value, which is not covered.
+    Integer inputs have no gradient. ``grad`` must have ``x``'s shape. ``x`` and ``grad`` may also be earlier results.
+    """
+    X = operand(x)
+    fmt = X.array.dtype
+    G = grad_operand("square", grad, X.array.shape, fmt)
+    out = output_format(dtype, fmt)
+    encode_options(out, rounding, overflow)  # the arguments, checked before any element is read
+    shape, size = X.array.shape, X.array.size
+    conjugated = X.take(range(size), shape, conjugate=True)
+    inner = product("square.backward", stacked([G, G], shape + (1, 2)), stacked([conjugated, conjugated], shape + (2, 1)), out, rounding, overflow,
+                    promoted_format([G.array.dtype, fmt]), name="g", few_terms=True, elementwise=True, workers=workers)
+    return combined("square.backward", {"grad_x": reshaped(inner, shape, None)})
+
+
+square.backward = _square_backward
+
+
+@ieee
+def squared_difference(x, y, *, dtype: Format | str | None = None, rounding: Rounding = Rounding.NEAREST_EVEN, overflow: str | None = None,
+                       workers: int | None = None) -> Result:
+    """``(x - y)**2`` elementwise with broadcasting, operands as ``multiply`` takes them (real only).
+
+    Each output element is the exact ``(x - y)**2`` rounded once to ``dtype`` (default: the operands' promoted format):
+    one product call over the terms ``x x``, ``(-x) y``, ``(-y) x``, and ``y y``, the difference not rounded on the way.
+    An exact zero is +0 in every rounding direction; where an operand is not finite the value is ``d * d`` with
+    ``d = x - y`` by IEEE 754's rules (``inf - 0`` squares to +inf, ``inf - inf`` is NaN). Integer results are the exact
+    square with the overflow rule applied once (wrap by default). A complex operand raises TypeError: frameworks
+    disagree there.
+
+    ``tolerance()`` bounds the chain ``multiply(subtract(x, y), ...)`` with each step's model (the difference rounded,
+    then its square rounded, each in the compute format), measured from this reference and widened to hold it;
+    ``normal()`` is that chain's. Integer operands that are not earlier results give the reference alone (integer
+    arithmetic is exact). ``x`` and ``y`` may also be earlier results. A scalar operand, or one of shape () beside an
+    array with dimensions, is taken by its value; PyTorch's CPU converts it to the array's format first, which
+    ``squared_difference_held_scalar("operand")`` describes. Proof: ``proofs/squared_difference.md``.
+    """
+    x, y = _sources(x, y)
+    (X, Y), fmt, out, shape = _inputs("squared_difference", x, y, dtype=dtype, rounding=rounding, overflow=overflow)
+    if fmt.kind == "complex":
+        raise TypeError("squared_difference takes real operands: frameworks disagree on a complex one (the square or the squared modulus)")
+
+    def backward(grad, **options):
+        return _squared_difference_backward(x, y, grad, **options)
+
+    def chain():
+        d = subtract(x, y, workers=workers)
+        return multiply(d, d, dtype=out, rounding=rounding, overflow=overflow, workers=workers)
+
+    if fmt.kind == "int":
+        exact_result = _integer_squared_difference(X, Y, out, overflow, shape, backward, workers)
+        if not (X.uncertain or Y.uncertain):
+            return exact_result
+        if encode_options(out, Rounding.NEAREST_EVEN, overflow)["overflow"] == "wrap":
+            # an earlier result's stored integers lie in its range: the chain's bounds hold every pair of them, the
+            # difference wrapped in the output format, as the reference's d**2 is wrapped once into it
+            def integer_chain():
+                d = subtract(x, y, dtype=out, workers=workers)
+                return multiply(d, d, dtype=out, rounding=rounding, overflow=overflow, workers=workers)
+
+            return chained("squared_difference", "output", exact_result.rounded, exact_result.exact, integer_chain, backward, guarantee="exact")
+        return _integer_square_over_ranges(X, Y, exact_result, out, overflow, shape, backward)
+    rounded, exact = _difference_square_reference(*_float_terms("squared_difference", [X, Y]), out, rounding, overflow, shape, workers)
+    return chained("squared_difference", "output", rounded, exact, chain, backward)
+
+
+def _difference_square_reference(X: Operand, Y: Operand, out: Format, rounding, overflow, shape: tuple, workers) -> tuple:
+    """squared_difference's reference (rounded, exact) for real operands of ``shape``: one product call where both are
+    finite, and ``d * d`` by IEEE 754's rules elsewhere."""
+    from .divide import _negated
+
+    common = joint_format([X.array.dtype, Y.array.dtype])
+    x, y = X.converted(common).array, Y.converted(common).array
+    special = sorted(set(_nonfinite_positions(x)) | set(_nonfinite_positions(y)))
+    xs, ys = (Operand(_zeroed(a, special)) for a in (x, y))
+    row = stacked([xs, _negated(xs), _negated(ys), ys], shape + (1, 4))
+    column = stacked([xs, ys, xs, ys], shape + (4, 1))
+    options = encode_options(out, rounding, overflow)
+    inner = product("squared_difference", row, column, out, rounding, overflow, common, name="output", elementwise=True, workers=workers, shape=shape)
+    rounded, exact = inner._single().reshape(shape), inner.exact.reshape(shape)
+    fixes = {}
+    for p in special:
+        d = _exact_sum([x.value(_unravel(p, shape)), _negated_scalar(y.value(_unravel(p, shape)))], Rounding.NEAREST_EVEN)
+        fixes[p] = _times(d, d)
+    rounded, exact = patched(rounded, exact, fixes, rounding, options["overflow"])
+    return _exact_zeros_positive(rounded, exact, rounding, options["overflow"])
+
+
+def _unravel(p: int, shape: tuple) -> tuple:
+    from ._shapes import unravel
+
+    return unravel(p, shape)
+
+
+def _integer_squared_difference(X: Operand, Y: Operand, out: Format, overflow, shape: tuple, backward, workers=None) -> Result:
+    """squared_difference of integers: the exact square with the overflow rule applied once. Where int64 holds every
+    difference (every integer format but int64 and uint64) d = x - y is formed exactly in int64 and squared by one
+    elementwise product call; the 64-bit formats, whose differences no integer format holds, take each square in
+    Python."""
+    from ..exact import ExactArray, exact_entry
+    from ..result import exact_bounds
+    from ._shapes import unravel
+
+    if all(T.array.dtype not in (int64, uint64) for T in (X, Y)):
+        d = subtract(X.array, Y.array, dtype=int64, workers=workers).rounded
+        D = Operand(d).take(range(d.size), shape + (1, 1))
+        inner = product("squared_difference", D, D, out, Rounding.NEAREST_EVEN, overflow, int64, name="output", elementwise=True, workers=workers,
+                        shape=shape)
+        rounded, exact = inner._single().reshape(shape), inner.exact.reshape(shape)
+    else:
+        mode = encode_options(out, Rounding.NEAREST_EVEN, overflow)["overflow"]
+        values = [(a - b) ** 2 for a, b in zip(X.array.values(), Y.array.values())]
+        encodings = []
+        for p, v in enumerate(values):
+            try:
+                encodings.append(out.encode(v, overflow=mode))
+            except OverflowError:
+                raise OverflowError(f"output element {unravel(p, shape)} is {v}, outside the {out.name} range [{out.min_value}, {out.max_value}]") from None
+        rounded = Array.from_encodings(out, shape, encodings)
+        exact = ExactArray(shape, 1, [exact_entry(v) for v in values])
+
+    def tolerance(compute, ulps, flush, standard, workers=None):
+        return {"output": exact_bounds(rounded)}
+
+    def normal(compute, flush, workers=None):
+        return {"output": rounded}
+
+    return Result("squared_difference", "exact", {"output": rounded}, {"output": exact}, tolerance, backward, normal)
+
+
+def _integer_square_over_ranges(X: Operand, Y: Operand, exact_result: Result, out: Format, overflow, shape: tuple, backward) -> Result:
+    """Integer squared_difference of earlier results under saturate or error, where the difference is not wrapped first:
+    over the stored integers' ranges d = x - y runs from x_lo - y_hi to x_hi - y_lo, so d d from 0 (where that holds 0)
+    or the smaller end's square to the larger end's, then the rule applied once (an implementation that raises gives no
+    value past the range); ``normal()`` is the exact square at the operands' normal values."""
+    from ..result import Bounds
+
+    rounded = exact_result.rounded
+
+    def ends(T: Operand, arguments: tuple) -> tuple:
+        found = T.bounds(*arguments)
+        values = T.array.values()
+        return (values, values) if found is None else (found.low.values(), found.high.values())
+
+    def tolerance(compute, ulps, flush, standard, workers=None):
+        arguments = (compute, ulps, flush, standard, workers)
+        (xl, xh), (yl, yh) = ends(X, arguments), ends(Y, arguments)
+        lows, highs, radii = [], [], []
+        for r, a, b, c, d in zip(rounded.values(), xl, xh, yl, yh):
+            low, high = a - d, b - c
+            squares = (low * low, high * high)
+            least = 0 if low <= 0 <= high else min(squares)
+            lo, hi = min(max(least, out.min_value), out.max_value), min(max(squares), out.max_value)
+            lows.append(lo)
+            highs.append(hi)
+            far = max(r - lo, hi - r)
+            radius = float(far)
+            radii.append(math.nextafter(radius, math.inf) if radius < far else radius)
+        return {"output": Bounds(Array.from_values(float64, shape, radii), Array.from_values(out, shape, lows), Array.from_values(out, shape, highs),
+                                 Array.zeros(uint8, shape))}
+
+    def normal(compute, flush, workers=None):
+        found = [Operand(T.normal(compute, flush, workers)) for T in (X, Y)]
+        return {"output": _integer_squared_difference(*found, out, overflow, shape, None, workers).rounded}
+
+    return Result("squared_difference", "exact", {"output": rounded}, {"output": exact_result.exact}, tolerance, backward, normal)
+
+
+@ieee
+def _squared_difference_backward(x, y, grad, *, dtype: Format | str | None = None, rounding: Rounding = Rounding.NEAREST_EVEN,
+                                 overflow: str | None = None, workers: int | None = None) -> Result:
+    """Gradients of ``squared_difference(x, y)`` for the output gradient ``grad``.
+
+    ``grad_x = 2 grad (x - y)`` and ``grad_y = -grad_x``, each summed over the copies broadcasting made of its operand,
+    in that operand's shape and dtype: the exact value rounded once (one product call where everything is finite, the
+    formula ``grad (2 d)`` by IEEE 754's rules elsewhere), an exact zero +0. ``tolerance()`` bounds PyTorch's chain on
+    the forward's stored difference ``d = subtract(x, y)``: ``t = multiply(d, 2)`` (exact below the overflow
+    threshold), ``multiply(grad, t)`` stored in the operand's dtype, and ``sum`` over the copies, measured from this
+    reference and widened to hold it. A scalar operand gets no gradient. ``grad`` must have the output's shape.
+    """
+    x, y = _sources(x, y)
+    (X, Y), fmt, _, shape = _inputs("squared_difference", x, y, dtype=dtype, rounding=rounding, overflow=overflow)
+    if fmt.kind == "complex":
+        raise TypeError("squared_difference takes real operands: frameworks disagree on a complex one (the square or the squared modulus)")
+    G = grad_operand("squared_difference", grad, shape, fmt, operands=_array_sources(x, y))
+    from .divide import _negated
+
+    common = joint_format([X.array.dtype, Y.array.dtype])
+    X, Y = X.converted(common), Y.converted(common)
+    gradients = {}
+    for name, original, negated in (("grad_x", x, False), ("grad_y", y, True)):
+        if _no_gradient(original):
+            continue
+        target = operand(original).array
+        out = output_format(dtype, target.dtype)
+        rounded, exact = _difference_gradient_reference(G, X, Y, negated, target.shape, shape, out, rounding, overflow, workers)
+
+        def per(d, r, o, negated=negated):
+            t = multiply(subtract(x, y, workers=workers), 2, workers=workers)
+            return multiply(_negated(G) if negated else G, t, dtype=d, rounding=r, overflow=o, workers=workers)
+
+        def chain(per=per, target=target, out=out):
+            return _copies_summed(per, target.shape, shape, out, rounding, overflow, workers, forward=G.array.dtype)
+
+        gradients[name] = chained("squared_difference.backward", "g", rounded, exact, chain)
+    return combined("squared_difference.backward", gradients)
+
+
+def _difference_gradient_reference(G: Operand, X: Operand, Y: Operand, negated: bool, target_shape: tuple, shape: tuple, out: Format, rounding,
+                                   overflow, workers, divisor: int | None = None) -> tuple:
+    """The exact sum over an operand's broadcast copies of ``2 g (x - y)`` (negated for y) rounded once: one product
+    call of the terms ``(g, g, -g, -g) . (x, x, y, y)`` per copy where everything is finite, the formula ``g (2 d)`` by
+    IEEE 754's rules elsewhere; an exact zero is +0. With ``divisor`` (a count), that sum over the count (mse_loss's
+    mean)."""
+    from .divide import _negated
+
+    gather, width = broadcast_copies(shape, target_shape)
+    g, x, y = G.array, X.array, Y.array
+    special = sorted(set(_nonfinite_positions(g)) | set(_nonfinite_positions(x)) | set(_nonfinite_positions(y)))
+    gs, xs, ys = (Operand(_zeroed(a, special)).take(gather, target_shape + (width,)) for a in (g, x, y))
+    plus, minus = (_negated(gs), gs) if negated else (gs, _negated(gs))
+    row = stacked([plus, plus, minus, minus], target_shape + (1, 4 * width))
+    column = stacked([xs, xs, ys, ys], target_shape + (4 * width, 1))
+    elementwise = width == 1 and len(target_shape) == len(shape)
+    options = encode_options(out, rounding, overflow)
+    inner = product("squared_difference.backward", row, column, out, rounding, overflow, promoted_format([g.dtype, x.dtype]), name="g",
+                    elementwise=elementwise, workers=workers, divisor=divisor)
+    rounded, exact = inner._single().reshape(target_shape), inner.exact.reshape(target_shape)
+    fixes = {}
+    if special:
+        hit = set(special)
+        copies_of = {}
+        for e in range(math.prod(target_shape)):
+            copies = [gather[e * width + c] for c in range(width)]
+            if hit.intersection(copies):
+                copies_of[e] = copies
+        for e, copies in copies_of.items():
+            terms = []
+            for p in copies:
+                index = _unravel(p, shape)
+                gv, d = g.value(index), _exact_sum([x.value(index), _negated_scalar(y.value(index))], Rounding.NEAREST_EVEN)
+                terms.append(_times(_negated_scalar(gv) if negated else gv, _times(2, d)))
+            value = _exact_sum(terms, rounding)
+            fixes[e] = FloatValue.zero() if value.is_zero else value.to_fraction() / divisor if divisor and value.is_finite else value
+    rounded, exact = patched(rounded, exact, fixes, rounding, options["overflow"])
+    return _exact_zeros_positive(rounded, exact, rounding, options["overflow"])
+
+
+squared_difference.backward = _squared_difference_backward
+
+
+def squared_difference_held_scalar(held: Format | str | Sequence[Format | str]) -> HeldPairAlgorithm:
+    """``squared_difference`` with its scalar operand first rounded to nearest even to ``held``, forward and backward
+    (``HeldPairAlgorithm``; ``proofs/squared_difference.md``, Held scalars). PyTorch's CPU (2.15.0) converts a float64
+    or float32 scalar operand of shape () to a float16 or bfloat16 array's format first, in either place: ``"operand"``
+    covers its forward and both gradients with any ``compute``. A float64 value reaches bfloat16 through float32
+    everywhere, and float16 through float32 on Linux and Windows: ``("float32", "operand")`` (``proofs/foundations.md``,
+    How a number reaches a 16-bit type)."""
+    return HeldPairAlgorithm("squared_difference", "squared_difference_held_scalar", held, squared_difference, squared_difference.backward)
+
+
+@ieee
+def fma(a, b, c, *, dtype: Format | str | None = None, rounding: Rounding = Rounding.NEAREST_EVEN, overflow: str | None = None,
+        workers: int | None = None) -> Result:
+    """``a * b + c`` elementwise with broadcasting, computed exactly and rounded once: IEEE 754's fusedMultiplyAdd.
+
+    Operands as ``multiply`` takes them, real only (a complex operand raises TypeError), promoted as ``multiply``
+    promotes them; an integer operand beside a floating-point one keeps its exact value, read as converted to the
+    promoted format first. Each output element is the exact ``a b + c`` rounded once to ``dtype`` in the rounding
+    direction asked for: one product call of the terms ``a b`` and ``c 1``. An exact zero takes IEEE 754's sign, and
+    non-finite operands follow its rules (``inf * 0`` is NaN, as is an infinite product beside the other infinity as
+    ``c``). Integer results are the exact value with the overflow rule applied once (wrap by default).
+
+    For exact inputs without flushing, the reference is the only answer and its tolerance is zero where finite.
+    For earlier results (and integers read as converted), the finite intervals give the least and greatest
+    ``a' b' + c'`` at their corners, rounded once. An unbounded input admits its format's entire finite range.
+    Possible infinities and NaNs are considered separately, including zero times infinity.
+    An implementation that rounds ``a * b`` first is the chain ``add(multiply(a, b), c)``, not this operation.
+    ``normal()`` is the exact value at the inputs' normal values, rounded once. Proof: ``proofs/fma.md``.
+    """
+    a, b, c = _sources(a, b, c)
+    (A, B, C), fmt, out, shape = _inputs("fma", a, b, c, dtype=dtype, rounding=rounding, overflow=overflow)
+    if fmt.kind == "complex":
+        raise TypeError("fma takes real operands: IEEE 754 defines the fused operation on real values only")
+
+    def backward(grad, **options):
+        return _fma_backward(a, b, c, grad, **options)
+
+    if fmt.kind == "float":
+        A, B, C = _float_terms("fma", [A, B, C])
+    inner = product("fma", *_fma_terms(A, B, C, shape), out, rounding, overflow, fmt, name="output", elementwise=True, workers=workers, shape=shape)
+    if out.kind == "int":
+        return reshaped(inner, shape, backward)
+    rounded, exact = inner._single().reshape(shape), inner.exact.reshape(shape)
+
+    def tolerance(compute, ulps, flush, standard, workers=None):
+        return {"output": _fma_bounds(rounded, (A, B, C), shape, out, rounding, overflow, fmt, (compute, ulps, flush, standard, workers))}
+
+    def normal(compute, flush, workers=None):
+        found = [Operand(T.normal(compute, flush, workers)) for T in (A, B, C)]
+        return {"output": _fma_reference(found, shape, out, rounding, overflow, fmt, workers)}
+
+    return Result("fma", "correctly_rounded", {"output": rounded}, {"output": exact}, tolerance, backward, normal)
+
+
+def _fma_terms(A: Operand, B: Operand, C: Operand, shape: tuple) -> tuple:
+    """fma's product operands: the row ``[a, c]`` and the column ``[b, 1]`` per element."""
+    row = joint_format([A.array.dtype, C.array.dtype])
+    one = broadcast_to(scalar_operand([1], B.array.dtype.kind, (), B.array.dtype), shape)
+    column = joint_format([B.array.dtype, one.array.dtype])
+    return (stacked([A.converted(row), C.converted(row)], shape + (1, 2)), stacked([B.converted(column), one.converted(column)], shape + (2, 1)))
+
+
+def _fma_reference(operands: list, shape: tuple, out: Format, rounding, overflow, fmt: Format, workers) -> Array:
+    """The exact ``a b + c`` of exact real operands of ``shape``, rounded once."""
+    inner = product("fma", *_fma_terms(*operands, shape), out, rounding, overflow, fmt, name="output", elementwise=True, workers=workers, shape=shape)
+    return inner._single().reshape(shape)
+
+
+_ANY_MASK = bytes(int(bool(k & _native.FLAG_ANY)) for k in range(256))
+
+
+def _fma_bounds(rounded: Array, operands: tuple, shape: tuple, out: Format, rounding, overflow, fmt: Format, arguments: tuple):
+    """fma's bounds (``proofs/fma.md``): for exact inputs the reference alone; else the hull of the exact value rounded
+    once at every corner of the inputs' intervals, taken past an overflow to the largest value, with every infinity
+    and NaN where an input may be one. With flush to zero an input below its read threshold may be read as zero and a
+    result below the output's threshold may be zero, so those zeros join the corners and the bounds."""
+    from .activation import _ends_of, _finite_limits, _past_overflow, _picked, _sign_mask, _with_specials
+    from ..result import ALL, NAN, _point_bounds, _widest
+
+    compute, ulps, flush, standard, workers = arguments
+    if not flush and not any(T.uncertain for T in operands):
+        return _point_bounds(rounded, workers)
+    C = compute_format(compute, fmt)
+    ends, flags = [], []
+    for T in operands:
+        T = T.settled(*arguments)
+        b = T.bounds(*arguments)
+        if b is None:
+            b = _point_bounds(T.array, workers)
+            low, high = b.low, b.high
+            special = bytes(b.flags.buffer)
+        else:
+            low, high, _ = _ends_of(T, arguments)
+            special = bytes(b.flags.buffer)
+            marks = b.marks(T.array, workers)
+            if marks is not None:
+                # box_ends has no finite endpoints for an infinite radius or a
+                # non-finite midpoint. ANY admits finite values in either case.
+                wide = marks.translate(_ANY_MASK)
+                if 1 in wide:
+                    f = T.array.dtype
+                    least, largest = _finite_limits(f, shape)
+                    low, high = _picked(wide, low, least), _picked(wide, high, largest)
+                    # An infinite radius also admits every special of this format.
+                    unbounded = _sign_mask(b.tolerance, float(float64.max_finite))
+                    every = ALL if f.has_infinity else NAN
+                    special = bytes(every if u else m for u, m in zip(unbounded, special))
+        if flush:
+            limit = _native.flush_emin(_part_format(T.held or T.array.dtype)._layout, C.emin)
+            tiny = _below(low, high, limit)
+            if tiny is not None:
+                zero = Array.zeros(low.dtype, shape, byteorder=low.byteorder)
+                positive = _sign_mask(low, 0.0)
+                low = _picked(bytes(t and p for t, p in zip(tiny, positive)), low, zero)
+                high = _picked(bytes(t and not p for t, p in zip(tiny, positive)), high, zero)
+        ends.append((low, high))
+        flags.append(special)
+
+    def at(corner):
+        value = _fma_reference([Operand(x) for x in corner], shape, out, rounding, overflow, fmt, workers)
+        return _point_bounds(value, workers)
+
+    # Only a finite interval can reach the largest value on its way to overflow.
+    # Evaluate separate infinite choices with the same final conversion as the reference.
+    points = [[lo] if lo is hi else [lo, hi] for lo, hi in ends]
+    corners = [at((a, b, c)) for a in points[0] for b in points[1] for c in points[2]]
+    joined = _past_overflow(rounded, _widest(rounded, corners, workers), workers)
+    if any(m.count(0) != len(m) for m in flags):
+        usable = int.from_bytes(bytes([1]) * rounded.size, "little")
+        joined = _with_specials(rounded, joined, ends, flags, usable, at, workers)
+    if flush:
+        limit = _native.flush_emin(out._layout, C.emin)
+        tiny = _below(joined.low, joined.high, limit, crossing=True)
+        if tiny is not None:
+            zero = _picked(tiny, rounded, Array.zeros(out, shape, byteorder=rounded.byteorder))
+            joined = _widest(rounded, [joined, _point_bounds(zero, workers)], workers)
+    return joined
+
+
+def _below(low: Array, high: Array, limit: int, crossing: bool = False):
+    """Per element 1 where the range [low, high] holds a nonzero value of magnitude below 2**limit that is not already
+    held with 0 (with ``crossing``, any such value), as bytes; None where there is none."""
+    edge = 2.0**limit
+    found = bytearray(low.size)
+    for p, (lo, hi) in enumerate(zip(low.scalars(), high.scalars())):
+        if math.isnan(lo) or math.isnan(hi):
+            continue
+        if crossing:
+            found[p] = lo < edge and hi > -edge
+        else:
+            found[p] = (0 < lo < edge) or (-edge < hi < 0)
+    return bytes(found) if any(found) else None
+
+
+@ieee
+def _fma_backward(a, b, c, grad, *, dtype: Format | str | None = None, rounding: Rounding = Rounding.NEAREST_EVEN, overflow: str | None = None,
+                  workers: int | None = None) -> Result:
+    """Gradients of ``fma(a, b, c)`` for the output gradient ``grad``.
+
+    ``multiply``'s in ``a`` and ``b`` and ``add``'s in ``c``: ``grad_a = grad b``, ``grad_b = grad a``, and
+    ``grad_c = grad``, each summed over the copies broadcasting made of its operand, in that operand's shape and
+    dtype: the exact sum rounded once. Where an operand was broadcast, ``tolerance()`` bounds each per-copy value
+    stored in the operand's dtype and then summed by ``sum`` (as PyTorch's ``addcmul`` backward does), measured from
+    this reference and widened to hold it. A scalar operand gets no gradient; integer inputs have none. ``grad`` must
+    have the output's shape.
+    """
+    a, b, c = _sources(a, b, c)
+    (A, B, C), fmt, _, shape = _inputs("fma", a, b, c, dtype=dtype, rounding=rounding, overflow=overflow)
+    if fmt.kind == "complex":
+        raise TypeError("fma takes real operands: IEEE 754 defines the fused operation on real values only")
+    G = grad_operand("fma", grad, shape, fmt, operands=_array_sources(a, b, c))
+    base = promoted_format([G.array.dtype, fmt])
+    one = FloatValue("finite", False, 1, 0)
+    gradients = {}
+    for name, original, other in (("grad_a", a, B), ("grad_b", b, A), ("grad_c", c, None)):
+        if _no_gradient(original):
+            continue
+        target = operand(original).array
+        out = output_format(dtype, target.dtype)
+        if other is None:
+            def column(gather, width):
+                return repeated_operand(one, "float", width, G.array.dtype)
+
+            reference = gradient("fma.backward", G, column, target, shape, G.array.dtype, dtype, rounding, overflow, workers, exact_terms=True,
+                                 coefficients=True)
+
+            def per(d, r, o):
+                return multiply(G, 1, dtype=d, rounding=r, overflow=o, workers=workers)
+        else:
+            def column(gather, width, other=other, target=target):
+                return other.take(gather, target.shape + (width, 1))
+
+            reference = gradient("fma.backward", G, column, target, shape, base, dtype, rounding, overflow, workers)
+
+            def per(d, r, o, other=other):
+                return multiply(G, other, dtype=d, rounding=r, overflow=o, workers=workers)
+
+        gradients[name] = _copy_gradient("fma.backward", reference, per, target.shape, shape, out, rounding, overflow, workers, G.array.dtype)
+    return combined("fma.backward", gradients)
+
+
+fma.backward = _fma_backward
+
+
+@ieee
+def outer(x, y, *, dtype: Format | str | None = None, rounding: Rounding = Rounding.NEAREST_EVEN, overflow: str | None = None,
+          workers: int | None = None) -> Result:
+    """The outer product of two vectors: the ``n x m`` matrix of the products ``x_i y_j``.
+
+    One call of ``multiply`` (a proxy) on ``x`` as an ``n x 1`` column and ``y`` as a ``1 x m`` row, which broadcast:
+    each element is the exact product rounded once to ``dtype``, with ``multiply``'s promotion, tolerance, normal
+    answer, zero signs, and rules for earlier results. Neither operand is conjugated. Both must be 1-D (ValueError
+    otherwise). Proof: ``proofs/outer.md``.
+    """
+    X, Y = operand(x), operand(y)
+    if X.array.ndim != 1 or Y.array.ndim != 1:
+        raise ValueError(f"outer takes two 1-D operands, got shapes {X.array.shape} and {Y.array.shape}")
+    n, m = X.array.size, Y.array.size
+
+    def backward(grad, **options):
+        return _outer_backward(X, Y, grad, **options)
+
+    inputs = _inputs("outer", X.take(range(n), (n, 1)), Y.take(range(m), (1, m)), dtype=dtype, rounding=rounding, overflow=overflow,
+                     wide_integers=_WIDE)
+    return _multiply_result(inputs, rounding, overflow, workers, backward, op="outer")
+
+
+@ieee
+def _outer_backward(x, y, grad, *, dtype: Format | str | None = None, rounding: Rounding = Rounding.NEAREST_EVEN, overflow: str | None = None,
+                    workers: int | None = None) -> Result:
+    """Gradients of ``outer(x, y)`` for the output gradient ``grad``: ``multiply``'s for the two views, so ``grad_x``
+    at ``i`` is the sum over ``j`` of ``grad_ij conj(y_j)`` and ``grad_y`` at ``j`` the sum over ``i`` of
+    ``grad_ij conj(x_i)``, each one product call rounded once. ``grad`` must have the output's shape."""
+    X, Y = operand(x), operand(y)
+    if X.array.ndim != 1 or Y.array.ndim != 1:
+        raise ValueError(f"outer takes two 1-D operands, got shapes {X.array.shape} and {Y.array.shape}")
+    n, m = X.array.size, Y.array.size
+    found = _multiply_backward(X.take(range(n), (n, 1)), Y.take(range(m), (1, m)), grad, dtype=dtype, rounding=rounding, overflow=overflow,
+                               workers=workers)
+    return combined("outer.backward", {"grad_x": found["grad_x"].reshape((n,)), "grad_y": found["grad_y"].reshape((m,))})
+
+
+outer.backward = _outer_backward
+
+
+def _kron_views(A: Operand, B: Operand) -> tuple:
+    """kron's views: A with an axis of length 1 after each of its axes and B with one before each of its axes (the
+    shorter shape first padded with leading axes of length 1), the shape they broadcast to, and the output's shape."""
+    nd = max(A.array.ndim, B.array.ndim)
+    a = (1,) * (nd - A.array.ndim) + A.array.shape
+    b = (1,) * (nd - B.array.ndim) + B.array.shape
+    av = tuple(k for n in a for k in (n, 1))
+    bv = tuple(k for n in b for k in (1, n))
+    wide = tuple(k for p, q in zip(a, b) for k in (p, q))
+    return A.take(range(A.array.size), av), B.take(range(B.array.size), bv), wide, tuple(p * q for p, q in zip(a, b))
+
+
+@ieee
+def kron(A, B, *, dtype: Format | str | None = None, rounding: Rounding = Rounding.NEAREST_EVEN, overflow: str | None = None,
+         workers: int | None = None) -> Result:
+    """The Kronecker product: for an ``m x n`` ``A`` and a ``p x q`` ``B`` the ``m p x n q`` matrix with
+    ``kron(A, B)[i p + k, j q + l] = A[i, j] B[k, l]``, and the same rule along each axis for more dimensions (the
+    shorter shape first padded with leading axes of length 1, as ``torch.kron`` and ``numpy.kron`` do).
+
+    One call of ``multiply`` (a proxy) on two views, then a view of its result: each element is the exact product
+    rounded once to ``dtype``, with ``multiply``'s promotion, tolerance, normal answer, zero signs, and rules for
+    earlier results. Proof: ``proofs/kron.md``.
+    """
+    Ao, Bo = operand(A), operand(B)
+    av, bv, _, shape = _kron_views(Ao, Bo)
+
+    def backward(grad, **options):
+        return _kron_backward(Ao, Bo, grad, **options)
+
+    inputs = _inputs("kron", av, bv, dtype=dtype, rounding=rounding, overflow=overflow, wide_integers=_WIDE)
+    return _multiply_result(inputs, rounding, overflow, workers, None, op="kron")._view(None, shape, backward)
+
+
+@ieee
+def _kron_backward(A, B, grad, *, dtype: Format | str | None = None, rounding: Rounding = Rounding.NEAREST_EVEN, overflow: str | None = None,
+                   workers: int | None = None) -> Result:
+    """Gradients of ``kron(A, B)`` for the output gradient ``grad``: ``multiply``'s for the two views, with ``grad``
+    seen in their broadcast shape, so ``grad_A`` at ``(i, j)`` is the sum over ``(k, l)`` of the gradient's element
+    times ``conj(B[k, l])``, and ``grad_B`` likewise: each one product call rounded once. ``grad`` must have the
+    output's shape."""
+    Ao, Bo = operand(A), operand(B)
+    av, bv, wide, shape = _kron_views(Ao, Bo)
+    G = operand(grad)
+    if G.array.shape != shape:
+        raise ValueError(f"grad must have the output's shape {shape}, got {G.array.shape}")
+    found = _multiply_backward(av, bv, G.take(range(G.array.size), wide), dtype=dtype, rounding=rounding, overflow=overflow, workers=workers)
+    return combined("kron.backward", {"grad_A": found["grad_x"].reshape(Ao.array.shape), "grad_B": found["grad_y"].reshape(Bo.array.shape)})
+
+
+kron.backward = _kron_backward
+
+
+_INT64_ORDER = 66  # the largest order whose binomial coefficients are all int64 values (binomial(67, 33) is about 1.4e19)
+
+
+def _binomials(n: int) -> list[int]:
+    """The n-th difference's coefficients c_k = (-1)**(n - k) binomial(n, k), k = 0 .. n."""
+    return [(-1) ** (n - k) * math.comb(n, k) for k in range(n + 1)]
+
+
+class _Axis:
+    """An array's elements along ``axis``: ``pre`` rows before it, ``length`` along it, ``post`` after it."""
+
+    def __init__(self, shape: tuple, axis: int) -> None:
+        self.shape, self.axis = shape, axis
+        self.pre, self.length, self.post = math.prod(shape[:axis]), shape[axis], math.prod(shape[axis + 1 :])
+
+    def resized(self, length: int) -> tuple:
+        """The shape with ``length`` along the axis."""
+        return self.shape[: self.axis] + (length,) + self.shape[self.axis + 1 :]
+
+    def window(self, start: int, length: int, terms: int = 0):
+        """The positions of the elements ``start .. start + length - 1`` along the axis, row-major; with ``terms``, each
+        followed along a last axis by the ``terms`` elements from it on (``diff``'s rows of n + 1 terms)."""
+        sizes = [self.pre, length, self.post] + ([terms] if terms else [])
+        strides = [self.length * self.post, self.post, 1] + ([self.post] if terms else [])
+        return _native.strided_positions(sizes, strides, start * self.post)
+
+    def padded(self, before: int, after: int, zero: int) -> list:
+        """The positions of the array with ``before`` and ``after`` elements of the position ``zero`` along the axis
+        around each run, row-major."""
+        found = []
+        run = self.length * self.post
+        for r in range(self.pre):
+            found += [zero] * (before * self.post)
+            found += range(r * run, (r + 1) * run)
+            found += [zero] * (after * self.post)
+        return found
+
+
+def _diff_joined(x, axis, prepend, append) -> tuple:
+    """diff's input: ``x`` with ``prepend`` and ``append`` joined to it along ``axis`` (one format, the same shape off
+    the axis), as an operand; the axis, made non-negative; and the positions of ``x``'s elements in the joined array."""
+    X = operand(x)
+    if X.array.ndim == 0:
+        raise ValueError("diff takes an input with at least one dimension")
+    nd = X.array.ndim
+    axis = operator.index(axis)
+    if not -nd <= axis < nd:
+        raise ValueError(f"axis {axis} is out of range for {nd} dimensions")
+    axis %= nd
+    pieces = [operand(p) if p is not None else None for p in (prepend, None, append)]
+    pieces[1] = X
+    for P in pieces:
+        if P is None or P is X:
+            continue
+        if P.array.dtype != X.array.dtype:
+            raise TypeError(f"diff joins prepend and append of x's format {X.array.dtype.name}, got {P.array.dtype.name}; convert them first")
+        if P.array.ndim != nd or any(P.array.shape[d] != X.array.shape[d] for d in range(nd) if d != axis):
+            raise ValueError(f"diff's prepend and append must have x's shape {X.array.shape} off axis {axis}, got {P.array.shape}")
+    found = [P for P in pieces if P is not None]
+    if len(found) == 1:
+        return X, axis, None
+    lengths = [P.array.shape[axis] for P in found]
+    post = math.prod(X.array.shape[axis + 1 :])
+    pre = math.prod(X.array.shape[:axis])
+    pool = found[0]
+    for P in found[1:]:
+        pool = concatenated(pool, P)
+    offsets, at = [], 0
+    for P in found:
+        offsets.append(at)
+        at += P.array.size
+    total = sum(lengths)
+    positions, own = [], []
+    k = found.index(X)
+    for r in range(pre):
+        for i, (o, n) in enumerate(zip(offsets, lengths)):
+            start = len(positions)
+            positions += range(o + r * n * post, o + (r + 1) * n * post)
+            if i == k:
+                own += range(start, start + n * post)
+    shape = X.array.shape[:axis] + (total,) + X.array.shape[axis + 1 :]
+    return pool.take(positions, shape), axis, own
+
+
+def _combination(op: str, V: Operand, positions, terms: int, coefficients: list, out: Format, rounding, overflow, compute_base: Format,
+                 out_shape: tuple, elementwise: bool, workers, name: str) -> Result:
+    """One product call (``proofs/diff.md``): each output element, row-major in ``out_shape``, the exact sum of
+    ``coefficients[t]`` times the element of ``V`` at ``positions[o * terms + t]``, rounded once; a complex ``V`` part
+    by part. The coefficients are the row, as int64 values."""
+    count = math.prod(out_shape)
+    row = Operand(Array.from_values(int64, (1, terms), coefficients))
+    if V.array.dtype.kind != "complex":
+        inner = product(op, row, V.take(positions, (count, terms, 1)), out, rounding, overflow, compute_base, name=name, elementwise=elementwise,
+                        workers=workers, shape=out_shape)
+        return inner._view(None, out_shape, None)
+    parts = V.as_real()
+    pairs = [2 * p + q for o in range(count) for q in (0, 1) for p in positions[o * terms : (o + 1) * terms]]
+    inner = product(op, row, parts.take(pairs, (2 * count, terms, 1)), out.component, rounding, overflow, _part_format(compute_base), name=name,
+                    elementwise=elementwise, workers=workers)
+    return _as_complex(op, inner, out, out_shape, name)
+
+
+def _exact_combination(op: str, V: Operand, positions, terms: int, coefficients: list, out: Format, rounding, overflow, out_shape: tuple,
+                       name: str) -> Result:
+    """``_combination`` for coefficients no int64 holds, real or integer ``V``: the same exact sums in Python, by IEEE
+    754's rules on exact values, each rounded once. Its bounds are the stored values' (an integer result's normal
+    answer is the result itself)."""
+    from ..exact import ExactArray, exact_entry
+    from ..result import exact_bounds
+
+    if V.array.dtype.kind == "complex":
+        raise ValueError(f"{op} of a complex input takes coefficients int64 holds (order at most {_INT64_ORDER})")
+    values = V.array.values()
+    mode = encode_options(out, rounding, overflow)
+    count = math.prod(out_shape)
+    found = []
+    for o in range(count):
+        picked = [values[p] for p in positions[o * terms : (o + 1) * terms]]
+        if out.kind == "int":
+            found.append(sum(c * v for c, v in zip(coefficients, picked)))
+        else:
+            found.append(_exact_sum([_times(c, v) for c, v in zip(coefficients, picked)], rounding))
+    encodings = [out.encode(v, **mode) for v in found]
+    rounded = Array.from_encodings(out, out_shape, encodings)
+    exact = ExactArray(out_shape, 1, [exact_entry(v) for v in found])
+
+    def tolerance(compute, ulps, flush, standard, workers=None):
+        return {name: exact_bounds(rounded)}
+
+    def normal(compute, flush, workers=None):
+        return {name: rounded}
+
+    integer = out.kind == "int"
+    return Result(op, "exact" if integer else "correctly_rounded", {name: rounded}, {name: exact}, tolerance, None, normal if integer else None)
+
+
+def _nested_zero_signs(op: str, X: Operand, ax: _Axis, n: int, rounded: Array, exact, rounding, overflow) -> tuple:
+    """diff's reference for order n >= 2 with each exact zero given the sign the n nested subtractions give, each by
+    IEEE 754's rule for a difference (``proofs/diff.md``, Zero). Only where the input holds a -0 or the rounding is
+    toward -inf can it differ from the product call's +0, so only there is it computed: per exact zero, by exact values
+    over the elements it reads, n rounds of neighbour differences. Exact zeros of one row whose elements overlap share
+    their rounds."""
+    real = rounded.dtype.kind == "float"
+    if not real or (rounding != Rounding.TOWARD_NEGATIVE and not _neg_zero_positions(X.array)):
+        return rounded, exact
+    from ._shapes import unravel
+
+    out_axis = _Axis(rounded.shape, ax.axis)
+    candidates = [p for p, v in enumerate(rounded.scalars()) if v == 0]
+    # the exact zeros by row (the positions before and after the axis), each with its index along the axis, in order
+    rows = {}
+    for p in candidates:
+        entry = exact._element(p)
+        if not (entry.midpoint.is_zero and entry.radius == 0 and not entry.out_of_range):
+            continue
+        r, rest = divmod(p, out_axis.length * out_axis.post)
+        i, c = divmod(rest, out_axis.post)
+        rows.setdefault((r, c), []).append((i, p))
+    fixes = {}
+    for (r, c), zeros in rows.items():
+        # runs of zeros whose elements i .. i + n overlap, each computed over the elements the run reads
+        runs = [[zeros[0]]]
+        for found in zeros[1:]:
+            if found[0] <= runs[-1][-1][0] + n:
+                runs[-1].append(found)
+            else:
+                runs.append([found])
+        for run in runs:
+            start, end = run[0][0], run[-1][0] + n
+            values = [X.array.value(unravel(r * ax.length * ax.post + k * ax.post + c, ax.shape)) for k in range(start, end + 1)]
+            # each round: one difference of neighbours, the element after less the element before, by IEEE 754's rule
+            for _ in range(n):
+                values = [_exact_sum([values[k + 1], _negated_scalar(values[k])], rounding) for k in range(len(values) - 1)]
+            for i, p in run:
+                fixes[p] = values[i - start]
+    return patched(rounded, exact, fixes, rounding, encode_options(rounded.dtype, rounding, overflow)["overflow"])
+
+
+@ieee
+def diff(x, n: int = 1, axis: int = -1, *, prepend=None, append=None, dtype: Format | str | None = None, rounding: Rounding = Rounding.NEAREST_EVEN,
+         overflow: str | None = None, workers: int | None = None) -> Result:
+    """The n-th difference along ``axis``: order 1 is ``x[i + 1] - x[i]``, and order n is order 1 applied n times,
+    which leaves ``m - n`` elements of an axis of length ``m`` (none where ``m <= n``). ``prepend`` and ``append``
+    (arrays or earlier results of ``x``'s format and of its shape off the axis) are joined to ``x`` along the axis
+    first. ``n`` must be at least 1.
+
+    Each output element is the exact n-th difference rounded once to ``dtype`` (default: the input's format): one
+    product call of the elements ``x[i] .. x[i + n]`` with the integer coefficients ``(-1)**(n - k) binomial(n, k)``
+    (order 1 is ``subtract`` of two views, the same call), no difference rounded on the way; past order 66, whose
+    coefficients int64 does not hold, the same exact sums are formed in Python for real and integer inputs, and a
+    complex input raises ValueError (as its backward does). An exact zero has the sign the n nested subtractions give
+    by IEEE 754's rules. Integers take the overflow rule once (wrap by default); bool inputs take the exclusive or n
+    times.
+
+    ``tolerance()`` bounds PyTorch's composition, n steps of ``subtract`` on two views of the step before, each with
+    its model, measured from this reference and widened to hold it; ``normal()`` is that chain's. ``x``,
+    ``prepend``, and ``append`` may be earlier results. Integer and bool outputs are exact: their bounds and normal
+    answer are the reference's, or, where the input is an earlier result's, the chain's (for integers under wrap, each
+    step wrapped in the output's format; ``logical_xor`` of the two views for bools). Proof: ``proofs/diff.md``.
+    """
+    n = operator.index(n)
+    if n < 1:
+        raise ValueError(f"diff's order n must be at least 1, got {n}")
+    X, axis, _ = _diff_joined(x, axis, prepend, append)
+    sources = (operand(x), None if prepend is None else operand(prepend), None if append is None else operand(append))
+    fmt = X.array.dtype
+    ax = _Axis(X.array.shape, axis)
+    length = max(ax.length - n, 0)
+    out_shape = ax.resized(length)
+
+    def backward(grad, **options):
+        return _diff_backward(sources[0], grad, n, axis, prepend=sources[1], append=sources[2], **options)
+
+    if fmt.kind == "bool":
+        reference = _bool_diff(X, ax, n, out_shape, dtype, backward)
+        out = bool_
+    else:
+        out = output_format(dtype, fmt)
+        options = encode_options(out, rounding, overflow)  # the arguments, checked before any element is read
+
+    def step(V: Operand, axis_of: _Axis, last: bool) -> Result:
+        # one difference of two views of the step before: the one leaving out the first element less the one leaving out the last
+        size = axis_of.length - 1
+        shape = axis_of.resized(max(size, 0))
+        hi, lo = (V.take(axis_of.window(start, max(size, 0)), shape) for start in (1, 0))
+        if out.kind == "bool":
+            from .logical import logical_xor
+
+            return logical_xor(hi, lo, workers=workers)
+        if last:
+            return subtract(hi, lo, dtype=out, rounding=rounding, overflow=overflow, workers=workers)
+        if out.kind == "int":
+            # an integer step wraps in the output's format, so the chain's output is the reference's exact sum, wrapped
+            return subtract(hi, lo, dtype=out, workers=workers)
+        return subtract(hi, lo, workers=workers)
+
+    def chain():
+        V, axis_of, steps = X, ax, []
+        for j in range(n):
+            steps.append(step(V, axis_of, j == n - 1))
+            V, axis_of = operand(steps[-1]), _Axis(steps[-1]._single().shape, axis)
+        return _stepped(steps)
+
+    if fmt.kind == "bool":
+        # an earlier result's bools take their bounds and normal answer from the chain of exclusive ors
+        if not X.uncertain:
+            return reference
+        return chained("diff", "output", reference._single(), reference.exact, chain, backward, guarantee="exact")
+    if n == 1:
+        return renamed(step(X, ax, True), "diff", backward)
+    coefficients = _binomials(n)
+    positions = ax.window(0, length, n + 1)
+    if n <= _INT64_ORDER:
+        reference = _combination("diff", X, positions, n + 1, coefficients, out, rounding, overflow, fmt, out_shape, True, workers, "output")
+    else:
+        reference = _exact_combination("diff", X, positions, n + 1, coefficients, out, rounding, overflow, out_shape, "output")
+    if out.kind == "int":
+        # an earlier result's integers under wrap take their bounds and normal answer from the chain of subtractions,
+        # which wrapping makes the reference's model
+        if X.uncertain and options["overflow"] == "wrap":
+            return chained("diff", "output", reference._single(), reference.exact, chain, backward, guarantee="exact")
+        if X.uncertain and n > _INT64_ORDER:
+            # past order 66 under saturate or error: the exact sum over the stored integers' ranges, the rule applied once
+            return _integer_combination_over_ranges(X, positions, n + 1, coefficients, reference, out, rounding, overflow, out_shape, backward)
+        return renamed(reference, "diff", backward)
+    rounded, exact = _nested_zero_signs("diff", X, ax, n, reference._single(), reference.exact, rounding, overflow)
+    return chained("diff", "output", rounded, exact, chain, backward)
+
+
+def _integer_combination_over_ranges(X: Operand, positions, terms: int, coefficients: list, reference: Result, out: Format, rounding, overflow,
+                                     out_shape: tuple, backward) -> Result:
+    """An integer ``_exact_combination`` of an earlier result under saturate or error: each output's exact sum
+    c_0 x_0 + ... over the stored integers' ranges runs from the sum of each term's least value (c lo for c > 0, c hi
+    for c < 0) to the sum of its greatest, then the rule applied once (an implementation that raises gives no value
+    past the range); ``normal()`` is the combination at the input's normal values."""
+    from ..result import Bounds
+
+    rounded = reference._single()
+    count = math.prod(out_shape)
+
+    def tolerance(compute, ulps, flush, standard, workers=None):
+        found = X.bounds(compute, ulps, flush, standard, workers)
+        values = X.array.values()
+        lo, hi = (values, values) if found is None else (found.low.values(), found.high.values())
+        lows, highs, radii = [], [], []
+        for o, r in zip(range(count), rounded.values()):
+            picked = positions[o * terms : (o + 1) * terms]
+            least = sum(c * (lo[p] if c > 0 else hi[p]) for c, p in zip(coefficients, picked))
+            most = sum(c * (hi[p] if c > 0 else lo[p]) for c, p in zip(coefficients, picked))
+            a, b = min(max(least, out.min_value), out.max_value), min(max(most, out.min_value), out.max_value)
+            lows.append(a)
+            highs.append(b)
+            far = max(r - a, b - r)
+            radius = float(far)
+            radii.append(math.nextafter(radius, math.inf) if radius < far else radius)
+        return {"output": Bounds(Array.from_values(float64, out_shape, radii), Array.from_values(out, out_shape, lows),
+                                 Array.from_values(out, out_shape, highs), Array.zeros(uint8, out_shape))}
+
+    def normal(compute, flush, workers=None):
+        at = Operand(X.normal(compute, flush, workers))
+        return {"output": _exact_combination("diff", at, positions, terms, coefficients, out, rounding, overflow, out_shape, "output")._single()}
+
+    return Result("diff", "exact", {"output": rounded}, {"output": reference.exact}, tolerance, backward, normal)
+
+
+def _stepped(steps: list) -> Result:
+    """The last of ``steps``, results each read by the next, with its bounds and normal answer found step by step: each
+    step's are computed and kept before the next step reads them, so a query's depth does not grow with the steps."""
+    last = steps[-1]
+    (name,) = last._rounded
+
+    def tolerance(compute, ulps, flush, standard, workers=None):
+        for s in steps:
+            found = s._bounds_dict(compute, ulps, flush, standard, workers)
+        return found
+
+    def normal(compute, flush, workers=None):
+        for s in steps:
+            found = s._normal_dict(compute, flush, workers)
+        return found
+
+    return Result(last.op, last.guarantee, last._rounded, {name: last._exact_entry(name)}, tolerance, None, normal)
+
+
+def _bool_diff(X: Operand, ax: _Axis, n: int, out_shape: tuple, dtype, backward) -> Result:
+    """diff of bools: the exclusive or of neighbours, n times (``logical_xor`` of two views), exact."""
+    from ..exact import ExactArray, exact_entry
+    from ..result import exact_bounds
+
+    if dtype is not None and get_format(dtype) != bool_:
+        raise TypeError(f"diff of bools gives bools, not {get_format(dtype).name}")
+    values = [bool(v) for v in X.array.values()]
+    length = ax.length
+    for _ in range(n):
+        if length <= 0:
+            break
+        values = [values[(r * length + i + 1) * ax.post + c] != values[(r * length + i) * ax.post + c]
+                  for r in range(ax.pre) for i in range(length - 1) for c in range(ax.post)]
+        length -= 1
+    rounded = Array.from_values(bool_, out_shape, values)
+    exact = ExactArray(out_shape, 1, [exact_entry(int(v)) for v in values])
+
+    def tolerance(compute, ulps, flush, standard, workers=None):
+        return {"output": exact_bounds(rounded)}
+
+    def normal(compute, flush, workers=None):
+        return {"output": rounded}
+
+    return Result("diff", "exact", {"output": rounded}, {"output": exact}, tolerance, backward, normal)
+
+
+@ieee
+def _diff_backward(x, grad, n: int = 1, axis: int = -1, *, prepend=None, append=None, dtype: Format | str | None = None,
+                   rounding: Rounding = Rounding.NEAREST_EVEN, overflow: str | None = None, workers: int | None = None) -> Result:
+    """Gradient of ``diff(x, n, axis, prepend=prepend, append=append)`` for the output gradient ``grad``.
+
+    At position ``j`` of the joined array the gradient is the sum over the outputs ``i`` with ``0 <= j - i <= n`` of
+    ``c_(j - i) grad_i``, the forward's coefficients with the pattern transposed; ``grad_x`` is that at ``x``'s
+    positions, in its shape and dtype: each element the exact sum rounded once (past order 66 formed in Python, as the
+    forward's is; a complex input raises ValueError there). ``tolerance()`` bounds PyTorch's autograd chain, n
+    first-order backwards, each one ``subtract`` of two zero-padded views of the gradient of the step after it, to the
+    length that step's forward read, measured from this reference and widened to hold it. Integer and bool inputs have
+    no gradient. ``grad`` must have the output's shape.
+    """
+    n = operator.index(n)
+    if n < 1:
+        raise ValueError(f"diff's order n must be at least 1, got {n}")
+    X, axis, own = _diff_joined(x, axis, prepend, append)
+    fmt = X.array.dtype
+    if fmt.kind not in ("float", "complex"):
+        raise TypeError(f"diff backward needs floating-point or complex inputs, got {fmt.name}")
+    ax = _Axis(X.array.shape, axis)
+    length = max(ax.length - n, 0)
+    G = grad_operand("diff", grad, ax.resized(length), fmt)
+    out = output_format(dtype, operand(x).array.dtype)
+    encode_options(out, rounding, overflow)  # the arguments, checked before any element is read
+    zero = Operand(Array.zeros(G.array.dtype, (1,)))
+    # the gradient padded with n zeros on each side along the axis: position j - t + n of the padded array is grad_(j - t)
+    g_axis = _Axis(G.array.shape, axis)
+    padded_axis = _Axis(ax.resized(length + 2 * n), axis)
+    padded = concatenated(G, zero).take(g_axis.padded(n, n, G.array.size), padded_axis.shape)
+    sizes = [ax.pre, ax.length, ax.post, n + 1]
+    strides = [padded_axis.length * ax.post, ax.post, 1, -ax.post]
+    positions = _native.strided_positions(sizes, strides, n * ax.post)
+    if n <= _INT64_ORDER:
+        full = _combination("diff.backward", padded, positions, n + 1, _binomials(n), out, rounding, overflow, G.array.dtype, ax.shape, False,
+                            workers, "g")
+    else:
+        full = _exact_combination("diff.backward", padded, positions, n + 1, _binomials(n), out, rounding, overflow, ax.shape, "g")
+    if own is not None:
+        full = full._view(own, operand(x).array.shape, None)
+    rounded, exact = full._single(), full.exact
+    # the axis's length before each forward step: a step from length L leaves max(L - 1, 0)
+    lengths = [ax.length]
+    for _ in range(n):
+        lengths.append(max(lengths[-1] - 1, 0))
+
+    def chain():
+        V, axis_of, steps = G, g_axis, []
+        for j in range(n):
+            # one first-order backward, to the length its forward step read: grad_(k - 1) - grad_k along the axis, each
+            # missing term a zero; a forward step from an empty axis has an empty gradient
+            shape = axis_of.resized(lengths[n - 1 - j])
+            if lengths[n - 1 - j]:
+                pool = concatenated(V, zero)
+                hi = pool.take(axis_of.padded(1, 0, V.array.size), shape)
+                lo = pool.take(axis_of.padded(0, 1, V.array.size), shape)
+            else:
+                hi = lo = V.take([], shape)
+            last = j == n - 1
+            steps.append(subtract(hi, lo, dtype=out if last else None, rounding=rounding if last else Rounding.NEAREST_EVEN,
+                                  overflow=overflow if last else None, workers=workers))
+            V, axis_of = operand(steps[-1]), _Axis(shape, axis)
+        found = _stepped(steps)
+        return found if own is None else found._view(own, operand(x).array.shape, None)
+
+    return combined("diff.backward", {"grad_x": chained("diff.backward", "g", rounded, exact, chain)})
+
+
+diff.backward = _diff_backward

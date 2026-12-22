@@ -130,6 +130,18 @@ class ExactArray:
         return ExactArray._from_storage(shape, c, _native.take_records(bytes(self._flags), c, positions),
                                         _native.take_records(bytes(self._midpoints), c * _WIDTH, positions))
 
+    @staticmethod
+    def joined(arrays: list, positions: Sequence[int], shape) -> ExactArray:
+        """Exact arrays of one kind laid end to end (each one's elements in row-major order, in
+        turn), and of those the elements at ``positions``, as an array of ``shape``: the
+        counterpart of ``take`` for several arrays."""
+        c = arrays[0]._components
+        if any(a._components != c for a in arrays):
+            raise ValueError("joined exact arrays must all be real or all complex")
+        total = sum(a.size for a in arrays)
+        laid = ExactArray._from_storage((total,), c, b"".join(a._flags for a in arrays), b"".join(a._midpoints for a in arrays))
+        return laid.take(positions, shape)
+
     def paired(self, shape) -> ExactArray:
         """A real array's entries read in pairs (real part, imaginary part) as a complex array
         of ``shape``."""
@@ -162,6 +174,20 @@ def exact_entry(value) -> tuple[int, bytes]:
         return _native.exact_entry(_KINDS.index(value.kind), value.negative, value.significand, value.exponent)
     q = Fraction(value)
     return _native.ratio_entry(q < 0, abs(q.numerator), q.denominator)
+
+
+def array_entries(array) -> ExactArray:
+    """The exact entries of an array's own values (each element is its value, held exactly): a
+    complex element's parts in turn, a bool as 0 or 1. Each distinct encoding is read once."""
+    fmt, found, entries = array.dtype, {}, []
+    for bits in array.encodings():
+        entry = found.get(bits)
+        if entry is None:
+            value = fmt.decode(bits)
+            parts = (value.real, value.imag) if fmt.kind == "complex" else (int(value) if fmt.kind == "bool" else value,)
+            entry = found[bits] = [exact_entry(part) for part in parts]
+        entries.extend(entry)
+    return ExactArray(array.shape, fmt.components, entries)
 
 
 def scaled_entry(m: int, e: int) -> tuple[int, bytes]:

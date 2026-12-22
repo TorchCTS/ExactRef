@@ -342,6 +342,7 @@ class BoolFormat(Format):
     itemsize: int = 1
 
     kind = "bool"
+    _layout = (1, False)  # as the C reads it: an unsigned byte, 0 or 1 (Bool results)
 
     def check_encoding(self, bits: int) -> int:
         bits = operator.index(bits)

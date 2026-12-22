@@ -122,8 +122,10 @@ infinite one.
 **The default model** is fl(g D) with D the derivative as one library
 function within c ulps in C and no exponent limit (D is never formed with
 x x rounded first), joined with the reference (`foundations.md`, A chain's
-range holds the reference). It holds the value wherever PyTorch's formula
-does not lose it. Over an earlier result's box the product's rounding in C
+range holds the reference). D's range, at a value x or over a box, is
+widened by the c ulps at each end's own binade and narrowed to the values of
+C's precision (`foundations.md`, A library value over a positive range).
+It holds the value wherever PyTorch's formula does not lose it. Over an earlier result's box the product's rounding in C
 and the final rounding are monotone, so each end is rounded at its own
 binade (`foundations.md`, Lemma 1, One rounding at each end), and a box
 where D falls far keeps its lower end near D's least value.

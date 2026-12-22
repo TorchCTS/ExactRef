@@ -4,6 +4,7 @@ names. Proof: ``proofs/pow.md`` (``foundations.md``, Lemma P2)."""
 from __future__ import annotations
 
 import builtins
+import dataclasses
 import functools
 import math
 from fractions import Fraction
@@ -17,7 +18,7 @@ from ..errors import ReferenceUnavailableError
 from ..exact import ExactArray, exact_entry, scaled_entry
 from ..formats import (Format, Rounding, UnsupportedFormatError, _float_codes, _part_format, complex32, complex64, complex128, float64,
                        get_format, uint8)
-from ..result import Bounds, Result, check_ulps, exact_bounds
+from ..result import ALL, IMAG, MINUS_INF, PLUS_INF, Bounds, Result, check_ulps, exact_bounds
 from ..values import ComplexValue
 from ._operands import Operand, broadcast_to, exact_scalar, grad_operand, integer_promotion, operand, promoted_format, scalar_operand
 from ._paths import BinaryAlgorithm
@@ -36,7 +37,8 @@ _POW, _DPOWX, _DPOWY = 124, 125, 126  # the C codes FN_POW, FN_DPOWX, FN_DPOWY
 _SCALAR_HALF = 1  # the C's BINARY_SCALAR_HALF
 _LIMITATIONS = ("bool operands are not supported", "integer operands that are earlier results with uncertain values have no bounds")
 _GRADIENT_LIMITATIONS = ("real floating-point operands only: integer and complex operands have no gradient",
-                         "an operand gets a gradient only where it has the output's shape (a scalar or broadcast operand gets none)")
+                         "an operand gets a gradient only where it has the output's shape: a scalar gets none, and a broadcast array raises "
+                         "ValueError")
 
 register(OpSpec("pow", boundaries={"function": Boundary("function", "x**y: one library function of the pair per element")},
                 guarantee="correctly_rounded", limitations=_LIMITATIONS))
@@ -275,27 +277,29 @@ def _integer_result(op: str, X: Operand, Y: Operand, fmt: Format, out: Format, o
     """The integer power, exact (PyTorch's ``powi``), wrapped, saturated or raising as ``overflow`` says."""
     options = encode_options(out, Rounding.NEAREST_EVEN, overflow)
     mode = options["overflow"]
-    xs, ys = X.array.tolist(), Y.array.tolist()
     shape = X.array.shape
-    flat_x = list(_flatten(xs))
-    flat_y = list(_flatten(ys))
-    values, entries = [], []
     modulus = 1 << (8 * out.itemsize)
-    for a, n in zip(flat_x, flat_y):
-        v = _integer_value(a, n)
-        if isinstance(v, tuple):
-            sign, entry = v
-            entries.append(entry)
-            if mode == "wrap":
-                values.append(builtins.pow(a, n, modulus))
-            elif mode == "saturate":
-                values.append(out.max_value if sign > 0 else out.min_value)
+
+    def powers(x: Array, y: Array) -> tuple[Array, list]:
+        # the powers of these values with the overflow rule applied once, and their exact entries
+        values, entries = [], []
+        for a, n in zip(_flatten(x.tolist()), _flatten(y.tolist())):
+            v = _integer_value(a, n)
+            if isinstance(v, tuple):
+                sign, entry = v
+                entries.append(entry)
+                if mode == "wrap":
+                    values.append(builtins.pow(a, n, modulus))
+                elif mode == "saturate":
+                    values.append(out.max_value if sign > 0 else out.min_value)
+                else:
+                    raise OverflowError(f"{op}: {a}**{n} is outside the {out.name} range")
             else:
-                raise OverflowError(f"{op}: {a}**{n} is outside the {out.name} range")
-        else:
-            entries.append(exact_entry(v))
-            values.append(v)
-    rounded = Array.from_encodings(out, shape, [out.encode(v, overflow=mode) for v in values])
+                entries.append(exact_entry(v))
+                values.append(v)
+        return Array.from_encodings(out, shape, [out.encode(v, overflow=mode) for v in values]), entries
+
+    rounded, entries = powers(X.array, Y.array)
     exact = ExactArray(shape, 1, entries)
 
     def tolerance(compute, ulps, flush, standard, workers=None) -> dict[str, Bounds]:
@@ -305,9 +309,12 @@ def _integer_result(op: str, X: Operand, Y: Operand, fmt: Format, out: Format, o
         return {"y": exact_bounds(rounded)}
 
     def normal(compute, flush, workers=None) -> dict[str, Array]:
-        return {"y": rounded}
+        if X._normal is None and Y._normal is None:
+            return {"y": rounded}
+        # integer arithmetic is exact: the powers of the normal values, the overflow rule applied once
+        return {"y": powers(X.normal(compute, flush, workers), Y.normal(compute, flush, workers))[0]}
 
-    return Result(op, "correctly_rounded", {"y": rounded}, {"y": exact}, tolerance, backward, normal)
+    return Result(op, "exact", {"y": rounded}, {"y": exact}, tolerance, backward, normal)
 
 
 def _flatten(values):
@@ -367,23 +374,40 @@ def _complex_forward(op: str, Z: Operand, W: Operand, fmt: Format, dtype, roundi
     options = encode_options(out, rounding, overflow)
     codes = _float_codes(part, options["rounding"], options["overflow"])
     shape = Z.array.shape
-    calls = [functools.partial(_native.complex_pow_reference, *_complex_data(Z.array), *_complex_data(W.array), part._layout, *codes, MAX_PRECISION, i0, i1)
-             for i0, i1 in _native.tiles(math.prod(shape), _TILE)]
+    calls = [functools.partial(_native.complex_pow_reference, *_complex_data(Z.array), *_complex_data(W.array), part._layout, *codes, MAX_PRECISION, i0, i1,
+                               0) for i0, i1 in _native.tiles(math.prod(shape), _TILE)]
     encodings, flags, midpoints = _native.joined(_decided(_native.run(calls, workers), op, shape), 3)
     rounded = Array(out, shape, encodings)
     HZ, HW = held or (Z, W)
     # the special values' elements (a part not finite, z = 0 or 1, w = 0): the reference's own value, not the chain's;
     # with held scalars the reference of the held operands there, from those elements alone (1**0 elsewhere)
     special = _native.pow_mask(2, *_complex_data(HZ.array), *_complex_data(HW.array), math.prod(shape))
+    # z = 0 with Re w < 0 and Im w finite, special too: an infinity, any value with an infinite real part
+    infinite = _native.pow_mask(3, *_complex_data(HZ.array), *_complex_data(HW.array), math.prod(shape))
     own = rounded
-    if held and 1 in special:
+
+    def at_special(product: int) -> Array:
+        # the held operands' z**w at the special elements by ``product`` (complex_pow_reference's), 1**0 elsewhere
         zs = _native.select_elements(special, bytes(_filled(HZ.array, 1).buffer), bytes(HZ.array.buffer))
         ws = _native.select_elements(special, bytes(_filled(HW.array, 0).buffer), bytes(HW.array.buffer))
         zd, wd = list(_complex_data(HZ.array)), list(_complex_data(HW.array))
         zd[0], wd[0] = zs, ws
-        calls = [functools.partial(_native.complex_pow_reference, *zd, *wd, part._layout, *codes, MAX_PRECISION, i0, i1)
+        calls = [functools.partial(_native.complex_pow_reference, *zd, *wd, part._layout, *codes, MAX_PRECISION, i0, i1, product)
                  for i0, i1 in _native.tiles(math.prod(shape), _TILE)]
-        own = Array(out, shape, _native.joined(_decided(_native.run(calls, workers), op, shape), 3)[0])
+        return Array(out, shape, _native.joined(_decided(_native.run(calls, workers), op, shape), 3)[0])
+
+    if held and 1 in special:
+        own = at_special(0)
+    compositions, values = [], []
+
+    def special_values(center: Array) -> Bounds:
+        # at the special elements, the reference and the compositions by IEEE 754's and Annex G's complex products
+        # (proofs/pow.md, Special values), and any value with an infinite real part where ``infinite`` is 1
+        if not compositions:
+            values.extend(at_special(product) for product in (1, 2))
+            compositions.extend(exact_bounds(v) for v in values)
+        return _any_infinity(_widest(center, compositions, workers, hold=True), infinite, out)
+
     steps = []
 
     def chain() -> Result:
@@ -402,16 +426,43 @@ def _complex_forward(op: str, Z: Operand, W: Operand, fmt: Format, dtype, roundi
         if kept is not None:
             found = _masked(rounded, found, *kept)
         settled = _settled(special, (HZ, HW), (compute, ulps, flush, standard, workers))
+        if 1 not in special:
+            return {"y": _widest(rounded, [found], workers, hold=not held and not log_method)}
+        fixed = special_values(own)
         if not held:
-            return {"y": _widest(rounded, _masked_bounds(rounded, found, special, settled, False), workers, hold=not log_method)}
-        # the held operands' reference at the special elements, as an output (its flags where a part is not finite)
-        fixed = _widest(own, [], workers, hold=True) if 1 in special else None
+            return {"y": _widest(rounded, _masked_bounds(rounded, found, special, settled, False, fixed), workers, hold=not log_method)}
+        # the held operands' values at the special elements, as outputs (their flags where a part is not finite)
         return {"y": _widest(rounded, _masked_bounds(own, found, special, settled, False, fixed), workers)}
 
     def normal(compute, flush, workers=None) -> dict[str, Array]:
         return {"y": chain().normal(compute, flush_to_zero=flush, workers=workers)}
 
-    return Result(op, "correctly_rounded", {"y": rounded}, {"y": ExactArray._from_storage(shape, 2, flags, midpoints)}, tolerance, backward, normal)
+    def covers(outputs, compute, ulps, flush, standard, workers=None, bounds=None) -> dict[str, Array]:
+        # within the bounds part by part, and at a settled special element where the reference and the two products'
+        # values differ, one of the three as a whole (proofs/pow.md, Two complex products)
+        found = bounds()["y"].covers(outputs["y"])
+        settled = _settled(special, (HZ, HW), (compute, ulps, flush, standard, workers))
+        if 1 not in settled:
+            return {"y": found}
+        special_values(own)
+        candidates = [own] + values
+        size = 2 * part.itemsize
+        data = [bytes(c.buffer) for c in candidates]
+        differ = [0] * len(settled)
+        for i in (i for i, b in enumerate(settled) if b and infinite[i] == 0):
+            pieces = {d[i * size:(i + 1) * size] for d in data}
+            differ[i] = len(pieces) > 1
+        if not any(differ):
+            return {"y": found}
+        whole = [bytes(exact_bounds(c).covers(outputs["y"]).buffer) for c in candidates]
+        accepted = bytearray(found.buffer)
+        for i, d in enumerate(differ):
+            if d:
+                accepted[2 * i] = accepted[2 * i + 1] = any(w[2 * i] and w[2 * i + 1] for w in whole)
+        return {"y": Array(found.dtype, found.shape, bytes(accepted))}
+
+    return Result(op, "correctly_rounded", {"y": rounded}, {"y": ExactArray._from_storage(shape, 2, flags, midpoints)}, tolerance, backward, normal,
+                  covers=covers)
 
 
 # a bounds kernel's flags byte to 1 where it bounds the element, 0 where it marks no bound there (FLAG_ANY alone)
@@ -548,18 +599,43 @@ def _masked_bounds(rounded: Array, found: Bounds, mask: bytes, settled: bytes, z
 
 
 def _masked(rounded: Array, found: Bounds, mask: bytes, zero: bool, fixed: Bounds | None = None) -> Bounds:
-    """``found``, and where ``mask`` (a byte per element) is 1 exactly +0 (``zero``), the reference itself, or
-    ``fixed``."""
+    """``found``, and where ``mask`` (a byte per element) is 1 exactly +0 (``zero``), the reference itself as an
+    output (its flags where a part is not finite), or ``fixed``."""
     if 1 not in mask:
         return found
     if fixed is None:
-        fixed = exact_bounds(Array.zeros(rounded.dtype, rounded.shape) if zero else rounded)
+        fixed = exact_bounds(Array.zeros(rounded.dtype, rounded.shape)) if zero else _widest(rounded, [], hold=True)
     arrays = []
     for a, b in zip(found._arrays(), fixed._arrays()):
         if a.byteorder != b.byteorder:
             raise RuntimeError("internal error: bounds of two byte orders")
         arrays.append(Array(a.dtype, a.shape, _native.select_elements(mask, bytes(a.buffer), bytes(b.buffer)), byteorder=a.byteorder))
     return Bounds(*arrays)
+
+
+def _any_infinity(bounds: Bounds, mask: bytes, out: Format) -> Bounds:
+    """``bounds`` of a complex output with, where ``mask`` (a byte per element) is 1, any value whose real part is
+    infinite: the real part +inf or -inf, the imaginary part any value (proofs/pow.md, Complex operands, z = 0 with
+    Re w < 0 and Im w finite)."""
+    if 1 not in mask:
+        return bounds
+    part = _part_format(out)
+    size = part.itemsize
+    top = part.max_finite
+    ends = []
+    for array, value in ((bounds.low, dataclasses.replace(top, negative=True)), (bounds.high, top)):
+        data, end = bytearray(array.buffer), part.encode(value).to_bytes(size, array.byteorder)
+        i = mask.find(1)
+        while i >= 0:
+            data[(2 * i + 1) * size:(2 * i + 2) * size] = end
+            i = mask.find(1, i + 1)
+        ends.append(Array(array.dtype, array.shape, bytes(data), byteorder=array.byteorder))
+    flags = bytearray(bounds.flags.buffer)
+    i = mask.find(1)
+    while i >= 0:
+        flags[i] = PLUS_INF | MINUS_INF | ALL << IMAG
+        i = mask.find(1, i + 1)
+    return Bounds(bounds.tolerance, ends[0], ends[1], Array(bounds.flags.dtype, bounds.flags.shape, bytes(flags)))
 
 
 def _formula_gradient(x, y, grad, dtype, rounding, overflow, workers, scalar_exponents: bool, given_ulps=None, hold: list | None = None) -> Result:
@@ -746,7 +822,7 @@ def _pow_backward(x, y, grad, *, dtype: Format | str | None = None, rounding: Ro
     ``D_x = y x**(y - 1)`` (+0 where ``y = 0``) and ``grad_y = grad * D_y`` with ``D_y = x**y log x`` (+0 where
     ``x = 0`` and ``y >= 0``), the product by IEEE rules (``grad * +0`` is -0 for a negative ``grad`` and NaN for an
     infinite one), each element the exact value rounded once. An operand gets a gradient where it is an array of the
-    output's shape; a scalar gets none.
+    output's shape; a scalar gets none, and a broadcast array raises ValueError.
     ``tolerance()`` bounds ``fl(grad * D)`` with the derivative ``D`` one library function within ``ulps`` of its exact
     value in the compute format and no exponent limit, joined with the reference; PyTorch's formulas are
     ``pow_algorithm(formula=True)``. Where the derivative does not exist the value is PyTorch's formula by IEEE rules
@@ -783,7 +859,10 @@ def pow(x, y, *, dtype: Format | str | None = None, rounding: Rounding = Roundin
     exponent the box may also lie below 0, or reach 0 with an exponent above 0, and an exponent 0 gives 1 at every base.
     For complex operands a box reaching 0 is bounded at a fixed real exponent above 0 where log's model bounds the box:
     always where its parts are below 1/2 in magnitude, unless the exponent times the box's argument or log magnitude
-    may overflow. Proof: ``proofs/pow.md``.
+    may overflow. For complex operands, z = 0 with Re w < 0 and Im w finite is an infinity, ``+inf + NaN i``; any value
+    with an infinite real part passes. Where both parts of w are infinite and a part of log z is 0, the composition
+    exp(w log z) by C's Annex G complex product (glibc's and libc++'s, which recovers an infinity) passes as well as by
+    IEEE 754's (CUDA's and MSVC's, NaN + NaN i), each as a whole value. Proof: ``proofs/pow.md``.
     """
     sources = (x, y)
 

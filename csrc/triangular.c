@@ -859,7 +859,7 @@ int ttol_tile(ttol *x, size_t t) {
     /* per row: |x| (an upper bound from the reference), r0, and the coefficients G as rows of n (|t_ij| terms) */
     dyad *ax = calloc(n ? n : 1, sizeof *ax), *r0 = calloc(n ? n : 1, sizeof *r0), *e = calloc(n ? n : 1, sizeof *e),
          *f = calloc(n ? n : 1, sizeof *f), *at = calloc((n * n) > 0 ? n * n : 1, sizeof *at), *gr = calloc(n ? n : 1, sizeof *gr),
-         *dl = calloc(n ? n : 1, sizeof *dl);
+         *dl = calloc(n ? n : 1, sizeof *dl), *ar = calloc((n * n) > 0 ? n * n : 1, sizeof *ar);
     int *dead = calloc(n ? n : 1, sizeof *dead);
     const ub *zm = x->Z ? x->Z[x->zsrc[m]] : NULL; /* the matrix's Z, or NULL: substitution with <T> */
     int zr = zm && x->zrev[x->zsrc[m]];               /* read reversed: Z(T2)[i][j] = Z(T)[n-1-j][n-1-i] */
@@ -871,7 +871,8 @@ int ttol_tile(ttol *x, size_t t) {
         dyad_init(&dr[i]);
         dyad_init(&dlo[i]);
     }
-    dyad t1, t2, one, grow, v;
+    dyad t1, t2, one, grow, v, xe;
+    dyad_init(&xe);
     dyad_init(&t1);
     dyad_init(&t2);
     dyad_init(&one);
@@ -880,7 +881,7 @@ int ttol_tile(ttol *x, size_t t) {
     value tv, rv;
     dyad_init(&tv.v);
     dyad_init(&rv.v);
-    int rc = (!ax || !r0 || !e || !f || !at || !gr || !dl || !dead || !vv || !bm || !dr || !dlo) ? EXACTREF_NOMEM : 0;
+    int rc = (!ax || !r0 || !e || !f || !at || !ar || !gr || !dl || !dead || !vv || !bm || !dr || !dlo) ? EXACTREF_NOMEM : 0;
     /* a complex residual's modulus takes both parts' errors: the constants and the quotient's part twice, and the
        errors e (moduli) at most twice in the 1-norm magnitudes the products use */
     int64_t two = P == 2 ? 2 : 1;
@@ -892,7 +893,10 @@ int ttol_tile(ttol *x, size_t t) {
         dyad_init(&gr[i]);
         dyad_init(&dl[i]);
     }
-    for (size_t i = 0; at && i < n * n; i++) dyad_init(&at[i]);
+    for (size_t i = 0; at && ar && i < n * n; i++) {
+        dyad_init(&at[i]);
+        dyad_init(&ar[i]);
+    }
     if (!rc) rc = dyad_set_si(&one, 1, 0);
     int64_t po = x->out.f.man_bits + 1;
     /* |x_i| <= |ref_i| (1 + 2**(1 - p_O)) + 2**(emin_O - p_O + 1), the reference one rounding from x */
@@ -911,7 +915,8 @@ int ttol_tile(ttol *x, size_t t) {
             any = 1;
         }
     }
-    /* the matrix's magnitudes |t_ij| (+ radius), a row dead from a non-finite entry or a zero diagonal on */
+    /* the matrix's magnitudes |t_ij| (+ radius) and radii rho_ij, a row dead from a non-finite entry or a diagonal
+       whose range holds zero on */
     for (size_t i = 0; !rc && i < n; i++) {
         for (size_t j = 0; !rc && j <= i; j++) {
             dyad *a = &at[i * n + j];
@@ -930,7 +935,7 @@ int ttol_tile(ttol *x, size_t t) {
                 if (x->rt) {
                     if ((rc = part_read(&rv, &x->f64, x->rt, m * ts + (i * n + j) * P + (size_t)p, x->rt_big))) break;
                     if (rv.kind != VALUE_FINITE) dead[i] = 1;
-                    else rc = dyad_add(a, a, &rv.v, TW, 1);
+                    else if (!(rc = dyad_add(a, a, &rv.v, TW, 1))) rc = dyad_add(&ar[i * n + j], &ar[i * n + j], &rv.v, TW, 1);
                     if (!rc && j == i && rv.kind == VALUE_FINITE) rc = dyad_add(&dr[i], &dr[i], &rv.v, TW, 1);
                 }
             }
@@ -944,6 +949,7 @@ int ttol_tile(ttol *x, size_t t) {
         if (!rc && !x->unit && !dl[i].m.n) dead[i] = 1;
         /* |t_ii| from below with its radius: dl - rho_d */
         if (!rc && !x->unit) rc = sub_dir(&dlo[i], &dl[i], &dr[i], TW, 0);
+        if (!rc && !x->unit && dyad_sign(&dlo[i]) <= 0) dead[i] = 1;
         /* a complex divisor below the textbook formula's cutoff (or not bounded away from 0) gives no bound (Lemma
            Rq), judged from below */
         if (!rc && P == 2 && !x->unit && !dead[i]) {
@@ -1013,8 +1019,9 @@ int ttol_tile(ttol *x, size_t t) {
     /* a dead row kills every later row it reaches: here, every later row */
     for (size_t i = 1; i < n; i++)
         if (dead[i - 1]) dead[i] = 1;
-    /* F(e) = Z (r0 + G (|x| + e)), with G_ij = gamma_i |t_ij| (+ the radius once more, the matrix's own deviation) and
-       G_ii = kq |t_ii| / (1 - kq); Z applied by substitution with <T> */
+    /* F(e) = Z (r0 + G (|x| + e)), with G_ij = gamma_i (|t_ij| + rho_ij) + rho_ij (the radius in the mass and once on
+       its own, the matrix's own deviation) and G_ii = kq (|t_ii| + rho_ii) / (1 - kq) + rho_ii; Z applied by
+       substitution with <T> */
     int ok = 0;
     for (int round = 0; !rc && round < 80 && !ok; round++) {
         /* candidate: e (1 + 2**-8) + 2**(emin - p) after the first rounds */
@@ -1027,12 +1034,15 @@ int ttol_tile(ttol *x, size_t t) {
         int le = 1;
         for (size_t i = 0; !rc && i < n; i++) {
             if (dead[i]) continue;
-            /* v = r0_i + gamma_i sum_{j<i} |t_ij| (|x_j| + e_j) + kq |t_ii| (|x_i| + e_i) / (1 - kq) */
+            /* v = r0_i + sum_{j<i} (gamma_i (|t_ij| + rho_ij) + rho_ij) (|x_j| + e_j)
+                   + (kq (|t_ii| + rho_ii) / (1 - kq) + rho_ii) (|x_i| + e_i) */
             if ((rc = dyad_copy(&v, &r0[i]))) break;
             for (size_t j = 0; !rc && j < i; j++) {
                 if (!at[i * n + j].m.n) continue;
-                if ((rc = dyad_times(&t1, &e[j], two, TW)) || (rc = dyad_add(&t1, &ax[j], &t1, TW, 1)) || (rc = dyad_mul(&t1, &t1, &at[i * n + j], TW, 1)))
+                if ((rc = dyad_times(&xe, &e[j], two, TW)) || (rc = dyad_add(&xe, &ax[j], &xe, TW, 1)) || (rc = dyad_mul(&t1, &xe, &at[i * n + j], TW, 1)))
                     break;
+                /* the entry's own deviation: rho_ij |x'_j| */
+                if (ar[i * n + j].m.n && ((rc = dyad_mul(&t2, &xe, &ar[i * n + j], TW, 1)) || (rc = dyad_add(&v, &v, &t2, TW, 1)))) break;
                 /* gamma_i, or gamma_i + 1 for an entry a flush may read as zero (its whole term moves) */
                 int flushed = x->flush && at[i * n + j].e + big_bits(&at[i * n + j].m) <= x->c.emin;
                 if (flushed) rc = dyad_add(&t2, &gr[i], &one, TW, 1);
@@ -1042,6 +1052,10 @@ int ttol_tile(ttol *x, size_t t) {
             if (!rc && !x->unit && !(rc = dyad_times(&t1, &e[i], two, TW)) && !(rc = dyad_add(&t1, &ax[i], &t1, TW, 1)) &&
                 !(rc = dyad_mul(&t1, &t1, &at[i * n + i], TW, 1)) && !(rc = dyad_mul(&t1, &t1, &x->kq, TW, 1)) && !(rc = dyad_mul(&t1, &t1, &x->rcp, TW, 1)) &&
                 !(rc = dyad_times(&t1, &t1, two, TW)))
+                rc = dyad_add(&v, &v, &t1, TW, 1);
+            /* the diagonal's own deviation: rho_ii |y| */
+            if (!rc && !x->unit && dr[i].m.n && !(rc = dyad_times(&t1, &e[i], two, TW)) && !(rc = dyad_add(&t1, &ax[i], &t1, TW, 1)) &&
+                !(rc = dyad_mul(&t1, &t1, &dr[i], TW, 1)))
                 rc = dyad_add(&v, &v, &t1, TW, 1);
             if (!rc && P == 2 && !x->unit) {
                 /* below the normal range: the complex quotient's absolute part (Lemma Rq), |s'| <= 2 (|b_i| +
@@ -1149,7 +1163,11 @@ int ttol_tile(ttol *x, size_t t) {
         dyad_free(&gr[i]);
         dyad_free(&dl[i]);
     }
-    for (size_t i = 0; at && i < n * n; i++) dyad_free(&at[i]);
+    for (size_t i = 0; at && ar && i < n * n; i++) {
+        dyad_free(&at[i]);
+        dyad_free(&ar[i]);
+    }
+    free(ar);
     free(ax);
     free(r0);
     free(e);
@@ -1173,6 +1191,7 @@ int ttol_tile(ttol *x, size_t t) {
     dyad_free(&one);
     dyad_free(&grow);
     dyad_free(&v);
+    dyad_free(&xe);
     dyad_free(&tv.v);
     dyad_free(&rv.v);
     return rc;

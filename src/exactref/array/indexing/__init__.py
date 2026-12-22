@@ -1,5 +1,5 @@
 """Indexing operations (category ``array.indexing``)."""
 
-from . import scatter
+from . import gather, scatter
 
-__all__ = ["scatter"]
+__all__ = ["gather", "scatter"]

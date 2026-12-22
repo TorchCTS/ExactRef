@@ -449,12 +449,11 @@ def take_elements(array: Array, positions: Sequence[int], shape, conjugate: bool
     return Array(dtype, shape, data)
 
 
-def interleave_elements(arrays: list, shape) -> Array:
-    """Arrays of one dtype and size with their elements in turn (element ``i`` of each), as a
-    little-endian array of ``shape``, their bytes copied."""
-    dtype, size, count = arrays[0].dtype, arrays[0].size, len(arrays)
-    if all(a.byteorder == "little" for a in arrays):
-        joined = Array(dtype, (count * size,), b"".join(a.buffer for a in arrays))
-        return take_elements(joined, [j * size + i for i in range(size) for j in range(count)], shape)
-    encodings = [a.encodings() for a in arrays]
-    return Array.from_encodings(dtype, shape, [e[i] for i in range(size) for e in encodings])
+def joined_elements(arrays: list, positions: Sequence[int], shape) -> Array:
+    """Arrays of one dtype laid end to end (each one's elements in row-major order, the arrays
+    in turn), and of those the elements at ``positions``, as a little-endian array of ``shape``."""
+    dtype = arrays[0].dtype
+    if len(arrays) == 1:
+        return take_elements(arrays[0], positions, shape)
+    laid = b"".join(bytes(take_elements(a, range(a.size), (a.size,)).buffer) for a in arrays)  # each little-endian
+    return take_elements(Array(dtype, (sum(a.size for a in arrays),), laid), positions, shape)

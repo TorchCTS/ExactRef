@@ -28,9 +28,12 @@ For one output element, with k the contraction length (all batches with
 
 **Unused inputs.** With beta = 0 the C term is absent: c is not read, so a
 NaN or inf in C, or an uncertain C's radius, plays no part. With alpha = 0
-the product term is absent likewise. This is PyTorch's and BLAS's
-definition; the expression then has no such term, so no mathematics is
-contradicted.
+the product term is absent likewise. This is BLAS's definition, and
+PyTorch's for beta; the expression then has no such term, so no mathematics
+is contradicted. PyTorch's CPU float16 and bfloat16 addmm, addmv, baddbmm,
+and addbmm, and its addr in every format, still multiply A and B at
+alpha = 0 (PyTorch 2.14.1 on macOS, a NaN in A), so a NaN or an infinity
+there gives NaN, which these bounds do not cover.
 
 ## The exact and the reference output
 

@@ -110,7 +110,12 @@ def product(op: str, A: Operand, B: Operand, out, rounding: Rounding, overflow, 
 
     def normal(compute, flush, workers=None):
         if out.kind == "int":
-            return {name: C}
+            if A._normal is None and B._normal is None:
+                return {name: C}
+            # integer arithmetic is exact: the exact result at the operands' normal values, the overflow rule applied once
+            x, y = A.normal(compute, flush, workers), B.normal(compute, flush, workers)
+            found, _ = kernel_reference(sizes, x, y, out, options, elementwise, epilogue=divisor, coefficients=coefficients, workers=workers, shape=shape)
+            return {name: found}
         fmt = compute_format(compute, compute_base)
         x, y = A.normal(compute, flush, workers), B.normal(compute, flush, workers)
         # the terms as the normal values hold them (integers promoted beside a float scalar are read converted)
@@ -450,6 +455,65 @@ def reshaped(inner: Result, shape: tuple, backward) -> Result:
     return inner._view(None, shape, backward)
 
 
+def renamed(inner: Result, op: str, backward=None, name: str | None = None) -> Result:
+    """``inner`` (one output) as the result of the proxy ``op`` that calls it: its ``rounded``, ``exact``, bounds and
+    normal answer, the output named ``name`` (default ``inner``'s), and ``backward``."""
+    (own,) = inner._rounded
+    key = own if name is None else name
+
+    def tolerance(compute, ulps, flush, standard, workers=None):
+        return {key: inner._bounds_dict(compute, ulps, flush, standard, workers)[own]}
+
+    def normal(compute, flush, workers=None):
+        return {key: inner._normal_dict(compute, flush, workers)[own]}
+
+    return Result(op, inner.guarantee, {key: inner._rounded[own]}, {key: inner._exact_entry(own)}, tolerance, backward,
+                  None if inner._normal is None else normal)
+
+
+def chained(op: str, name: str, rounded: Array, exact, chain, backward=None, hold: bool = True, guarantee: str = "correctly_rounded") -> Result:
+    """A result with its own reference (``rounded``, ``exact``) whose bounds and normal answer are those of a chain of
+    this library's operations, ``chain()``, built when first asked for: the chain's range measured from the reference
+    and widened to hold it (``proofs/foundations.md``, A chain's range holds the reference); without ``hold``, a named
+    method's chain, measured from the reference and not widened. ``guarantee`` is the reference's."""
+    from .any_of import _widest
+
+    steps = []
+
+    def built() -> Result:
+        if not steps:
+            steps.append(chain())
+        return steps[0]
+
+    def tolerance(compute, ulps, flush, standard, workers=None) -> dict[str, Bounds]:
+        return {name: _widest(rounded, [built()._bounds_of(compute, ulps, flush, standard, workers)], workers, hold=hold)}
+
+    def normal(compute, flush, workers=None) -> dict[str, Array]:
+        return {name: built().normal(compute, flush_to_zero=flush, workers=workers)}
+
+    return Result(op, guarantee, {name: rounded}, {name: exact}, tolerance, backward, normal)
+
+
+def patched(rounded: Array, exact: ExactArray, fixes: dict, rounding, overflow: str) -> tuple[Array, ExactArray]:
+    """A real reference with the exact values ``fixes`` ({row-major position: ``FloatValue``}) in place of its own at
+    those positions, each rounded once by ``rounding`` and ``overflow``."""
+    if not fixes:
+        return rounded, exact
+    from ..exact import exact_entry
+
+    out, shape = rounded.dtype, rounded.shape
+    size = out.itemsize
+    data = bytearray(take_elements(rounded, range(rounded.size), shape).buffer)  # little-endian
+    flags, midpoints = (bytearray(part) for part in exact._storage())
+    width = len(midpoints) // max(len(flags), 1)
+    for p, value in fixes.items():
+        data[p * size : (p + 1) * size] = out.encode(value, rounding=rounding, overflow=overflow).to_bytes(size, "little")
+        flag, midpoint = exact_entry(value)
+        flags[p] = flag
+        midpoints[p * width : (p + 1) * width] = midpoint
+    return Array(out, shape, bytes(data)), ExactArray._from_storage(shape, 1, bytes(flags), bytes(midpoints))
+
+
 def gradient(op: str, G: Operand, column, target, shape: tuple, compute_base, dtype, rounding, overflow, workers: int | None = None,
               exact_terms: bool = False, coefficients: bool = False) -> Result:
     """For each element of ``target``, the sum over its broadcast copies of ``grad`` times
@@ -468,21 +532,32 @@ def gradient(op: str, G: Operand, column, target, shape: tuple, compute_base, dt
     return reshaped(inner, target.shape, None)
 
 
-def assembled(op: str, name: str, results: list, placed: list, shape: tuple, out, guarantee: str, backward=None, bounds_of=None) -> Result:
+def assembled(op: str, name: str, results: list, placed: list | None, shape: tuple, out, guarantee: str, backward=None, bounds_of=None,
+              back=None) -> Result:
     """One result of ``shape`` from product calls: ``placed`` holds, call after call, the row-major
-    position of each of their outputs. ``bounds_of`` gives the calls' bounds where they are not
-    each call's own. With no outputs there are no calls, and the result is empty."""
-    total = (len(placed),)
-    back = [0] * len(placed)
-    for at, target in enumerate(placed):
-        back[target] = at
+    position of each of their outputs; or ``back`` (``placed`` None) holds, for each row-major
+    position of ``shape``, the place among the calls' outputs laid end to end of the output it takes,
+    where an output may be taken by no position. ``bounds_of`` gives the calls' bounds where they are
+    not each call's own. With no outputs there are no calls, and the result is empty."""
+    if back is None:
+        total = (len(placed),)
+        back = [0] * len(placed)
+        for at, target in enumerate(placed):
+            back[target] = at
+    else:
+        total = (sum(r._single().size for r in results),)
 
     def flat(arrays: list, dtype) -> Array:
         return Array(dtype, total, b"".join(bytes(take_elements(x, range(x.size), (x.size,)).buffer) for x in arrays))  # little-endian
 
     rounded = take_elements(flat([r._single() for r in results], out), back, shape)
-    storages = [r.exact._storage() for r in results]
-    exact = ExactArray._from_storage(total, out.components, b"".join(s[0] for s in storages), b"".join(s[1] for s in storages)).take(back, shape)
+
+    def entries() -> ExactArray:
+        storages = [r.exact._storage() for r in results]
+        return ExactArray._from_storage(total, out.components, b"".join(s[0] for s in storages), b"".join(s[1] for s in storages)).take(back, shape)
+
+    # with back, the entries are joined when first asked for (a chain's step reads only the values and the bounds)
+    exact = entries() if placed is not None else entries
 
     def tolerance(compute, ulps, flush, standard, workers=None) -> dict[str, Bounds]:
         if not results:

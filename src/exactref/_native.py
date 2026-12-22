@@ -318,11 +318,30 @@ matrix_exp_tolerance_result = _c.matrix_exp_tolerance_result
 # Discrete Fourier transforms (csrc/fft.c): the reference and the tolerance of a range of blocks (one batch index's
 # transform over the transformed axes), each call on its own tables, so calls on different blocks run on the caller's
 # threads (`run`).
+# The exact-value operations' kernels over a range of elements, their function codes and the gradients' mask kinds
+# (csrc/image.c, ops/_image.py; IM by name without the prefix: IM["FLOOR"], IM["MASK_HALF"])
+IM = {name[3:]: getattr(_c, name) for name in dir(_c) if name.startswith("IM_")}
+image_reference = _c.image_reference
+image_bounds = _c.image_bounds
+image_grad_reference = _c.image_grad_reference
+image_grad_bounds = _c.image_grad_bounds
+image_quotient_grad_sum = _c.image_quotient_grad_sum
+image_reduce_reference = _c.image_reduce_reference
+image_reduce_bounds = _c.image_reduce_bounds
+image_receivers = _c.image_receivers
+image_round_decimals = _c.image_round_decimals  # round with decimals (proofs/rounding_integer.md)
+image_receiver_pairs = _c.image_receiver_pairs
+image_pair_groups = _c.image_pair_groups
+image_windows = _c.image_windows
+
 # divide's kernels over a range of elements (csrc/quotient.c, proofs/divide.md)
 quotient_reference = _c.quotient_reference
 quotient_bounds = _c.quotient_bounds
 quotient_normal = _c.quotient_normal
 quotient_backward_reference = _c.quotient_backward_reference
+hypot_backward_reference = _c.hypot_backward_reference
+xlogy_backward_reference = _c.xlogy_backward_reference
+logaddexp_backward_reference = _c.logaddexp_backward_reference
 complex_function_reference = _c.complex_function_reference
 complex_function_bounds = _c.complex_function_bounds
 complex_function_normal = _c.complex_function_normal
@@ -334,6 +353,9 @@ function_gradient_bounds = _c.function_gradient_bounds
 erf_polynomial_bounds = _c.erf_polynomial_bounds
 erfcx_squared_bounds = _c.erfcx_squared_bounds
 function_gradient_normal = _c.function_gradient_normal
+# the functions' codes as the C numbers them (csrc/exactref.h): FN_* for function_reference and its kin, L_* for the
+# complex models' library functions, whose ulps cross in that order
+globals().update({name: getattr(_c, name) for name in dir(_c) if name.startswith(("FN_", "L_"))})
 # the regularized incomplete gamma functions (csrc/elementary.c, csrc/igamma.c)
 binary_reference = _c.binary_reference
 complex_pow_reference = _c.complex_pow_reference
@@ -354,12 +376,26 @@ binary_bounds = _c.binary_bounds
 binary_normal = _c.binary_normal
 binary_gradient_bounds = _c.binary_gradient_bounds
 binary_gradient_normal = _c.binary_gradient_normal
+xlogy_bounds = _c.xlogy_bounds
+xlogy_normal = _c.xlogy_normal
 # softmax, log_softmax and logsumexp over a range of rows (csrc/softmax.c)
 softmax_reference = _c.softmax_reference
 softmax_backward_bounds = _c.softmax_backward_bounds
 softmax_backward_normal = _c.softmax_backward_normal
 softmax_bounds = _c.softmax_bounds
 softmax_normal = _c.softmax_normal
+# The losses' references (csrc/losses.c): quotients of two exact sums, cross_entropy's directed sums, and its scalar step
+loss_quotient = _c.loss_quotient
+loss_weight_sum = _c.loss_weight_sum
+ce_partial = _c.ce_partial
+ce_finish = _c.ce_finish
+ce_rows_reference = _c.ce_rows_reference
+ce_grad_reference = _c.ce_grad_reference
+loss_scaled_reference = _c.loss_scaled_reference
+loss_scaled_normal = _c.loss_scaled_normal
+bag_mean_reference = _c.bag_mean_reference
+loss_scaled_bounds = _c.loss_scaled_bounds
+CE_INDEX, CE_PROBS = 0, 1  # cross_entropy's targets (csrc/exactref.h)
 # rms_norm, layer_norm and batch_norm (csrc/normalize.c)
 norm_reference = _c.norm_reference
 norm_gradient_reference = _c.norm_gradient_reference

@@ -1,8 +1,10 @@
 # convert_float_format: proof
 
 `exactref.convert_float_format(x, dtype)` is x in another floating-point
-format (a complex x in another complex format, part by part). It is
-`multiply(x, 1, dtype=dtype)` under its own name: a proxy.
+format (a complex x in another complex format, part by part). A real x is
+`multiply(x, 1, dtype=dtype)` under its own name, a proxy, and a complex x
+is that product of each part: a complex product by 1 + 0i would make the
+other part of an infinite one NaN (inf * 0), where the conversion keeps it.
 
 The product x * 1 is x exactly, a value of a binary format, so the
 reference output is x rounded once to the target format O in the rounding

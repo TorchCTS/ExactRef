@@ -69,9 +69,11 @@ two values (Lemma X's and Lemma Y's enclosures, `activation.c`; past 2**21
 the valid ends 0 and 2**-(2**21); for t >= 2**21, L(t) + d above and L(t) -
 d (1 + d) below with d = c 2**(1 - p_C), as log1p(E (1 + d')) lies within
 log(1 + d') of log1p(E) for E~ = E (1 + d'), |d'| <= d). L~ is that range
-widened for c units of C's last place at each end's own binade (log1p's
-error, no exponent limit; `foundations.md`, A library value over a positive
-range) and narrowed to the values of C's precision in it; y is L~ / beta at
+widened for c units of C's last place at each end's own binade, the lower
+end to P (1 - c 2**(1 - p_C)) instead where that is lower and the range
+reaches the power of two P above it (log1p's error, no exponent limit;
+`foundations.md`, A library value over a positive range, with its
+power-of-two case) and narrowed to the values of C's precision in it; y is L~ / beta at
 the ends; then Lemma 1 for the rounding in C and Lemma 3 for the rounding to
 O.
 
@@ -123,9 +125,28 @@ reference. It never cancels: with r = 2**-p_C,
 
 and E~ / (E~ + 1) is within u of sigmoid(t) relatively (its derivative in
 log E is 1 / (E + 1) <= 1). So the quotient lies in g sigmoid(t) times [1 -
-f, 1 + f] with 1 + f = (1 + u)(1 + r) / (1 - r) (and the reciprocal below),
-sigmoid's range over the box from its ends; then Lemma 1 for the quotient's
-rounding in C and Lemma 3. The normal answer is E rounded with a 20-bit
+f, 1 + f] with 1 + f = (1 + u)(1 + r) / (1 - r): above, the factor is at most
+1 + f; below, it is at least (1 - u)(1 - r) / (1 + r) = (1 - u**2) / (1 + f),
+and 1 - f is no larger, as 2 - a <= (1 - u**2) / a for a = 1 + f is
+(a - 1)**2 >= u**2, which holds as a - 1 >= u. That factor is the bound where
+g's box holds 0 or |t| reaches 2**20. Elsewhere the bounds are
+tighter, from the same expression:
+
+- E~ ranges over exp's range at t's ends widened by the c ulps at each end's
+  own binade and narrowed to C's values (`foundations.md`, A library value
+  over a positive range): every E~ the model allows lies there.
+- At a value x and a value g, each of E~'s values there (at most 64; more
+  takes the box rule) gives fl(g E~) and fl(E~ + 1), each to nearest with
+  both neighbours at a tie (Lemma 1), and the quotients at their four
+  corners, each rounded outward, are joined: the model's values themselves.
+- Over a box, E~ / (E~ + 1) rises with E~, so it lies between its values at
+  E~'s ends, and |d1| <= uG, |d2| <= uS with uG half a unit of the binade of
+  the largest |g| E~ over the least, and uS that of E~ + 1: a rounding moves
+  a value by at most half a unit of its own binade, which is at most the
+  largest's. The quotient divided by g then lies in [s_lo (1 - uG) / (1 + uS),
+  s_hi (1 + uG) / (1 - uS)], and g's box times that range holds it.
+
+Then Lemma 1 for the quotient's rounding in C and Lemma 3. The normal answer is E rounded with a 20-bit
 exponent field, fl(g E) and fl(E + 1) rounded there, then the quotient in C
 (g where E passes even that field: the quotient rounds to g there).
 

@@ -11,11 +11,10 @@ from .. import _native
 from .._array import Array
 from .._fenv import ieee
 from ..boundaries import NO_INTEGER_GRADIENT, Boundary, OpSpec, register
-from ..convert import asarray
 from ..exact import ExactArray
 from ..formats import Format, Rounding, _float_codes, float32, float64, get_format, uint8
 from ..result import Bounds, Result, check_ulps
-from ._operands import Operand, grad_operand, operand
+from ._operands import Operand, bools_as_integers, grad_operand, operand
 from ._paths import BinaryAlgorithm
 from ._product_core import combined
 from ._rounding import MAX_PRECISION, bound_precision, compute_format, encode_options, tolerance_ulps
@@ -49,7 +48,7 @@ def _counted(x):
     if isinstance(x, _SCALARS):
         return x
     X = operand(x)
-    return Operand(asarray(X.array, uint8)) if X.array.dtype.kind == "bool" else X
+    return bools_as_integers(X)
 
 
 def _pair(op: str, a, x) -> tuple:

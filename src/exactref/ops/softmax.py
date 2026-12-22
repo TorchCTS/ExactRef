@@ -29,9 +29,9 @@ from ..exact import ExactArray, exact_entry
 from ..formats import Format, Rounding, _float_codes, _part_format, float32, float64, get_format, uint8
 from ..result import Bounds, Result, check_standard, check_ulps
 from ..values import FloatValue
-from ._operands import Operand, grad_operand, holds, operand
+from ._operands import Operand, bools_as_integers, grad_operand, holds, operand
 from .conversion import convert_float_format
-from ._product_core import combined
+from ._product_core import combined, renamed
 from ._rounding import MAX_PRECISION, bound_precision, compute_format, encode_options, output_format, tolerance_ulps
 from ._shapes import unravel
 from .any_of import _widest
@@ -296,7 +296,7 @@ def _real_input(op: str, x, integers: bool) -> tuple:
     if fmt.kind not in ("int", "bool") or not integers:
         raise TypeError(f"{op} takes floating-point inputs, not {fmt.name}")
     if fmt.kind == "bool":
-        X = Operand(asarray(X.array, uint8))
+        X = bools_as_integers(X)
     return X, float32, float32
 
 
@@ -771,6 +771,73 @@ def _log_softmax_backward(x, grad, axis=-1, *, dtype: Format | str | None = None
 
 
 log_softmax.backward = _log_softmax_backward
+
+register(
+    OpSpec(
+        "softmin",
+        boundaries={"softmax": Uses("softmax", "softmax of the exact negation of x")},
+        guarantee="correctly_rounded",
+        limitations=("integer and bool inputs raise, as in PyTorch",),
+    )
+)
+register(
+    OpSpec(
+        "softmin.backward",
+        boundaries={"grad_x": Uses("softmax", "softmax's gradient at -x with the gradient -grad")},
+        guarantee="correctly_rounded",
+        limitations=(NO_INTEGER_GRADIENT,),
+    )
+)
+
+
+def _negated_input(op: str, x) -> Operand:
+    """``-x`` for softmin: each element's sign bit changed, exactly; an earlier result's range mirrored."""
+    from .divide import _negated
+
+    X = operand(x)
+    if X.array.dtype.kind != "float":
+        raise TypeError(f"{op} takes floating-point inputs, not {X.array.dtype.name}")
+    return _negated(X)
+
+
+@ieee
+def softmin(x, axis=-1, *, dtype: Format | str | None = None, rounding: Rounding = Rounding.NEAREST_EVEN, overflow: str | None = None,
+            workers: int | None = None) -> Result:
+    """``exp(-x_j) / sum(exp(-x))`` along ``axis``: ``softmax`` of the exact negation of ``x`` (a proxy), as PyTorch
+    composes it.
+
+    The negation changes each element's sign bit and rounds nothing, so the reference, the tolerance of the row
+    program, its named methods, the normal answer, and the rules for an earlier result are ``softmax``'s at ``-x``:
+    each output element is the exact value rounded once to ``dtype`` in the rounding direction asked for. An element
+    of +inf gives +0; a row with a NaN or a -inf element, or whose every element is +inf, is NaN. Integer and bool
+    inputs raise. Proof: ``proofs/softmin.md``.
+    """
+    source = operand(x)
+    negated = _negated_input("softmin", x)
+
+    def backward(grad, **options):
+        return _softmin_backward(source, grad, axis, **options)
+
+    return renamed(_normalized("softmax", negated, axis, dtype, rounding, overflow, workers, None), "softmin", backward, name="softmin")
+
+
+@ieee
+def _softmin_backward(x, grad, axis=-1, *, dtype: Format | str | None = None, rounding: Rounding = Rounding.NEAREST_EVEN,
+                      overflow: str | None = None, workers: int | None = None) -> Result:
+    """Gradient of ``softmin(x, axis)`` for the output gradient ``grad``.
+
+    ``grad_x = P_j ((-grad_j) - sum(P (-grad)))`` with ``P`` the row's softmin: ``softmax``'s gradient at ``-x`` with
+    the gradient ``-grad`` (negating is exact), one call, whose reference, tolerance, and normal answer it is. That is
+    the model of PyTorch's composition, softmax's gradient and then a negation, up to the sign of a zero, and either
+    zero is accepted. ``grad`` must have ``x``'s shape. ``x`` and ``grad`` may also be earlier results.
+    """
+    from .divide import _negated
+
+    found = _softmax_gradient(_negated_input("softmin", x), _negated(operand(grad)), axis, dtype, rounding, overflow, workers)
+    return combined("softmin.backward", {"grad_x": found["grad_x"]})
+
+
+softmin.backward = _softmin_backward
 
 _UNSET = object()  # a query's axis left to the operation's default
 

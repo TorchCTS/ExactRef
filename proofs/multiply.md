@@ -42,8 +42,9 @@ product's. An integer scalar is not wrapped to the array's format first
 either, so with overflow "saturate" or "error" an exact product outside the
 output format saturates or raises. An earlier result of shape () there is an
 operand in its own format, with its bounds (`foundations.md`, Results as
-inputs), but for an integer one beside floating-point or complex operands:
-integer arithmetic is exact, so it is taken by its value. A real one beside
+inputs); an integer one beside floating-point or complex operands is read as
+converted to their format, its range carried, as an integer array is
+(`foundations.md`, Integers read in a floating-point format). A real one beside
 complex operands is converted to a complex format whose parts hold it, as
 PyTorch converts it: exactly, with an imaginary part +0 and its bounds on
 the real part; the backward gives it no gradient. Where every operand has

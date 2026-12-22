@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import functools
 import math
+from array import array as _pyarray
 from collections.abc import Mapping, Sequence
 from fractions import Fraction
 from typing import Callable, TypeVar
 
 from . import _native
 from ._fenv import ieee
-from ._array import Array, _normalize_shape, as_parts_layout, interleave_elements, row_major_strides, take_elements
+from ._array import Array, _normalize_shape, as_parts_layout, joined_elements, row_major_strides, take_elements
 from .boundaries import Boundary, leaf_boundaries
 from .convert import asarray
 from .exact import ExactArray
@@ -119,9 +120,11 @@ class Bounds:
                       as_parts_layout(self.high, component, shape), Array(uint8, shape, flags))
 
     @staticmethod
-    def interleaved(found: list, shape: tuple) -> Bounds:
-        """Several equal-length bounds with their elements in turn, in ``shape``."""
-        return Bounds(*(interleave_elements([b._arrays()[n] for b in found], shape) for n in range(4)))
+    def joined(found: list, positions: Sequence[int], shape: tuple) -> Bounds:
+        """The bounds of a join: ``found``'s bounds laid end to end (each one's elements in
+        row-major order, in turn), and of those the elements at ``positions``, in ``shape``
+        (``proofs/views.md``, Joins and exact constants)."""
+        return Bounds(*(joined_elements([b._arrays()[n] for b in found], positions, shape) for n in range(4)))
 
     def marks(self, values: Array, workers: int | None = None) -> bytes | None:
         """Per part (real and imaginary parts in turn for complex arrays), a byte of the non-finite
@@ -130,8 +133,8 @@ class Bounds:
         where the tolerance is inf (nothing bounds the stored value); None when there are none.
         Computed on up to ``workers`` threads."""
         dtype = self.low.dtype
-        if dtype.kind == "int":
-            # integers are finite: only a conversion past a format's range (integers_read_as) flags an infinity
+        if dtype.kind in ("int", "bool"):
+            # integers and bools are finite: only a conversion past a format's range (integers_read_as) flags an infinity
             flags = bytes(self.flags.buffer)
             return flags if flags.count(0) != len(flags) else None
         component = _part_format(dtype)
@@ -149,8 +152,8 @@ class Bounds:
                       as_parts_layout(self.high, out, shape), Array(uint8, shape, _native.pair_flags(flags[0::2], flags[1::2])))
 
     def may_be(self, kind: str) -> Array:
-        """Where a correct implementation may output ``kind``; a last axis of 2 (real part,
-        imaginary part) for complex outputs."""
+        """Where the bounds allow ``kind``, which holds wherever a correct implementation may
+        output it; a last axis of 2 (real part, imaginary part) for complex outputs."""
         flag = check_kind(kind)
         flags = bytes(self.flags.buffer)  # one flag byte per element
         real = flags.translate(_flag_table(flag, 0))
@@ -161,8 +164,10 @@ class Bounds:
         return Array(bool_, self.low.shape + (2,), bytes(found))
 
     def covers(self, output) -> Array:
-        """Where a correct implementation can produce ``output``'s value: a finite value within
-        the range, or a non-finite value its flag allows; a last axis of 2 for complex outputs."""
+        """Where ``output``'s value lies within these bounds: a finite value within the range, or
+        a non-finite value its flag allows; a last axis of 2 for complex outputs. Every value a
+        correct implementation can produce is covered; the bounds are conservative, so a covered
+        value need not be one any implementation produces."""
         array = checked_output(output, self.low.dtype, self.low.shape)
         dtype = array.dtype
         component = _part_format(dtype)
@@ -200,24 +205,63 @@ BoundsCallback = Callable[[Format | str | None, int | Fraction | None, bool, str
 NormalCallback = Callable[[Format | str | None, bool, int | None], _T]
 
 
+_WIDEST_TILE = 1 << 16  # elements per call into the C, each on a worker
+
+
+def _widest(center: Array, found: list[Bounds], workers: int | None = None, hold: bool = False, meet: bool = False) -> Bounds:
+    """``any_of``'s bounds around ``center`` (the center's ``rounded``) from the center's and
+    the alternatives' bounds, computed on up to ``workers`` threads. With ``hold`` the range
+    also holds the center and its flags: an operation's own reference is always one of its outputs,
+    though a formula on the forward's stored result may not reach it. With ``meet``, bounds
+    that each hold every output are met instead: the range common to them, and the flags each
+    has (a bound with an infinite tolerance constrains nothing)."""
+    dtype = center.dtype
+    component = _part_format(dtype)
+    parts = dtype.components
+
+    arrays = [(*_data(b.tolerance), *_data(b.low), *_data(b.high), bytes(b.flags.buffer)) for b in found]
+    centers = _data(center)
+    calls = [functools.partial(_native.widest, component._layout, *centers, float64._layout, arrays, parts, i0 * parts, i1 * parts, hold, meet)
+             for i0, i1 in _native.tiles(center.size, _WIDEST_TILE)]
+    tolerance, low, high, flags = _native.joined(_native.run(calls, workers), 4) if calls else (b"", b"", b"", b"")
+    shape = center.shape
+    return Bounds(Array(complex128 if dtype.kind == "complex" else float64, shape, tolerance), Array(dtype, shape, low), Array(dtype, shape, high),
+                  Array(uint8, shape, flags))
+
+
 def exact_bounds(values: Array) -> Bounds:
-    """The bounds of exact values (integer outputs, or arrays passed as inputs): tolerance 0,
-    the range the values themselves, no flags."""
+    """One possible value per part. Finite parts have zero tolerance. A non-finite
+    part has its own flag, no finite range and NaN tolerance."""
+    return _point_bounds(values, None)
+
+
+def _point_bounds(values: Array, workers: int | None) -> Bounds:
+    """Exact bounds with the calling operation's worker limit."""
     shape = values.shape
+    if values.dtype.kind in ("float", "complex"):
+        # Scan one row of parts. Keep the original arrays for the common all-finite case.
+        n = values.size * values.dtype.components
+        if _native.operand_scan(*_data(values), _part_format(values.dtype)._layout, 0, 1, n, n, 1, 1, n, 1, False)[3]:
+            return _widest(values, [], workers, hold=True)
     return Bounds(Array.zeros(complex128 if values.dtype.kind == "complex" else float64, shape), values, values, Array.zeros(uint8, shape))
 
 
 def integer_bounds(values: Array, overflow: str, intervals) -> Bounds:
-    """The bounds of an integer output ``values`` (the reference) whose exact values lie in
-    ``intervals``: per element in row-major order ``(lo, hi)``, integers. Each exact value
+    """The bounds of an integer or bool output ``values`` (the reference) whose exact values lie
+    in ``intervals``: per element in row-major order ``(lo, hi)``, integers. Each exact value
     becomes an output as ``encode`` makes it with ``overflow``: saturated, wrapped (a range
     crossing a wrap boundary covers every value), or raising, so only the values inside the
-    format are outputs."""
+    format are outputs. A bool output is an unsigned byte limited to 0 and 1 (``low`` and
+    ``high`` bool arrays, the tolerance ``high - low``; ``proofs/foundations.md``, Bool results)."""
     fmt = values.dtype
-    code = _INT_OVERFLOW_CODES[overflow]
+    itemsize, signed = fmt._layout
+    boolean = fmt.kind == "bool"
+    code = _INT_OVERFLOW_CODES["saturate" if boolean else overflow]
     tolerance, low, high = [], [], []
     for bits, (lo, hi) in zip(values.encodings(), intervals):
-        tol, lo, hi = _native.int_bounds(fmt.itemsize, fmt.signed, code, float64._layout, lo, hi, bits)
+        if boolean:
+            lo, hi = max(0, min(1, lo)), max(0, min(1, hi))
+        tol, lo, hi = _native.int_bounds(itemsize, signed, code, float64._layout, lo, hi, bits)
         tolerance.append(tol)
         low.append(lo)
         high.append(hi)
@@ -308,9 +352,9 @@ class Result:
     algorithm's ``run()`` uses ``rounded``.
     """
 
-    # Operations build results from results through four internal methods, their interface to this class: _single (the
+    # Operations build results from results through five internal methods, their interface to this class: _single (the
     # one output's rounded), _bounds_of (its bounds for tolerance arguments), _with_bounds (this result with other
-    # bounds) and _view (this result in another shape).
+    # bounds), _view (this result's elements moved by position), and _joined (several results' elements moved into one).
 
     def __init__(
         self,
@@ -418,9 +462,9 @@ class Result:
         ``|Im(output - rounded)|``. A finite reference gets a finite tolerance
         wherever its finite outputs can be bounded; ``inf`` marks elements with
         no finite bound, and ``nan`` elements whose reference is not finite.
-        ``finite_range()`` gives the lowest and highest finite output,
-        ``may_be()`` the infinities and NaN an implementation may produce, and
-        ``covers()`` judges an implementation's output. Results are kept, so
+        ``finite_range()`` gives a range holding every finite output (its ends
+        need not be reached), ``may_be()`` the infinities and NaN the bounds
+        allow, and ``covers()`` judges an implementation's output. Results are kept, so
         repeating a call with the same arguments returns at once. ``workers``
         is the number of threads the bounds are computed on (default: the
         physical cores, as PyTorch picks its own); it changes only the time.
@@ -433,8 +477,9 @@ class Result:
         self, compute: Format | str | None = None, *, ulps: int | Fraction | None = None, flush_to_zero: bool = False,
         standard: str = "normal", workers: int | None = None,
     ) -> tuple[Array, Array] | Outputs:
-        """The lowest and highest finite output of a correct implementation, per element, as
-        ``(low, high)`` arrays of the output's dtype; the arguments are ``tolerance()``'s.
+        """The ends of the finite range the bounds allow, per element, as ``(low, high)`` arrays
+        of the output's dtype; the arguments are ``tolerance()``'s. Every finite output of a
+        correct implementation lies within them; the ends need not be outputs one produces.
 
         They lie within ``tolerance()`` of ``rounded``, and can be closer on one side. Where
         the reference is an infinity only because a finite exact value rounds past the
@@ -448,8 +493,8 @@ class Result:
         self, kind: str, compute: Format | str | None = None, *, ulps: int | Fraction | None = None, flush_to_zero: bool = False,
         standard: str = "normal", workers: int | None = None,
     ) -> Array | Outputs:
-        """Where a correct implementation may output ``kind`` (``"+inf"``, ``"-inf"`` or
-        ``"nan"``), as a bool array; for complex outputs it has a last axis of 2 (real part,
+        """Where the bounds allow ``kind`` (``"+inf"``, ``"-inf"`` or ``"nan"``), which holds
+        wherever a correct implementation may output it, as a bool array; for complex outputs it has a last axis of 2 (real part,
         imaginary part). The other arguments are ``tolerance()``'s. A reference that is
         not finite counts, and a format without infinity gives NaN past its largest value only
         with ``overflow="nan"`` or a directed rounding away from zero (else its largest value).
@@ -464,8 +509,10 @@ class Result:
         self, output, compute: Format | str | None = None, *, ulps: int | Fraction | None = None, flush_to_zero: bool = False,
         standard: str = "normal", workers: int | None = None,
     ) -> Array | Outputs:
-        """Where a correct implementation can produce ``output``, as a bool array: a finite
-        value within ``finite_range()``, or an infinity or NaN that ``may_be()`` allows.
+        """Where ``output`` lies within the bounds, as a bool array: a finite value within
+        ``finite_range()``, or an infinity or NaN that ``may_be()`` allows. A correct
+        implementation's output is always covered; the bounds are conservative, so a covered
+        value need not be one any implementation produces.
 
         ``output`` is an implementation's output (anything ``asarray`` takes) with this
         result's dtype and shape; for complex outputs the array has a last axis of 2 (real
@@ -620,10 +667,14 @@ class Result:
             raise TypeError(f"a result with named outputs ({', '.join(self._rounded)}) is {use} one output at a time, as result[name]")
         return self.rounded
 
-    def _view(self, positions: list | None, shape: tuple, backward: Callable[..., Result] | None) -> Result:
+    def _view(self, positions: Sequence[int] | None, shape: tuple, backward: Callable[..., Result] | None) -> Result:
         """This one-output result with the elements at row-major ``positions`` in ``shape``, or
         with every element in order, reshaped, for None, and ``backward`` as its backward;
-        operations use it to give a result its output's shape."""
+        operations use it to give a result its output's shape, and the views to move it.
+        ``positions`` may drop and repeat elements (``proofs/views.md``): an operation's own
+        judgment of outputs (``covers``) is then not asked, as it needs every element once, and
+        the view's ``covers()`` judges by the moved bounds; a permutation asks it about the
+        output moved back."""
         (name,) = self._rounded
 
         def moved(array):
@@ -642,7 +693,7 @@ class Result:
             return moved_parts(self._exact_of(name))
 
         covers = None
-        if self._covers is not None:
+        if self._covers is not None and _permutes(positions, self._rounded[name].size):
             parent, parent_shape = self._covers, self._rounded[name].shape
             w = 2 if self._rounded[name].dtype.kind == "complex" else 1  # verdict bytes an element
             back = None if positions is None else _native.inverse_positions(positions)
@@ -662,6 +713,33 @@ class Result:
 
         return Result(self.op, self.guarantee, {name: moved(self._rounded[name])}, {name: moved_exact},
                       tolerance, backward, None if self._normal is None else normal, covers=covers)
+
+    @staticmethod
+    def _joined(op: str, sources: list, positions: Sequence[int], shape: tuple) -> Result:
+        """The result of a join (``proofs/views.md``, Joins and exact constants): one-output
+        ``sources`` of one dtype laid end to end (each one's elements in row-major order, in
+        turn), and of those the elements at row-major ``positions``, in ``shape``. An exact
+        constant is a source of its own (an array's exact result). ``rounded``, ``exact``,
+        the bounds and ``normal()`` are the sources', moved; ``covers()`` judges by the
+        joined bounds, and the join's normal answer is defined where every source's is."""
+        names = [next(iter(s._rounded)) for s in sources]
+        arrays = [s._single("joined") for s in sources]
+        if len({a.dtype for a in arrays}) != 1:
+            raise RuntimeError(f"internal error: joined sources of {', '.join(a.dtype.name for a in arrays)}")
+
+        def tolerance(compute, ulps, flush, standard, workers=None):
+            return {"output": Bounds.joined([s._bounds_of(compute, ulps, flush, standard, workers) for s in sources], positions, shape)}
+
+        def normal(compute, flush, workers=None):
+            return {"output": joined_elements([s._normal_dict(compute, flush, workers)[n] for s, n in zip(sources, names)], positions, shape)}
+
+        def exact():
+            return ExactArray.joined([s._exact_of(n) for s, n in zip(sources, names)], positions, shape)
+
+        # the weakest of the sources' guarantees: an exact source weakens none
+        weaker = sorted({s.guarantee for s in sources} - {"exact"}, key=lambda g: g != "correctly_rounded")
+        return Result(op, weaker[-1] if weaker else "exact", {"output": joined_elements(arrays, positions, shape)}, {"output": exact}, tolerance,
+                      _view_backward, None if any(s._normal is None for s in sources) else normal)
 
     @ieee
     def backward(self, grad, **options) -> Result:
@@ -688,7 +766,18 @@ class Result:
         return f"Result({self.op}, guarantee={self.guarantee!r}, rounded={self.rounded!r})"
 
 
+def _permutes(positions: Sequence[int] | None, size: int) -> bool:
+    """Whether row-major ``positions`` (None: every element in order) take each of ``size`` elements exactly once."""
+    if positions is None:
+        return True
+    if len(positions) != size:
+        return False
+    found = positions if isinstance(positions, _pyarray) and positions.typecode == "q" else _pyarray("q", positions)
+    return _native.is_permutation(found.tobytes())
+
+
 def _view_backward(grad, **options):
-    """The backward of a view of a result (``reshape``, ``transpose`` or ``result[name]``), which has none of its own."""
-    raise NotImplementedError("a view of a result (reshape, transpose or result[name]) has no backward; call backward on the "
-                              "original result, with the gradient shaped back")
+    """The backward of a view of a result (``reshape``, ``transpose``, ``result[name]``, or a view
+    such as ``flip`` or ``concat``), which has none of its own."""
+    raise NotImplementedError("a view of a result (a view such as flip or concat, reshape, transpose, or result[name]) has no backward; call "
+                              "backward on the original result, with the gradient moved back")

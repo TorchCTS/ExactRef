@@ -20,12 +20,11 @@ from .._array import Array
 from .._fenv import ieee
 from ..algorithm import ErrorModel
 from ..boundaries import NO_INTEGER_GRADIENT, Boundary, OpSpec, Uses, register
-from ..convert import asarray
 from ..exact import ExactArray
 from ..formats import Format, Rounding, _float_codes, _part_format, float32, float64, get_format, uint8
 from ..result import Bounds, Result, check_ulps
 from ._estimate import EstimateAlgorithm
-from ._operands import Operand, grad_operand, operand
+from ._operands import Operand, bools_as_integers, grad_operand, operand
 from ._paths import ElementwiseAlgorithm
 from ._product_core import combined
 from ._rounding import bound_precision, compute_format, encode_options, output_format, tolerance_ulps
@@ -112,7 +111,7 @@ def _input(op: str, x) -> tuple:
     if fmt.kind == "complex":
         return X, fmt, None
     if fmt.kind == "bool":
-        X = Operand(asarray(X.array, uint8))
+        X = bools_as_integers(X)
     integer = fmt.kind in ("int", "bool")
     return X, (float32 if integer else fmt), (float32 if integer else None)
 

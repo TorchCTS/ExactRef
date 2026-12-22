@@ -500,7 +500,7 @@ with u = 2**-24 and no count roundings.
 
 ## The combination lemma (cuDNN's kernel_NCHW)
 
-cuDNN's `kernel_NCHW` (cudnn-batchnorm-model.md): T = 512 threads, each a
+cuDNN's `kernel_NCHW`: T = 512 threads, each a
 Welford pass over its positions (with rcp.approx), then m = fl(S fl(1 / n)),
 S the depth-9 tree sum of fl(n_t m_t), and M2 the depth-9 tree sum of
 fma(n_t, fl(d_t d_t), M2_t) with d_t = fl(m_t - m). With E_t, W_t, and H_t the
@@ -612,15 +612,23 @@ Integer inputs have no gradient.
   from an infinite mean is an infinity or NaN, 2 / 0 is +inf, and an
   infinity times a zero is NaN.
 
-**The model** is PyTorch's formula, step by step in C:
+**The model** is PyTorch's formula, step by step in C, each step's result
+rounded to the dtype O:
 
-    k   = fl(2 / (n - c)), computed in float64 and rounded to the dtype,
-    t   = fl_C(k g),
-    d_i = fl_C(x_i - m), with m the mean rounded to x's format,
-    out = fl_C(t d_i),
+    k   = fl(2 / (n - c)), computed in float64 and rounded to float32 for a
+          16-bit O, to O otherwise,
+    t   = fl_O(fl_C(k g)),
+    d_i = fl_O(fl_C(x_i - m)), with m the mean rounded to O,
+    out = fl_O(fl_C(t d_i)),
 
 each step an operation of this library on the result of the step before:
-`multiply`, `mean`, `add`, and `multiply`. Where n - c < 0, PyTorch's
+`multiply`, `mean`, `add`, and `multiply`. The scalar's format is the
+kernels': PyTorch's multiply reads a Python scalar operand of a 16-bit tensor
+in its float32 opmath type (`original_scalar_value<opmath_t>` on the CPU),
+and CPU, CUDA, and MPS (PyTorch 2.15.0) all reproduce this sequence bit for
+bit on float16 and bfloat16 inputs, where k rounded to the dtype does not
+(PyTorch 2.15.0 on the Linux arm64 CPU and CUDA: 1024 of 1024 against
+735 in float16). With C = O (`compute=` the dtype) each step rounds in O alone. Where n - c < 0, PyTorch's
 reduction to a single output divides by max(0, n - c) = 0, so its gradient
 is an infinity or NaN: the three flags are set beside the formula's range. By Lemma 3 the tolerance is
 measured from this backward's reference to the last product's interval.

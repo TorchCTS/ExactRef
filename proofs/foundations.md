@@ -9,9 +9,13 @@ enclosures and decides a rounding by a sign, directed dyadic arithmetic and
 the enclosures of ln 2, exp, log, pi, cos, sin, and the arctangent (Lemmas
 Q, X, W, W3, Y, M, Z, and K), the normal standard (Lemmas S, B, L, O and A, exact terms in Lemma U,
 few terms in Lemma F, and one rounded value in Lemma V), the normal answer
-(Lemma E), a sum divided by a count (Lemma P), results as inputs, the
-square root of a fraction rounded by integers (Lemma R), and the model,
-uncertain inputs, and normal answer the elementwise library functions share.
+(Lemma E), a sum divided by a count (Lemma P), results as inputs and results
+moved by position (Lemma Vw), the square root of a fraction rounded by
+integers (Lemma R), the model, uncertain inputs, normal answer, and gradient
+cases the elementwise library functions share, and the exact-value
+operations: the image of an interval (Lemma Im), zeros at a tie, NaN
+operands, scalar parameters, flush to zero, their gradients, and bool
+results.
 
 ## Notation
 
@@ -212,7 +216,10 @@ an exact operand stay the two values, x and the zero of its sign.
 ## Integers read in a floating-point format
 
 An integer array beside a floating-point operand (`multiply`, `add`,
-`subtract`, `divide`) gives a floating-point format, as PyTorch gives: the
+`subtract`, `divide`, and the exact-value operations `copysign`, the
+comparisons, `maximum`, `minimum`, `fmax`, `fmin`, `fdim`, `clip`, the
+remainders, `fma`, and `where`: Exact-value operations, Mixed integer and
+float operands) gives a floating-point format, as PyTorch gives: the
 format of the floating-point arrays of shape () beside it (promoted as
 PyTorch promotes them), else, beside a floating-point scalar, float32. An
 integer input to gelu, silu, and softplus gives float32. Call that format F.
@@ -249,8 +256,18 @@ for those the conversion adds no flag. float16's largest value is 65504: an
 integer that converts past it becomes an infinity of its sign, and the model
 takes that infinity as a value the input may have been stored as (its flag),
 with the radius of the integers it holds. The normal answer computes on n',
-converted as PyTorch converts it. An earlier result's integers are exact
-(integer arithmetic is), so they have no radius of their own. The radius holds
+converted as PyTorch converts it. An integer earlier result may have been
+stored as any integer m in its bounds [l, h] (its value comes from uncertain
+inputs, as `count_nonzero` and `any_of` make). A correctly rounding conversion
+is monotone, so fl(m) lies in [fl(l), fl(h)], each within its end's radius
+r_l or r_h, and |fl(m) - n| <= R + max(r_l, r_h) with R the result's own
+radius, which bounds |m - n|. The model takes that sum, rounded up in
+float64, as the radius, with the result's flags and the ends' (an end past
+float16's range flags that infinity), and the result's normal values
+converted. An integer earlier result of shape () beside operands with
+dimensions of a floating-point or complex kind is read the same way, F their
+format (their parts' format for complex ones), its value n held exactly in
+float64 (TypeError past 2**53 in magnitude), and it gets no gradient. The radius holds
 every value between n and n', which a correctly rounding conversion does not
 make; the bound is wider than n' alone gives by at most that step, and only
 where F does not hold n. Where `add` cannot fold a floating-point scalar into
@@ -1228,6 +1245,14 @@ end by at most half a unit of its own binade. Either way the ends are then
 narrowed to the values of precision p (Lemma 1). This is `widen_positive_ulps`
 and `widen_rounded` (`elementary.c`); a range that holds a power of two keeps
 each end's own unit, so a wide range stays as tight as its ends.
+
+A range below 0 is the mirror of one above. A range that holds 0, lo < 0 <
+hi, widens each end by c units of its own binade: below 0, v - c ulp(|v|)
+falls as v falls, so its lowest value is lo - c ulp(|lo|), and from 0 up it is
+at least v (1 - c 2**(1 - p)) >= 0 for c <= 2**(p - 1); the highest value is
+the mirror, hi + c ulp(hi). For c > 2**(p - 1) a value above 0 drops below 0 and past lo - c ulp(|lo|) where
+hi is in a higher binade (and the mirror), and c units of the larger end's binade bound both ends instead: every
+value v of [lo, hi] has ulp(|v|) at most that unit. This is `widen_signed_ulps` (`elementary.c`).
 
 **In a format's range** (`elementary.c`'s `library_end`), ulp_C(v) =
 2**(max(top(v), emin) - (p - 1)) is constant below 2**emin, so v - c ulp_C(v)
@@ -3529,9 +3554,45 @@ be any finite value or any of the flags), give the parts they reach every
 finite value and every flag, whatever those parts' references are: an
 implementation's finite stored value can give a finite output even where the
 later reference is not finite. Operations whose exp or division can turn a
-non-finite value back into a finite one (attention, matrix_exp) give no bound
+non-finite value back into a finite one (attention, matrix_exp, solve_triangular) give no bound
 where a stored value may be non-finite, and so also every finite value and
-every flag there.
+every flag there. The recurrence checks use an infinite radius on a part
+that may be non-finite, for the residual and the forward bound alike
+(`solve_triangular.md` and `cholesky.md`, The check). An operation that
+encloses the full finite input range directly can still restrict the finite
+outputs (`fma.md`, Earlier results as inputs).
+
+## Results moved by position
+
+A view maps each output position to one source position (or, for a join, to one position of one source, or to an
+exact constant). The implementation under test moves stored values and computes nothing, so the output at a
+position is the stored value at its source position.
+
+**Lemma Vw.** Let a result's element at source position q have rounded value v_q, exact enclosure E_q, bounds
+[l_q, h_q], flags g_q, and normal answer n_q. For a view with position map m, the result with v_m(i), E_m(i),
+[l_m(i), h_m(i)], g_m(i), and n_m(i) at each output position i is a valid result of the moved array: every stored
+array the source's bounds allow, moved by m, lies within the moved bounds, and the moved exact enclosure holds the
+moved exact value.
+
+*Proof.* A stored source array x' is allowed when l_q <= x'_q <= h_q, or x'_q is a flag in g_q, for every q
+(Lemma 3 of the source's operation). The moved array has x'_m(i) at i, which satisfies the same statement with
+m(i) in place of q. The exact value of the moved element is the source's exact value at m(i), held by E_m(i). []
+
+**Positions that repeat or drop.** The lemma does not need m to be one to one or onto. A repeated source position
+gives equal bounds at each copy, and it loses the fact that the copies are equal: the bounds stay valid and are as
+wide as the source's.
+
+**A source judged as a whole.** A source whose `covers()` is not elementwise (a residual test over the whole
+output) cannot be asked about part of its output, or about an output with repeated elements. A view that is a
+permutation moves the output back through the inverse permutation and asks the source. Any other view judges by
+the moved elementwise bounds, which Lemma Vw proves valid.
+
+**A join.** `Result._joined` builds the result of a join, and `Bounds.joined` its bounds: each source's bounds at
+the positions the join assigns, and for a constant c, a value of the output format, the bounds [c, c] with no flags.
+Lemma Vw applies to each source with its own map, and a constant's stored value is c itself. A pad value that is
+given as a number is, in a floating-point or complex output, not a constant in this sense: it is the result of
+`convert_float_format` of that number into the output format, with that operation's reference, bounds, and flags,
+joined as one more source (`views.md`, The pad value).
 
 ## Elementwise library functions
 
@@ -3542,8 +3603,9 @@ take the enclosure of v = f(x) from the function's lemma, which for exp is
 Lemma X; a function's proof names its own lemma in Lemma X's place. The
 compute format is C and the output format is O. `ulps` is u, the library
 function's accuracy in units of C's last place (Notation); its default is 1
-unless the function's proof says otherwise: the functions that PyTorch's CPU
-kernels call are within 1 unit in the last place of the exact value.
+unless the function's proof says otherwise. That default is the scope's
+standing assumption about library functions, not a measurement: the values
+measured per device are the site's target data.
 
 ### The model
 
@@ -3677,6 +3739,13 @@ midpoint: x in [x_lo, x_hi] (Results as inputs).
 
 The reference uses the midpoint, as every operation does.
 
+### Branches over a box
+
+A named method or a default whose steps branch on x (a comparison, or a mask such as PyTorch's `where`) takes, over a
+box of x that spans a branch point, the hull of each branch's bounds over the part of the box it covers, with the
+branch point's own value where the source names one. Each file's branches follow this rule where they do not state
+another.
+
 ### The normal answer
 
 The function is not a sum, so its normal answer is the model with every
@@ -3689,6 +3758,27 @@ with an integer x converted to float32 first, and with flush a subnormal x
 read as zero. fl_C(f(x)) is the rounding of v's unit interval at C's
 precision plus 2 bits, or of the exact value at an exact case. It is one of
 the model's implementations, so it lies within the tolerance.
+
+### The g cases of a function's gradient
+
+The backward of an elementwise function in this batch (the files of group C) states its reference for a finite g !=
+0. Where a file states nothing else for the other values of g, they follow IEEE rules on the exact values of g and
+the factor D(x) that multiplies it (for a divisor E that divides g, read the cases with D = 1 / E): a zero g gives a
+zero with the product's sign where D is finite, and NaN where D is infinite; an infinite g gives an infinity of the
+product's sign where D is finite and nonzero or infinite, and NaN where D is 0; a NaN g gives NaN. Each is an exact
+value, so the reference needs no refinement there. The model's range is its own steps' on the stored values and
+their flags, which may differ: where a stored factor or divisor overflows or underflows while the exact D is finite
+and nonzero, 0 times a stored infinity, an infinity times a stored 0, and inf / inf give NaN (float32 sinh's
+gradient at x = 89.5 with g = 0, where cosh rounds to +inf; atan's at x = 1e20 with an infinite g, where x x
+overflows). Each file's chain model holds those values through its flags and is joined with the reference. Only a
+model fl(g D~), with D~ of no exponent limit, or with a constant D, gives the reference's value there. At a zero,
+infinite, or NaN g the normal answer of a default model whose range holds the reference (joined with it, or holding
+it by construction) is the reference's value (a named method not joined with it, such as a `formula`, keeps its own
+chain's value at every g), not the chain at a rounded factor (a derivative below the 20-bit exponent field rounds to
+0, which an infinite g would turn into NaN). A file's statements override this where they state PyTorch's choice at
+a point where D does not exist, or where they state that the kernels select the gradient's value (a mask or `where`
+on the result), which then holds for every g. A mask on an intermediate (atan2's recip on the stored sum) does not
+set the reference.
 
 ### Complex inputs
 
@@ -3808,3 +3898,358 @@ only parts that differ from the reference, and each is covered. Metal runs a
 complex32 kernel in float16 (its exp, products, and division), so for complex32
 C is float16 (`compute="float16"`): at float32, the default, MPS's complex32
 expm1, log, log1p, sigmoid, and tanh fall outside on many inputs.
+
+## Exact-value operations
+
+Notation as above: F is a float format, fl rounds to nearest even, an operand that is an earlier result is a value x
+with a radius r (Results as inputs), and a box is the interval [x - r, x + r] clipped to the values the earlier result
+allows.
+
+An exact-value operation returns, for each element, a value that needs no rounding: a float the output format
+holds, an integer, or a bool. Its reference is that value. Nothing in this section applies to an operation whose
+value must be rounded; those are proven in their own files.
+
+**A result the output format does not hold.** In a format with few bits the exact value need not be a value of the
+format: float8_e3m4 has p = 5 and the largest value 15.5, so ceil(15.5) = 16 is past it, and the formats with one zero
+and no infinity hold neither -0 nor an infinity. Such a result is stored by the format's existing rules, and the
+reference is what they give: a value past the largest finite value M follows the overflow rule of Lemma 3 (an
+infinity where the format has one and IEEE 754 overflows, else M or NaN by the operation's `overflow`, and M with
+"saturate" in every format), an exact infinity in a format without one gives NaN, or M with "saturate" (Lemma 3), and
+a -0 in a format with no negative zero is stored as its one zero (`FloatFormat.encode`), so `copysign(+0, -1)` and
+`ceil(-0.5)` are that zero there. The statements of this section that a result is a value of the format are for a format that holds it, and each
+operation's file names its condition.
+
+### Lemma Im: the image of an interval
+
+Let f be a real function on an interval D, and let J = {j_1 < ... < j_m} be a finite set of points of D such that f
+is monotone (non-decreasing or non-increasing) and continuous on each piece of D \ J, the open intervals between
+consecutive points of J and the two outer ones. Write f(j-) and f(j+) for the one-sided limits at a point j of J;
+they exist because f is monotone on each side. For a closed interval X = [a, b] in D, let
+
+    S(X) = { f(a), f(b) }
+           union { f(j) : j in J, a <= j <= b }
+           union { f(j-) : j in J, a < j <= b }
+           union { f(j+) : j in J, a <= j < b }.
+
+Then for every y in X, min S(X) <= f(y) <= max S(X).
+
+*Proof.* If y is in J, f(y) is in S(X). Otherwise y lies in one piece P of D \ J, and Q = P intersected with X is
+an interval that holds y. f is monotone on Q, so f(y) lies between the infimum and the supremum of f on Q, which
+are its limits at Q's two ends. An end of Q is a or b, where the limit along Q is f(a) or f(b) by continuity on the
+piece (when the end is not in J), or it is a point j of J, where the limit along Q is f(j+) for a left end and
+f(j-) for a right end. Each of those values is in S(X): a left end j of Q satisfies a <= j < b, and a right end j
+satisfies a < j <= b. []
+
+**The bounds are attained or approached.** Every element of S(X) is a value of f on X or a limit of such values, so
+no enclosure of f(X) that is an interval can be narrower than [min S(X), max S(X)] by more than its ends being open.
+An end may be moved inward, to the nearest value of the output set inside, only where all three hold:
+
+- the extreme is a one-sided limit that f does not attain on X;
+- no attained member of S(X) equals it (`threshold(x, 0, 0)` on [-1, 1] has the limit 0 from above and the
+  attained value 0, and keeps 0);
+- the output is f's value itself, a member of a discrete set (a float format, the integers), with no rounding
+  after f.
+
+Where the output is f's value rounded once (`remainder`'s addition: the stored a = -1e-30 and b = 1 give
+fl(1 - 1e-30) = 1.0, the limit itself), or f's value is not a value of the format (a scalar the format does not
+hold), the limit stays as the real end and the one rounding is applied to it.
+
+**Where the bounds are wider than the image.** [min S(X), max S(X)] is the smallest interval that holds f(X). The
+forms below are valid and wider, and are not called exact: the whole range of Many jumps; the hull over the two
+readings of an operand that may be either; the radius of an integer read in a floating-point format; and a
+format's full range for a bitwise operation on an uncertain integer.
+
+**Several operands.** For a function of two operands that is monotone in each on every piece (`maximum`,
+`minimum`, `fmod` and `remainder` between their jumps), the lemma is applied in one operand at each end of the
+other: the extremes of a function monotone in each operand over a box are at the box's corners, and the jump set
+of one operand is taken at each corner of the other. For a function with jumps in both operands (the remainders)
+this is proven in `remainder.md`, Lemma Rm3. `copysign` in its first operand is s |x|, with the jump set {0}
+(`sign.md`).
+
+**Mixed integer and float operands.** `copysign`, the comparisons, `maximum`, `minimum`, `fmax`, `fmin`, `fdim`,
+`clip`, the remainders, `fma`, and `where` read an integer operand beside a floating-point one as Integers read in a floating-point format reads it (the value n
+with that section's radius), which lists them. Where such an operation returns the integer and the float format does not
+hold it, the reference is the integer rounded once into that format (`maximum` of the int64 16777217 and the float32
+0.0). A float scalar beside a bool or integer tensor follows the same section: F is float32, the integers are read
+with that section's radius, and a selecting scalar has rule (a)'s gap in float32, so `equal(x, 16777216.0)` at the
+int64 x = 16777217 is "either". Only an integer scalar beside an integer tensor, or beside a bool tensor (int64), is
+exact with no gap (x < 300 on uint8 is true everywhere).
+
+**Many jumps.** `frac`, `fmod`, and `remainder` jump at every integer or every multiple of the divisor, and
+`ieee_remainder` at every odd multiple of b / 2. Where X holds more than three such points, S(X) is replaced by
+the function's whole range on those pieces ([0, 1), (-1, 0], or (-1, 1) for `frac`; [0, |b|), (-|b|, 0], or
+(-|b|, |b|) for `fmod` and `remainder` by their signs; the closed [-|b| / 2, |b| / 2] for `ieee_remainder`, whose
+ends are attained), which holds every f(y) by the definition of the range. With three or fewer, S(X) is
+evaluated. An open end of a whole range follows the rule above: it moves inward for `frac` and `fmod` on values of
+F, and stays the real end, closed by the one rounding, for `remainder`.
+
+**A discrete output.** For a function with values in the integers or in {false, true} (`sign`, the
+comparisons, the classifications, logic), [min S(X), max S(X)] is a range of integers, kept as integer-valued
+bounds (`result.py`'s `integer_bounds` for an integer or bool output; `sign` of a float tensor keeps them in its
+float format), and it is one value unless X holds a point of J.
+
+### Zeros of opposite sign at a tie
+
+The value of an exact-value operation is a real number or an infinity, and a real zero has no sign. Where the
+operation's rule leaves the sign of a zero result to a choice between operands that are both zeros (`maximum` and
+`minimum` of +0 and -0, `relu(-0)`, `max` and `min` over elements that hold both zeros, a pool's window, and
+`softshrink` inside its band), the reference takes IEEE 754-2019's value (`maximum(+0, -0)` is +0, `minimum` is -0,
+`relu(-0)` is +0), and the bounds hold both zeros at that element. Both are the real number 0, so the tolerance is
+0 there and `covers()` accepts either encoding. The same holds wherever two correct formulas for a zero result
+give it opposite signs: a kernel's branch at x = 0 (`elu`), the sign of a divisor (`sinc` at a negative integer),
+or a mask times a negative gradient (`sinc`, `hard_sigmoid`, and `hard_swish` backward). The reference takes the
+zero its file states, and the bounds hold both. C's `fmax` and `std::max` leave the same choice open, and the
+kernels measured make it differently.
+
+### NaN operands
+
+An exact-value operation whose value is a float returns NaN where an operand that its value depends on is NaN,
+with the exceptions below, each a rule of IEEE 754 or of PyTorch where the mathematics defines no value (G3). An
+operand the value does not depend on does not make it NaN: `heaviside(x, NaN)` is 0 or 1 for x != 0, and `where`
+ignores a NaN in the operand it does not choose. An operation that returns a bool returns a bool for a NaN
+operand, by its own rule.
+
+- `fmax` and `fmin` return the other operand (IEEE 754-2019's maximumNumber and minimumNumber), and NaN only when
+  both are NaN. For a signaling NaN operand the reference is the same, and `may_be("nan")` is set: IEEE 754-2008's
+  maxNum returns NaN there, and some kernels do. A signaling NaN is one whose quiet bit, the significand's top
+  bit, is clear; a format with one NaN encoding has none.
+- A comparison with a NaN operand is false, but `not_equal`, which is true. `isunordered` is true.
+- `sign(NaN)` and `heaviside(NaN, b)` are 0, PyTorch's value on every device.
+- `copysign(x, NaN)` takes the NaN's sign bit, as IEEE 754's copySign does.
+- The truth value of a NaN is true (it is not equal to zero), and so are the logical operations' readings of it.
+- A classification reads a NaN by its definition: `isnan` is true, and the others are false.
+
+### A scalar parameter
+
+A scalar parameter s is a real number given as a Python number, and the reference uses s itself. Where the
+reference's value with s is not a value of the output format, it is rounded once. An implementation holds the
+tensor in a format F and rounds s into a format before it uses it. There are two kinds of parameter, with one rule
+each.
+
+**(a) A parameter that only selects**: `threshold`'s threshold, `hardshrink`'s lambda, a scalar in a comparison,
+`hardtanh`'s and scalar `clip`'s bounds, a scalar operand of `maximum` and `minimum`, and `logit`'s eps, a clamp
+bound. The operation compares x with the parameter and returns x, the parameter, or another given value, or, for
+`logit`, a function taken at x clamped by the parameter. The default bounds hold the reading s' = fl_F(s), rounded
+to the tensor's format whatever the default compute format is. Another reading is named by the
+operation's own argument `held=H` (`threshold(x, t, v, held=H)`), which sets s' = fl_H(s). H is a format or a sequence of formats, each
+rounding in turn, as `multiply.md`'s Held scalars takes them. A device that converts a selecting scalar to a 16-bit
+format through float32 is held=("float32", F), and the CPUs' 16-bit `threshold`, which compares in float32, is
+held="float32"; how `hardshrink`'s lambda, `threshold`'s threshold, and a comparison's scalar are read was
+measured per device on PyTorch 2.15.0 on the macOS arm64 CPU and MPS and the Linux arm64 CPU and CUDA, and 2.14.1 on the Windows x86 CPU. For an integer tensor with a float scalar, in the operations of Mixed
+integer and float operands, F is float32. In a format with no infinity, a finite selecting scalar past the largest
+value M is read as M and an infinite one as itself: the reading never becomes NaN, so `clip(x, max=inf)` there
+returns x. In a format with an infinity, a scalar at or past the overflow threshold (M plus half a unit of M's last
+place) has s' = fl_F(s) that infinity by the overflow rule, and one between M and that threshold reads as M; so
+float32 `greater(x, 1e39)` at x = +inf holds both outcomes.
+
+*The model.* The implementation computes the operation with s' in place of s. As a function of the parameter the
+operation is piecewise monotone with a jump only where the parameter crosses x, so by Lemma Im in the parameter over
+the interval between s and s', the bounds hold f(x; s) and f(x; s'). For an x that does not lie between s and s'
+(ends included) and whose result is neither the parameter nor a function of it (`logit` at a clamped x), the two are
+equal and the bounds are the reference. Where the result is a function of the parameter, the bounds hold the
+function at both readings. The normal answer uses s'. With `flush_to_zero`, a selecting scalar whose reading s' is
+below the read threshold also has the zero reading of its sign, joined as an end of the parameter's gap: float32
+`greater(0.0, -1e-40)` may be false, and `threshold(-0.0, -1e-40, 5)` may return 5.
+
+*An uncertain x.* Where x is an earlier result, the scalar is an operand with the box [min(s, s'), max(s, s')]
+beside x's box, and the jump set J holds both s and s'. The bounds are the image over both boxes, joined, where the
+result may be the scalar itself, with `convert_float_format.md`'s bounds of it, as for an exact x; not the image of
+x's box at s joined with the gap's values at x's midpoint: `threshold(x, 0.1, 10)` with x's box [float32(0.1), 0.2]
+holds 10, because the stored x may be float32(0.1), which the reading s' does not exceed.
+
+*A scalar that is the result* (`threshold`'s fill value, a bound that `hardtanh` or scalar `clip` returns, a scalar
+operand that `maximum` or `minimum` returns, and a scalar branch of `where`) is `convert_float_format` of the
+given number into the output format, with that operation's reference, model, and settings
+(`convert_float_format.md`), as `views.md` treats `pad`'s value. It is not a value with the tolerance 0 by rule: a
+compute format narrower than the number's allows the passage through it. Only scalars that are the result were
+measured.
+
+*How a number reaches a 16-bit type.* A kernel that casts a double or an integer to its 16-bit scalar type uses the
+type's constructor, which the compiler of that code chooses: bfloat16 is built only from a float, so the number
+passes through float32 first, fl_bf16(fl_32(s)), everywhere; float16 is built from the native half type in code
+compiled for ARM outside CUDA (the Mac's and the Spark's CPU kernels, and MPS's host code), one rounding fl_16(s),
+and from a float on x86 (Windows) and in every CUDA kernel, host side included, even on the ARM Spark,
+fl_16(fl_32(s)). The measurement agrees (PyTorch 2.15.0 on the macOS arm64 CPU and MPS and the Linux arm64 CPU and CUDA, and 2.14.1 on the Windows x86 CPU): the Mac's CPU and MPS read `hardshrink`'s float16 lambda directly, and the
+Spark's CUDA and Windows through float32. The rule covers constructor casts only (`Scalar::to`, `(scalar_t)x`,
+`static_cast`). Two other paths are not constructor casts. (1) The CPUs' 16-bit arithmetic kernels
+(`mul`, true `div`, and the reduced-float scalar branch of `div_trunc_kernel` and `div_floor_kernel`) read a Python
+scalar, or a CPU tensor of shape () in their second place, as fl_32(s),
+`original_scalar_value<opmath_t>`, and compute in float32, with no rounding into F. CUDA's opmath kernels are taken
+to read it alike (inferred), and MPS's arithmetic with a Python scalar was not read. The formulas that pass an
+operand of shape () to `mul` or true `div` as the second argument are:
+
+- `divide`'s divisor;
+- `hypot`'s grad_y, `grad * y / result`;
+- `atan2`'s two gradients;
+- `xlogy`'s and `xlog1py`'s grad_y, `grad * x / y` (or `/ (1 + y)`), with a 0-d y (true `div`'s second argument)
+  or a 0-d x (`mul`'s).
+- `fmod`'s and `remainder`'s grad_y with a 0-d y, `-grad * x.div(y, rounding_mode=...)`, whose quotient's
+  reduced-float scalar branch (BinaryOpsKernel.cpp:215-219 and 312-316) reads y as fl_32(s) and computes in float32;
+  with a 0-d x the quotient is the generic kernel in the array's format, path (2) (`remainder.md`, Backward).
+
+With a 0-d x, their grad_x is `xlogy(grad, y)` masked where x == 0 (derivatives.yaml), so x enters it only through
+that comparison. Measured on PyTorch 2.15.0 on the macOS arm64 CPU, at 4096 elements and a float64 or float32 0.3
+beside a float16 or bfloat16 array: the divisor's quotient and atan2's gradients, and xlogy's and xlog1py's with a
+0-d x, are covered at fl_32(s) and not at fl_F(s); with a 0-d y, xlogy's and xlog1py's gradients are covered at
+either reading, on 20 of 20 seeds each. hypot's grad_y also divides by the forward's output, which read s at fl_F(s),
+so no one reading describes it: it missed on 8 of 20 seeds at fl_F(s) and on 2 of 20 at fl_32(s). (2) A value that reaches a kernel as an operand of the tensor's own type, through a
+tensor copy (`.to()`) or TensorIterator's cast of a wrapped Python scalar (a comparison's scalar on the CPUs, a
+scalar divisor of `fmod` and `remainder`), is read per device as the comparisons and conversions measured on those
+versions read it: in float16 the Mac's CPU directly, and the Spark's CPU, Windows, CUDA, and MPS through float32,
+("float32", F); in bfloat16 through float32 everywhere. MPS's entry is measured for comparisons only; its scalar-divisor route was not read (`remainder.md`). On
+CUDA the scalar is read by `iter.scalar_value<scalar_t>`, a constructor cast compiled by nvcc, which gives the same
+("float32", F) value. Every file that names a constructor cast of a scalar or a count into a 16-bit type
+reads it by this rule; a count reaches float32 and float64 directly, fl_F(n). For an integer count n,
+fl_16(fl_32(n)) = fl_16(n) always, and fl_bf16(fl_32(n)) = fl_bf16(n) up to 2**24.
+
+**(b) A parameter or constant that enters the value by arithmetic**: `leaky_relu`'s slope (`prelu`'s weight is an
+array of the tensor's format, which no device rounds), `softshrink`'s lambda, a scalar divisor of `fmod` and
+`remainder`, `elu`'s alpha, scale, and input_scale, `deg2rad`'s pi / 180 and `rad2deg`'s 180 / pi, ln 2 and ln 10 in
+the gradients of `exp2`, `log2`, and `log10`, `sinc`'s pi, `logaddexp2`'s 1 / ln 2, `cross_entropy`'s
+label-smoothing constants, and `mse_loss`'s 2 / n. The default model takes s exactly, as `multiply.md` and `add.md`
+take a scalar, so the default holds no rounded reading. A kernel that rounds s to a format H first is a named
+algorithm, its bounds measured from the reference by Lemma 3 (`multiply.md`, Held scalars):
+
+- `multiply_held_scalar(H)` for `leaky_relu`;
+- `add_held_scalar(H)` for `softshrink`, which is `subtract` and `add`;
+- `fmod_algorithm(held=H)` and `remainder_algorithm(held=H)` for a scalar divisor, with a 16-bit divisor's H read by
+  How a number reaches a 16-bit type, and `formula=True` with `held=H` on both for a floating-point operand of shape
+  () of either place beside an array with dimensions (Held pairs, below), whose readings their docstrings name
+  (`remainder.md`, Backward);
+- `cross_entropy_algorithm(held=H)` and `mse_loss_algorithm(held=H)` for the losses' constants (`losses.md`);
+- `formula` and `exp_minus_one` on `elu_algorithm`, and `formula` on `deg2rad_algorithm`, `rad2deg_algorithm`,
+  `exp2_algorithm`, `log2_algorithm`, `log10_algorithm`, `sinc_algorithm`, and `logaddexp2_algorithm`, whose
+  kernels round the constants to the compute format (`elu.md`, `deg2rad.md`, `exp2_log2.md`, `sinc.md`,
+  `logaddexp2.md`);
+- `sixth="float32"` on `hard_sigmoid_algorithm` and `hard_swish_algorithm`, whose kernels take 1 / 6 as a float32
+  value (`hard_sigmoid.md`).
+- a scalar operand of `divide`, `squared_difference`, `hypot`, `atan2`, `logaddexp`, `logaddexp2`, `xlogy`, and
+  `xlog1py`: a Python float, or a floating-point array of shape () beside an array with dimensions, which the default
+  takes by its value. Their held methods are `divide_held_scalar(H)`, `squared_difference_held_scalar(H)`, and
+  `held=H` on `hypot_algorithm`, `atan2_algorithm`, `logaddexp_algorithm`, `logaddexp2_algorithm`, `xlogy_algorithm`,
+  and `xlog1py_algorithm`, alone or with their `formula` (Held pairs, below). PyTorch's CPU casts a tensor of shape ()
+  to the array's format first (path (2)), except where it reaches `mul` or true `div` as the second argument (path
+  (1)), as its list names. Each method's docstring names PyTorch's reading per output; hypot's gradient of an
+  operand of shape () reads it both ways and is a stated limitation. Of Python numbers, `xlogy` and `xlog1py` wrap the scalar
+  and cast it to the result's format (the tensor operand's floating format, or float32 beside an integer or bool
+  tensor) (path (2); float32 `xlogy(1.0, 1 + 1e-8)` reads y as 1.0 and gives 0.0, where the reference is about
+  1.0e-8), and `divide` reads it by path (1); `logaddexp`, `logaddexp2`, `atan2`, and `hypot` raise TypeError for a
+  Python number (their `other` is a Tensor only).
+
+Such a parameter moves every element it reaches: x - s against x - fl_H(s), and R(a, s) against R(a, fl_H(s))
+(`remainder.md`, A scalar divisor). The normal answer of the default uses s, and that of a held algorithm fl_H(s).
+
+*Held pairs.* A held method of a two-operand operation f (`HeldPairAlgorithm`) rounds its one scalar operand s, a
+Python float or a floating-point array of shape () beside a floating-point array with dimensions, through the formats
+of H in turn, as `multiply.md`'s Held scalars does: s' = fl_H(s). A Python float becomes that value. An array keeps its
+own format G, which must hold s'; the method raises ValueError where it does not (float16 65504 read in bfloat16 is
+65536). An earlier result of shape () has no one value to round, and raises ValueError. The implementation is then f's
+model, or its named method (a `formula`), on the operands x and s', so its interval and its finite range come from
+them alone, as the model's theorem gives them for those inputs. Lemma 3 holds for any reference, so the bounds are
+measured from f's reference at s as given: |output - ref| <= max(hi' - ref, ref - lo') for every finite output, and the
+range need not hold the reference. The gradient of an array s is f's gradient in s at the pair (x, s'), in G: its copies
+summed as f's backward sums them, the narrow form included (Gradients of exact-value operations), measured from the
+reference gradient at s. A gradient of x is likewise f's at (x, s'). Each output is measured for the compute format a
+query names, and `"compute"` in H is that format, so an implementation that reads s in float32 whatever it computes in
+is H = float32.
+
+### Flush to zero
+
+Under the flush-to-zero option (Flush to zero between formats), an input element may be read as a zero of its
+sign where its magnitude is below R1's read threshold t, and a result may be a zero of its sign where it is below
+R2's threshold. Under the default compute format no float16 value is below the read threshold (float16 is held
+in float32, whose smallest normal number is below every nonzero float16 value), so nothing flushes there. For an
+exact-value operation f and an operand x with 0 < |x| < t:
+
+**(a) The operand has two readings**, itself and a zero of its sign. The bounds are the hull of the operation's
+values at those two readings, f(x) and f(0), and not Lemma Im's image of the interval between them: no value
+between x and 0 is read. For a divisor of a remainder the zero reading adds the NaN that IEEE 754 gives a zero
+divisor, and nothing else.
+
+**(b) The result may be a zero.** Where f(x) != 0 is below R2's threshold in magnitude, the bounds also hold 0.
+
+**(c) A selection may return a stored operand.** `maximum`, `minimum`, `fmax`, `fmin`, tensor-bound `clip`, `max`,
+`min`, the pools, `cumulative_max` and `cumulative_min`, and a selection against a scalar bound (scalar-bound
+`clip`, `relu`, `relu6`, and `hardtanh`, by the same selection code) compare operands and return one of them. An
+implementation that compares the flushed readings and returns the stored value returns, where the largest reading
+among the operands of a selection step is a zero (the smallest, for a minimum), any one of the operands that read as
+a zero, and carries it past the rest (float32 `max` of 2**-140, -2**-140, and -1 may return -2**-140; `clip` takes
+its max step and then its min step, so `clip(-2**-140, 2**-140, 1)` may return -2**-140). The bounds there hold
+every one of those operands (their least to their greatest), in addition to (a). The same holds for a kernel that
+tests an operand against zero and returns that operand (MPS's float32 `xlogy` and `xlog1py` at a subnormal x, where
+y is not NaN: `xlogy.md` and `xlog1py.md` apply the same treatment to those rounded operations).
+
+*Why this is the option's meaning and not a kernel's deviation.* Reading values below the threshold as zero in a
+comparison (denormals-are-zero) changes what the comparison sees and not what a move instruction copies; (c) is a
+tie under that reading, treated as Zeros of opposite sign at a tie treats a tie of zeros. Measured on Apple's MPS,
+which always flushes (PyTorch 2.15.0), in float32 only: on every subnormal
+float32 value and 33,554,432 pairs, every output that differs from the exact operation is one of (a), (b), and
+(c), and no output differs where no operand or result is subnormal.
+
+Without the option none of (a), (b), or (c) is in the bounds.
+
+### Gradients of exact-value operations
+
+An operation that returns a bool or an integer (the comparisons, the classifications, `signbit`, the logical
+and bitwise operations, the conversions, `all`, `any`, and `count_nonzero`) has no backward.
+
+Where an operand was broadcast, its gradient is the sum over the copies broadcasting made of it. The reference is
+the exact sum over the copies of the exact per-copy values, rounded once (`multiply.md`, The backward). The default
+model is the per-copy model summed by `sum.md`'s model with the copies as results as inputs, a chain widened to hold
+that reference (A chain's range holds the reference), as `squared_difference.md` does; it holds
+PyTorch's kernels, which store each per-copy value in the tensor's format and add them by `sum_to`, under
+`any_order`, and under the normal standard only where `sum_to` adds in index order or in lanes of 2 or 4 (bfloat16
+`prelu` with one shared weight, x = (-(1 + 2**-7), -3 * 2**-8), grad = (-(1 + 2**-7), 1): the exact sum 1 + 2**-8 +
+2**-14 rounds once to 1.0078125, while PyTorch stores 1 + 2**-6 and gives 1.0). Where the gradient's format does
+not hold the operand's (a float64 array of shape () beside float16 arrays, or a float16 one beside bfloat16),
+PyTorch stores each per-copy value and sums the copies in the gradient's format, and only then converts the sum to
+the operand's: the bounds also hold that form, the same model in the gradient's format converted (exactly where the
+operand's format holds it, else rounded once), and the reference is unchanged. A file's
+one-rounding or tolerance-0
+statement for a gradient holds per copy, before that sum. A named method's stored products are summed the same way.
+
+Where f is differentiable at x, the gradient is `grad` times f'(x), and f'(x) is 0 or +-1 for every operation of
+this section except `fmod`, `remainder`, and `ieee_remainder` in their second operand (minus the truncated, floored,
+or nearest-integer quotient) and the products `leaky_relu`, `prelu`, and `square` proven in their own files. The
+factor reaches `grad` in one of two ways, following PyTorch's formulas:
+
+- it multiplies `grad` (`abs`, `copysign`, the slope products, the remainders' divisor): a factor 0 times an
+  infinite `grad` is NaN, and a factor 0 times a negative `grad` is -0;
+- it selects `grad` or +0 (`maximum`, `minimum`, `fmax`, `fmin`, `clip`, `relu`, `hardtanh`, `threshold`,
+  `hardshrink`, `softshrink`, and `where`): a masked element is +0 whatever `grad` is. `sign` and the roundings to
+  an integer give +0 everywhere, and `frac` gives `grad` itself;
+- `fdim` is neither alone: x receives `grad` and y receives -`grad` where x > y, both receive +0 where x <= y,
+  and both receive NaN at a NaN operand (`minmax.md`).
+
+At a point where f is not differentiable the mathematics defines no value, and the reference follows PyTorch's
+CPU kernel (G3):
+
+- at a kink (`relu` at 0, `hardtanh` and scalar `clip` at a bound, `threshold` at its threshold, `hardshrink` and
+  `softshrink` at +-lambda), 0; the bounds hold 0 and `grad`, since PyTorch's devices disagree there;
+- at a tie of two operands (`maximum`, `minimum`, `fmax`, `fmin`, and tensor-bound `clip` where lo < hi),
+  `grad / 2` to each; where x = lo = hi, x receives `grad` and both bounds 0 (`minmax.md`);
+- at a NaN input of `relu` and `threshold`, `grad`, and of `hardtanh`, `hardshrink`, and `softshrink`, 0, the CPU
+  kernel's vector body; the bounds hold 0 and `grad`, which PyTorch's other paths give.
+
+**An uncertain input.** Where the operand's box holds a kink, a tie, or a jump, the gradient's bounds are the hull
+of `grad` times the derivative's values on the pieces the box meets (Lemma Im applied to the piecewise constant
+derivative), together with the value at the point itself. A stored value that the operand's flags allow (a NaN,
+an infinity) is one more value of the operand: the exact-input rule for it joins the bounds and the flags.
+
+**Flush to zero.** Under the option an operand below R1's read threshold has its zero reading too, and the
+gradient's bounds hold the mask or factor at both readings: `relu`'s mask at x = 2**-140 may read false and give +0,
+`abs`'s factor sign(x) may be 0, a tie of two operands that read as zero gives `grad / 2`, and where the largest
+reading of a `max` (the smallest, of a `min`) is a zero its tie set holds the elements that read as zero. A gradient
+that is an arithmetic result (`grad` times a factor, `grad / 2`) may itself be a zero where it is below R2's
+threshold. Measured on MPS (PyTorch 2.15.0) in float32 only: `leaky_relu`'s gradient at 1.4e-45 gives the
+slope, and the gradients of `abs`, `copysign`, and `square` show the zero readings.
+
+## Bool results
+
+A bool result's `rounded` is a bool array. Its bounds `low` and `high` are bool arrays with low <= high (false <
+true), built as integer bounds limited to 0 and 1; `tolerance()` is `high - low` as a float64, 0 or 1; `covers()`
+accepts an output b with low <= b <= high. A bool has no radius between its values, so a later operation reads a
+bool result's element as "false" (high is false), "true" (low is true), or "either", and takes, where it is
+"either", the hull of its outputs over both readings: for `where`, the hull of both branches; for a logical
+operation, the range of its truth table over the readings; for `all`, `any`, and `count_nonzero`, the count of
+elements that must be true to the count that may be.

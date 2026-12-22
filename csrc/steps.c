@@ -1091,10 +1091,12 @@ int ccheck_tile(ccheck *x, size_t t) {
         }
         if (rc) break;
         if (j > i) {
-            int z = !special;
+            /* Normally zero. The all-NaN factor is allowed only where the
+               forward bound carries that flag for this matrix. */
+            int z = 1;
             for (int p = 0; p < (int)P; p++)
                 if (yv[p].v.m.n) z = 0;
-            *st = z ? STEP_COVERED : STEP_OUTSIDE;
+            *st = special ? STEP_FLAGS : z ? STEP_COVERED : STEP_OUTSIDE;
             continue;
         }
         /* the diagonal l'_jj: real, not negative */

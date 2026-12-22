@@ -16,7 +16,7 @@ from ..exact import ExactArray
 from ..formats import Format, Rounding, _float_codes, _part_format, float64, uint8
 from ..result import Bounds, Result
 from . import _positions
-from ._operands import Operand, operand
+from ._operands import Operand, operand, unflagged_radius
 from ._rounding import compute_format, encode_options, output_format
 from ._shapes import broadcast_positions, broadcast_shapes
 
@@ -202,7 +202,8 @@ def _bounds(T: Operand, b: Operand, reference: Array, plan: _Plan, unit: bool, o
     parts = 2 if T.array.dtype.kind == "complex" else 1
     component, fmt = _part_format(out), _part_format(T.array.dtype)
     cf = compute_format(compute, T.array.dtype)
-    rt, rb = T.radius(compute, ulps, flush, standard, workers), b.radius(compute, ulps, flush, standard, workers)
+    rt = unflagged_radius(T, compute, ulps, flush, standard, workers)
+    rb = unflagged_radius(b, compute, ulps, flush, standard, workers)
 
     def radii(r):
         return (None, False) if r is None else (bytes(r.buffer), r.byteorder == "big")
@@ -239,7 +240,8 @@ def _check(T: Operand, b: Operand, X: Array, plan: _Plan, unit: bool, out, compu
     the forward bound's flags. Inputs given as results bring their radii (Results as inputs). code: 0 the normal
     standard, 1 any order, 2 and 3 a named algorithm's one order (index order; 3 with fused products)."""
     parts = 2 if T.array.dtype.kind == "complex" else 1
-    rt, rb = T.radius(compute, ulps, flush, standard, workers), b.radius(compute, ulps, flush, standard, workers)
+    rt = unflagged_radius(T, compute, ulps, flush, standard, workers)
+    rb = unflagged_radius(b, compute, ulps, flush, standard, workers)
 
     def radii(r):
         return (None, False) if r is None else (bytes(r.buffer), r.byteorder == "big")

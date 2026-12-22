@@ -653,6 +653,143 @@ int complex_gradient_special(int *kinds, int *negs, int *zeros, int which, const
 int smith_normal_parts(unsigned char *enc, const value *z, const floatfmt *compute, int flush, const int64_t *emin, const floatfmt *out, size_t size,
                        int rnd, int ovf);
 
+/* image.c: the exact-value operations (proofs/foundations.md, Exact-value operations): each function code's value, the
+   image of its operands' boxes (Lemma Im) with the flags and the readings of a flush, measured from the reference
+   (Lemma 3), and the gradient masks with their hulls (ops/_image.py calls them). */
+#define IM_NEGATIVE 0
+#define IM_ABS 1
+#define IM_SIGN 2
+#define IM_FLOOR 3
+#define IM_CEIL 4
+#define IM_TRUNC 5
+#define IM_ROUND 6            /* ties to even */
+#define IM_ROUND_AWAY 7       /* ties away from zero */
+#define IM_FRAC 8             /* x - trunc(x) by IEEE 754's subtraction */
+#define IM_MODF_FRAC 9        /* modf's fractional part: x's sign, and +-0 at +-inf */
+#define IM_RELU 10
+#define IM_SIGNBIT 11         /* from here to IM_NOT: a bool */
+#define IM_ISNAN 12
+#define IM_ISINF 13
+#define IM_ISFINITE 14
+#define IM_ISPOSINF 15
+#define IM_ISNEGINF 16
+#define IM_ISNORMAL 17
+#define IM_ISSUBNORMAL 18
+#define IM_ISINTEGER 19
+#define IM_TRUTH 20           /* x != 0 */
+#define IM_NOT 21
+#define IM_IDENTITY 22        /* x itself, stored by the output format's rules (int_to_int, a bool's 0 and 1) */
+#define IM_POPCOUNT 23
+#define IM_BITNOT 24
+#define IM_CLIP 25            /* (x, lo, hi), either bound absent: min(max(x, lo), hi); gradients of scalar bounds */
+#define IM_CLIP_TENSOR 26     /* the same with tensor bounds' gradients */
+#define IM_THRESHOLD 27       /* (x, t, v): x where x > t, else v */
+#define IM_HARDSHRINK 28      /* (x, lambda): 0 where -lambda <= x <= lambda, else x */
+#define IM_MAXIMUM 29
+#define IM_MINIMUM 30
+#define IM_FMAX 31
+#define IM_FMIN 32
+#define IM_COPYSIGN 33
+#define IM_HEAVISIDE 34
+#define IM_EQ 35              /* from here to IM_XOR: a bool */
+#define IM_NE 36
+#define IM_LT 37
+#define IM_LE 38
+#define IM_GT 39
+#define IM_GE 40
+#define IM_UNORDERED 41
+#define IM_AND 42
+#define IM_OR 43
+#define IM_XOR 44
+#define IM_BITAND 45
+#define IM_BITOR 46
+#define IM_BITXOR 47
+#define IM_FMOD 48
+#define IM_REMAINDER 49       /* fmod and one rounded addition: rounded once */
+#define IM_IEEE_REMAINDER 50
+#define IM_WHERE 51           /* (c, x, y) */
+#define IM_MAX 52             /* reductions over a set: from here to IM_COUNT */
+#define IM_MIN 53
+#define IM_ALL 54
+#define IM_ANY 55
+#define IM_COUNT 56
+#define IM_FDIM 57            /* x - y where x > y, rounded once; +0 elsewhere */
+#define IM_CODES 58
+
+#define IM_MASK_ZERO 1        /* a gradient's mask kinds: +0, selected whatever grad is */
+#define IM_MASK_GRAD 2        /* grad, selected */
+#define IM_MASK_NEG 4         /* -grad, selected */
+#define IM_MASK_HALF 8        /* grad / 2, rounded once */
+#define IM_MASK_PLUS 16       /* grad * 1 */
+#define IM_MASK_MINUS 32      /* grad * -1 */
+#define IM_MASK_TIMES_ZERO 64 /* grad * 0: a zero of grad's sign, NaN for an infinite or NaN grad */
+#define IM_MASK_NAN 128       /* NaN */
+
+typedef struct {                /* one operand of a function code, per element */
+    partfmt p;                  /* the format of data, low and high */
+    const unsigned char *data;  /* the values (the reference's); NULL: an absent operand (a bound of clip) */
+    const unsigned char *low, *high, *flags; /* an earlier result's bounds; NULL: data is exact */
+    int big, low_big, high_big;
+    size_t count;               /* elements: 1 for an operand every output element reads */
+    int conv, through;          /* an integer read in the float format cf, directly and with through through float32 too */
+    floatfmt cf;
+    int has_emin;               /* with a flush: values below 2**emin may be read as zeros of their sign */
+    int64_t emin;
+} im_operand;
+
+typedef struct {                /* an output's format and settings */
+    partfmt p;                  /* a bool is an unsigned byte holding 0 or 1 */
+    int is_bool, rnd, ovf;      /* ovf: a float format's or an integer format's overflow code */
+    int flush;                  /* a result below 2**emin may be a zero (R2) */
+    int64_t emin;
+    floatfmt compute;           /* remainder's addition is rounded to it, then to the output */
+} im_out;
+
+int image_reference(unsigned char *enc, unsigned char *eflags, unsigned char *mids, int code, int nops, const im_operand *ops, size_t i0,
+                    size_t i1, const im_out *out, int readings);
+int image_bounds(unsigned char *tols, unsigned char *lows, unsigned char *highs, unsigned char *flags, int code, int nops, const im_operand *ops,
+                 size_t i0, size_t i1, const im_out *out, const floatfmt *f64, const unsigned char *refs, int64_t w);
+int image_grad_reference(unsigned char *enc, unsigned char *eflags, unsigned char *mids, int code, int which, int nops, const im_operand *ops,
+                         const im_operand *g, size_t i0, size_t i1, const im_out *out, int readings);
+int image_grad_bounds(unsigned char *tols, unsigned char *lows, unsigned char *highs, unsigned char *flags, unsigned char *masks, int code,
+                      int which, int nops, const im_operand *ops, const im_operand *g, size_t i0, size_t i1, const im_out *out,
+                      const floatfmt *f64, const unsigned char *refs);
+int image_quotient_grad_sum(unsigned char *enc, unsigned char *eflags, unsigned char *mids, int code, const im_operand *ops, const im_operand *g,
+                            const int64_t *positions, size_t width, size_t i0, size_t i1, const im_out *out);
+int image_reduce_reference(unsigned char *enc, unsigned char *eflags, unsigned char *mids, int code, int scan, const im_operand *x,
+                           const int64_t *positions, size_t width, size_t i0, size_t i1, const im_out *out, int readings);
+int image_reduce_bounds(unsigned char *tols, unsigned char *lows, unsigned char *highs, unsigned char *flags, int code, int scan,
+                        const im_operand *x, const int64_t *positions, size_t width, size_t i0, size_t i1, const im_out *out,
+                        const floatfmt *f64, const unsigned char *refs);
+int image_receivers(unsigned char *ref, unsigned char *may, int64_t *ties, int code, int rule, const im_operand *x, const int64_t *positions,
+                    size_t width, size_t i0, size_t i1, int readings, int flush);
+/* round with decimals (proofs/rounding_integer.md, round with decimals): the reference (RD_REFERENCE), the default
+   chain's value at the normal readings (RD_CHAIN) and its bounds joined with the reference (RD_BOUNDS), and the kernel's
+   sequence with the constants cs (RD_FORMULA, the first constant; RD_FORMULA_BOUNDS, every one, not joined) */
+#define RD_REFERENCE 0
+#define RD_CHAIN 1
+#define RD_BOUNDS 2
+#define RD_FORMULA 3
+#define RD_FORMULA_BOUNDS 4
+int image_round_decimals(unsigned char *a, unsigned char *b, unsigned char *c, unsigned char *d, int mode, const im_operand *x, int64_t decimals,
+                         const unsigned char *cs, size_t ncs, size_t i0, size_t i1, const im_out *out, const floatfmt *f64, const unsigned char *refs);
+
+typedef struct {                /* a reduction's gradient receivers as pairs, grown as they are found */
+    int64_t *out, *at;          /* the output's number and the receiving element's position */
+    unsigned char *kind, *may;  /* the reference's share (0 none, 1 grad, 2 grad / k) and what the boxes allow (1 a share, 2 none) */
+    size_t n, cap;
+} im_pairs;
+
+#define IM_WINDOW_DIMS 8        /* the most dimensions a pool's window may have */
+
+void im_pairs_init(im_pairs *p);
+void im_pairs_free(im_pairs *p);
+int image_receiver_pairs(im_pairs *p, int64_t *ties, int code, int rule, int scan, const im_operand *x, const int64_t *positions, size_t width,
+                         size_t i0, size_t i1, int readings, int flush);
+int image_pair_groups(int64_t *order, int64_t *places, int64_t **hist, size_t *top, const int64_t *at, size_t npairs, size_t size);
+int image_windows(int64_t *dst, size_t i0, size_t i1, int64_t plane, int ndim, const int64_t *outs, const int64_t *widths, const int64_t *coords,
+                  const int64_t *offsets, const int64_t *strides);
+
 /* root.c: sqrt's and rsqrt's reference, bounds and normal answer, and their backwards' (proofs/sqrt.md, proofs/rsqrt.md) */
 #define ROOT_SQRT 0
 #define ROOT_RSQRT 1        /* 1 / sqrt(x) in two rounded steps */
@@ -700,6 +837,22 @@ int complex_root_bounds(unsigned char *tols, unsigned char *lows, unsigned char 
 int complex_root_normal(unsigned char *enc, int op, const partfmt *px, const unsigned char *x, int x_big, size_t i0, size_t i1,
                         const floatfmt *compute, int flush, const floatfmt *out, size_t size, int rnd, int ovf);
 
+/* elementary_complex.c: the complex models' real library functions, each with its own ulps */
+#define L_EXP 0
+#define L_EXPM1 1
+#define L_LOG 2
+#define L_LOG1P 3
+#define L_COS 4
+#define L_SIN 5
+#define L_TAN 6
+#define L_SINH 7
+#define L_COSH 8
+#define L_TANH 9
+#define L_HYPOT 10
+#define L_ATAN2 11
+#define L_SQRT 12
+#define L_COUNT 13
+
 /* elementary.c: the elementary and special functions' reference, bounds and normal answer, and their gradients' reference
    (proofs/exp.md, proofs/log.md, proofs/erf.md, proofs/erfc.md) */
 #define FN_EXP 0
@@ -732,6 +885,14 @@ int complex_root_normal(unsigned char *enc, int op, const partfmt *px, const uns
 #define FN_POW 124       /* internal: the real power x**y, two operands */
 #define FN_DPOWX 125     /* internal: pow's derivative in x, y x**(y - 1) */
 #define FN_DPOWY 126     /* internal: pow's derivative in y, x**y log x */
+#define FN_ATAN2 127     /* internal: atan2(y, x), two operands, y first (proofs/inverse_trig.md) */
+#define FN_HYPOT 128     /* internal: hypot(x, y) = sqrt(x**2 + y**2), two operands (proofs/reciprocal_trig.md) */
+#define FN_XLOGY 133     /* internal: x log(y), two operands, 0 at x = 0 but for a NaN y (proofs/xlogy.md) */
+#define FN_XLOG1PY 134   /* internal: x log1p(y), as xlogy (proofs/xlog1py.md) */
+#define FN_LOGADDEXP 129   /* internal: log(e**a + e**x), two operands (proofs/logaddexp.md); fval's x is max(a, x), its a d */
+#define FN_LOGADDEXP2 130  /* internal: log2(2**a + 2**x) (proofs/logaddexp2.md) */
+#define FN_DLOGADDEXP 131  /* internal: logaddexp's derivative in a, 1 / (1 + e**(x - a)) */
+#define FN_DLOGADDEXP2 132 /* internal: logaddexp2's derivative in a, 1 / (1 + 2**(x - a)); also its factor at fval's x = x - a */
 #define FN_RATIO 107     /* internal: an exact rational |num| c / den, den odd */
 #define FN_FAR 108       /* internal: a point beyond every format, which stands for a value past it */
 #define FN_POWER 109     /* internal: a transcendental or irrational power term (power.c's power_bounds) */
@@ -748,19 +909,102 @@ int complex_root_normal(unsigned char *enc, int op, const partfmt *px, const uns
 #define FN_GELUC 148     /* internal: erfc(-x / sqrt 2), gelu's C */
 #define FN_GELUTC 149    /* internal: 1 + tanh(w), the tanh form's C */
 #define FN_LOG1PE 150    /* internal: log1p(x) for a dyadic x >= 0 of any magnitude */
+/* The sequences (activation.c; the compositions' entry points): each forward code f with its derivative's code f + 1
+   (proofs/log_sigmoid.md, proofs/softsign.md, proofs/hard_sigmoid.md, proofs/hard_swish.md, proofs/tanhshrink.md,
+   proofs/elu.md, proofs/mish.md, proofs/logit.md, proofs/sinc.md) */
+#define FN_LOGSIGMOID 172  /* softplus at beta = -1, fval's a; its derivative's value at x = -inf is 1 */
+#define FN_DLOGSIGMOID 173 /* internal: sigmoid(-x) */
+#define FN_SOFTSIGN 174    /* x / (1 + |x|) */
+#define FN_DSOFTSIGN 175   /* internal: 1 / (1 + |x|)**2 */
+#define FN_HARDSIGMOID 176 /* clamp(x + 3, 0, 6) / 6 */
+#define FN_DHARDSIGMOID 177 /* internal: 1 / 6 inside (-3, 3), a selected +0 outside */
+#define FN_HARDSWISH 178   /* x clamp(x + 3, 0, 6) / 6 */
+#define FN_DHARDSWISH 179  /* internal: (2 x + 3) / 6 inside (-3, 3), 1 from 3 up, a selected +0 from -3 down */
+#define FN_TANHSHRINK 180  /* x - tanh(x) */
+#define FN_DTANHSHRINK 181 /* internal: tanh(x)**2 */
+#define FN_ELU 182         /* scale x for x > 0, K expm1(input_scale x) otherwise; fval's a holds K = alpha scale, scale, input_scale */
+#define FN_DELU 183        /* internal: scale for x > 0, K input_scale e**(input_scale x) otherwise */
+#define FN_MISH 184        /* x tanh(log(1 + e**x)) */
+#define FN_DMISH 185       /* internal: T + x s (1 - T**2) */
+#define FN_SINC 186        /* sin(pi x) / (pi x), 1 at 0 */
+#define FN_DSINC 187       /* internal: (cos(pi x) - sinc(x)) / x, 0 at 0 */
+#define FN_SINPIX 189      /* internal: sin(pi x), sinc's normal answer's step */
+#define FN_SEQ_FIRST FN_LOGSIGMOID
+#define FN_SEQ_LAST FN_SINPIX
+#define FN_IS_SEQUENCE(fn) ((fn) >= FN_SEQ_FIRST && (fn) <= FN_SEQ_LAST)
+#define FN_SELECTED 199    /* internal: a gradient the kernels select as +0 for every g (forward_at's mark) */
+#define FN_PLUS_ZERO 198   /* internal: a zero factor whose product with a finite g is +0 (PyTorch's g - g; forward_at's mark) */
+/* The functions of one library call (proofs/hyperbolic.md, proofs/reciprocal_trig.md, proofs/inverse_trig.md,
+   proofs/inverse_hyperbolic.md, proofs/exp2_log2.md, proofs/deg2rad.md): real inputs, through function_reference,
+   function_bounds, function_normal, and function_gradient_bounds */
+#define FN_COSH 20
+#define FN_SINH 21
+#define FN_TAN 22
+#define FN_ATAN 23
+#define FN_EXP2 24
+#define FN_EXP10 25
+#define FN_LOG2 26
+#define FN_LOG10 27
+#define FN_ASIN 28
+#define FN_ACOS 29
+#define FN_ASINH 30
+#define FN_ACOSH 31
+#define FN_ATANH 32
+#define FN_SEC 33
+#define FN_CSC 34
+#define FN_COT 35
+#define FN_SECH 36
+#define FN_CSCH 37
+#define FN_COTH 38
+#define FN_DEG2RAD 39
+#define FN_RAD2DEG 40
+#define FN_LN2X 41  /* x ln 2: a step of exp2's and log2's backward */
+#define FN_LN10X 42 /* x ln 10: a step of log10's backward */
+#define FN_SINPI 43 /* sin(2 pi x / u), the period u a nonzero rational (proofs/trig_pi.md) */
+#define FN_COSPI 44
+#define FN_TANPI 45
+#define FN_LOGIT 46  /* log(x / (1 - x)) (proofs/logit.md); its reference takes eps's clamp bounds */
+#define FN_LOGITC 47 /* logit at a clamped argument: a box with an end at 0 or 1 gives that end's infinity and a bound */
+#define FN_REAL_FIRST FN_COSH
+#define FN_REAL_LAST FN_LOGITC
+#define FN_IS_REAL(fn) ((fn) >= FN_REAL_FIRST && (fn) <= FN_REAL_LAST)
+#define FN_DTAN 160   /* internal: tan's derivative, 1 / cos(x)**2 */
+#define FN_DEXP2 161  /* internal: exp2's derivative, 2**x ln 2 */
+#define FN_DEXP10 162 /* internal: exp10's derivative, 10**x ln 10 */
+#define FN_DLOG2 163  /* internal: log2's derivative, 1 / (x ln 2) */
+#define FN_DLOG10 164 /* internal: log10's derivative, 1 / (x ln 10) */
+#define FN_DSECH 165  /* internal: -sech(x) tanh(x) */
+#define FN_DCSCH 166  /* internal: -csch(x) coth(x) */
+#define FN_DCOTH 167  /* internal: -csch(x)**2 */
+#define FN_DSEC 168   /* internal: sec(x) tan(x) */
+#define FN_DCSC 169   /* internal: -csc(x) cot(x) */
+#define FN_DCOT 170   /* internal: -1 / sin(x)**2 */
+#define FN_PI 171     /* internal: |x| pi for a dyadic x */
+#define FN_DSINPI 190 /* internal: sinpi's derivative, (2 pi / u) cos(2 pi x / u) */
+#define FN_DCOSPI 191 /* internal: cospi's derivative, -(2 pi / u) sin(2 pi x / u) */
+#define FN_DTANPI 192 /* internal: tanpi's derivative, (2 pi / u) / cos(2 pi x / u)**2 */
+#define FN_PIRATIO 193 /* internal: |x| pi 2 |Du| / |Nu| for a dyadic x and the period u = Nu / Du */
+#define FN_IS_DERIVATIVE(fn) (((fn) >= FN_DTAN && (fn) <= FN_DCOT) || ((fn) >= FN_DSINPI && (fn) <= FN_DTANPI))
+#define FN_IS_TRIGPI(fn) (((fn) >= FN_SINPI && (fn) <= FN_TANPI) || ((fn) >= FN_DSINPI && (fn) <= FN_PIRATIO))
+#define EXP_FAR_BITS 21 /* exp of |t| >= 2**21 is past 2**+-EXACT_LIMIT: beyond every format, and every factor a format holds */
+int elem_bounds(dyad *lo, dyad *hi, int *ok, int fn, const dyad *x, int64_t p);
+int trig_pi_angle(dyad *t_lo, dyad *t_hi, const dyad *a_lo, const dyad *a_hi, const dyad *n, int64_t w);
+int trig_pi_bounds(dyad *lo, dyad *hi, int *ok, int fn, const dyad *a, const dyad *n, const dyad *scale, int64_t p);
+int function_product_model(int fn); /* the functions whose default gradient is fl(g D~), through function_gradient_bounds */
 int function_reference(unsigned char *enc, unsigned char *flags, unsigned char *mids, int fn, const partfmt *pg, const unsigned char *g, int g_big,
                        const partfmt *px, const unsigned char *x, int x_big, size_t i0, size_t i1, const floatfmt *out, size_t size, int rnd, int ovf,
                        int64_t cap, const dyad *param, size_t *at);
 int function_bounds(unsigned char *tols, unsigned char *lows, unsigned char *highs, unsigned char *flags, int fn, const partfmt *px,
                     const unsigned char *x, int x_big, const unsigned char *rx, int rx_big, const unsigned char *mx, size_t i0, size_t i1,
                     const floatfmt *compute, const floatfmt *held, int flush, int64_t ulps_num, int64_t ulps_den, const floatfmt *out,
-                    const floatfmt *f64, size_t size, int rnd, int ovf, const unsigned char *refs, int64_t w, int64_t cap, size_t *at);
+                    const floatfmt *f64, size_t size, int rnd, int ovf, const unsigned char *refs, int64_t w, const dyad *period, int64_t cap,
+                    size_t *at);
 int function_normal(unsigned char *enc, int fn, const partfmt *px, const unsigned char *x, int x_big, size_t i0, size_t i1, const floatfmt *compute,
-                    const floatfmt *held, int flush, const floatfmt *out, size_t size, int rnd, int ovf, int64_t cap, size_t *at);
+                    const floatfmt *held, int flush, const floatfmt *out, size_t size, int rnd, int ovf, const dyad *period, int64_t cap, size_t *at);
 int function_correct(value *r, int fn, const value *x, const floatfmt *compute, const floatfmt *out, int flush, int64_t cap);
 int function_gradient_normal(unsigned char *enc, int fn, const partfmt *pg, const unsigned char *g, int g_big, const partfmt *px, const unsigned char *x,
                              int x_big, size_t i0, size_t i1, const floatfmt *compute, int flush, const floatfmt *out, size_t size, int rnd, int ovf,
-                             int64_t cap, size_t *at);
+                             const dyad *period, int64_t cap, size_t *at);
 int activation_bounds(unsigned char *tols, unsigned char *lows, unsigned char *highs, unsigned char *flags, int fn, const dyad *beta, const partfmt *px,
                       const unsigned char *x, int x_big, const unsigned char *rx, int rx_big, const unsigned char *mx, size_t i0, size_t i1,
                       const floatfmt *compute, int flush, int64_t ulps_num, int64_t ulps_den, const floatfmt *out, const floatfmt *f64, size_t size,
@@ -785,7 +1029,7 @@ int function_gradient_bounds(unsigned char *tols, unsigned char *lows, unsigned 
                              const unsigned char *g, int g_big, const unsigned char *rg, int rg_big, const unsigned char *mg, const partfmt *px,
                              const unsigned char *x, int x_big, const unsigned char *rx, int rx_big, const unsigned char *mx, size_t i0, size_t i1,
                              const floatfmt *compute, int flush, int64_t ulps_num, int64_t ulps_den, const floatfmt *out, const floatfmt *f64,
-                             size_t size, int rnd, int ovf, const unsigned char *refs, int64_t w, int64_t cap, size_t *at);
+                             size_t size, int rnd, int ovf, const unsigned char *refs, int64_t w, const dyad *period, int64_t cap, size_t *at);
 /* special.c: the special functions' enclosures (foundations.md, Lemma D) */
 #define SP_ERF 0
 #define SP_ERFC 1
@@ -810,6 +1054,15 @@ int log1p_any_end(dyad *r, const dyad *e, int64_t p, int up);
 int exp_side(dyad *r, int *inf, const dyad *a, int64_t q, int up);
 int softplus_model_end(dyad *r, const dyad *t, const dyad *t_ulp, const dyad *cu, int64_t pc, int64_t w, int up);
 int box_product(dyad *lo, dyad *hi, const dyad *al, const dyad *ah, const dyad *bl, const dyad *bh, int64_t q);
+int abs_range(dyad *al, dyad *ah, const dyad *xl, const dyad *xh);
+int sequence_point(dyad *lo, dyad *hi, int fn, const dyad *x, const dyad *params, int64_t p);
+int logaddexp_bounds(dyad *lo, dyad *hi, int base2, const dyad *m, const dyad *d, int64_t p);
+int logaddexp_factor_end(dyad *r, int base2, const dyad *k, int64_t q, int up);
+int logaddexp_backward_reference(unsigned char *enc, unsigned char *flags, unsigned char *mids, int which, const partfmt *pg, const unsigned char *g,
+                                 int g_big, const partfmt *pa, const unsigned char *a, int a_big, const partfmt *pb, const unsigned char *b, int b_big,
+                                 size_t width, int reduction, size_t i0, size_t i1, const floatfmt *out, size_t size, int rnd, int ovf);
+int tanh_end(dyad *r, const dyad *a, int64_t q, int up);
+int mish_derivative_box(dyad *lo, dyad *hi, const dyad *xl, const dyad *xh, int64_t p);
 int erf_series(dyad *lo, dyad *hi, const dyad *x, int64_t p);
 int erfc_fraction(dyad *lo, dyad *hi, const dyad *x, int64_t p);
 int special_ends(dyad *lo, dyad *hi, int which, const dyad *x, int64_t p);
@@ -846,6 +1099,22 @@ int binary_function_bounds(unsigned char *tols, unsigned char *lows, unsigned ch
 int binary_normal(unsigned char *enc, int fn, const partfmt *pa, const unsigned char *a, int a_big, const partfmt *px, const unsigned char *x,
                   int x_big, size_t i0, size_t i1, const floatfmt *compute, const floatfmt *held, int flush, const floatfmt *out, size_t size, int rnd,
                   int ovf, int64_t cap, size_t *at);
+/* xlogy and xlog1py (fn FN_XLOGY, FN_XLOG1PY; proofs/xlogy.md, proofs/xlog1py.md): which XLOGY_VALUE, fl(a L~(y)) with L~
+   the logarithm (log1p) within ulps, a zero a giving +0, and with m (not NULL) PyTorch's grad_x mask, +0 where m is 0 and
+   y at or below the domain's edge; which XLOGY_GRAD_Y, grad_y's chain fl(a fl*(m / s)), a = g, m = x, s = y or fl(1 + y).
+   XLOGY_FORMULA holds L~ to the compute format's range (the method formula); else it has no exponent limit. */
+#define XLOGY_VALUE 0
+#define XLOGY_GRAD_Y 1
+#define XLOGY_FORMULA 1
+int xlogy_bounds(unsigned char *tols, unsigned char *lows, unsigned char *highs, unsigned char *flags, int which, int fn, int options, const partfmt *pa,
+                 const unsigned char *a, int a_big, const unsigned char *ra, int ra_big, const unsigned char *ma, const partfmt *py,
+                 const unsigned char *y, int y_big, const unsigned char *ry, int ry_big, const unsigned char *my, const partfmt *pm,
+                 const unsigned char *m, int m_big, const unsigned char *rm, int rm_big, const unsigned char *mm, size_t i0, size_t i1,
+                 const floatfmt *compute, const floatfmt *held, int flush, int64_t ulps_num, int64_t ulps_den, const floatfmt *out, const floatfmt *f64,
+                 size_t size, int rnd, int ovf, const unsigned char *refs, int64_t w, int64_t cap, size_t *at);
+int xlogy_normal(unsigned char *enc, int which, int fn, const partfmt *pa, const unsigned char *a, int a_big, const partfmt *py, const unsigned char *y,
+                 int y_big, const partfmt *pm, const unsigned char *m, int m_big, size_t i0, size_t i1, const floatfmt *compute, const floatfmt *held,
+                 int flush, const floatfmt *out, size_t size, int rnd, int ovf, int64_t cap, size_t *at);
 int binary_gradient_bounds(unsigned char *tols, unsigned char *lows, unsigned char *highs, unsigned char *flags, int fn, const partfmt *pg,
                            const unsigned char *g, int g_big, const unsigned char *rg, int rg_big, const unsigned char *mg, const partfmt *pa,
                            const unsigned char *a, int a_big, const unsigned char *ra, int ra_big, const unsigned char *ma, const partfmt *px,
@@ -879,6 +1148,75 @@ int softmax_backward_normal(unsigned char *enc, int kind, const partfmt *px, con
 int softmax_reference(unsigned char *enc, unsigned char *flags, unsigned char *mids, int kind, const partfmt *px, const unsigned char *x, int x_big,
                       const partfmt *pg, const unsigned char *g, int g_big, size_t r0, size_t r1, size_t n, const floatfmt *out, size_t size, int rnd,
                       int ovf, int64_t cap, size_t *at);
+int weight_ends(dyad *lo, dyad *hi, const dyad *x, int64_t p);
+typedef struct { /* a reference's outputs, written element by element: encodings, entry flags and midpoints */
+    unsigned char *enc, *flags, *mids;
+    const floatfmt *out;
+    size_t size;
+    int rnd, ovf;
+    bigint bits, none, num, den, k;
+} sm_store;
+void sm_store_init(sm_store *s, unsigned char *enc, unsigned char *flags, unsigned char *mids, const floatfmt *out, size_t size, int rnd, int ovf);
+void sm_store_free(sm_store *s);
+typedef struct { /* log_softmax_grad_row's work space for rows of up to n elements */
+    size_t n;
+    dyad *wlo, *whi;
+    unsigned char *pending;
+    dyad G, Wlo, Whi, a, b, t, u, d, minus;
+} lsg_scratch;
+int lsg_scratch_init(lsg_scratch *w, size_t n);
+void lsg_scratch_free(lsg_scratch *w);
+int log_softmax_grad_row(sm_store *s, size_t base, lsg_scratch *w, const value *xs, const value *gs, size_t n, const dyad *den, int64_t cap,
+                         size_t *at);
+/* losses.c: the losses' references that no existing call forms (proofs/losses.md) */
+int loss_weight_sum(value *W, const partfmt *pw, const unsigned char *w, int w_big, size_t m);
+int loss_quotient(unsigned char *enc, unsigned char *flags, unsigned char *mids, const partfmt *pa, const unsigned char *a, int a_big, const partfmt *pb,
+                  const unsigned char *b, int b_big, const unsigned char *starts, const value *Wv, int negate, size_t o0, size_t o1,
+                  const floatfmt *out, size_t size, int rnd, int ovf);
+enum { CE_INDEX, CE_PROBS }; /* cross_entropy's targets: class indexes or probabilities */
+typedef struct {
+    const partfmt *px;           /* the input as rows of k elements along the class axis */
+    const unsigned char *x;
+    int x_big;
+    size_t k;
+    int form;                    /* CE_INDEX or CE_PROBS */
+    const unsigned char *target; /* CE_INDEX: per row a class, or -1 for an ignored sample (native int64) */
+    const partfmt *pq;           /* CE_PROBS: the target probabilities, rows of k */
+    const unsigned char *q;
+    int q_big;
+    const partfmt *pw;           /* the k class weights, or w NULL */
+    const unsigned char *w;
+    int w_big;
+    int smooth;                  /* label smoothing e > 0 (ce_problem_scalars) */
+    value c1e, ev;               /* C (1 - e) and e */
+} ce_problem;
+typedef struct {                 /* one part's partial sums: flags of its terms that are not finite, the exact E and [lo, hi] */
+    int nan, pinf, ninf, inexact;
+    dyad E, lo, hi;
+} ce_part;
+int ce_problem_scalars(ce_problem *pr, const dyad *e);
+void ce_problem_free(ce_problem *pr);
+void ce_part_init(ce_part *q);
+void ce_part_free(ce_part *q);
+int ce_partial(ce_part *parts, const ce_problem *pr, size_t r0, size_t r1, int64_t p);
+int ce_finish(unsigned char *enc, unsigned char *flags, unsigned char *mids, int *decided, const ce_part *parts, const ce_problem *pr, const value *D,
+              int64_t p, const floatfmt *out, size_t size, int rnd, int ovf);
+int ce_rows_reference(unsigned char *enc, unsigned char *flags, unsigned char *mids, const ce_problem *pr, size_t r0, size_t r1, const floatfmt *out,
+                      size_t size, int rnd, int ovf, int64_t cap, size_t *at);
+int ce_grad_reference(unsigned char *enc, unsigned char *flags, unsigned char *mids, const ce_problem *pr, const partfmt *pg, const unsigned char *g,
+                      int g_big, const value *D, size_t r0, size_t r1, const floatfmt *out, size_t size, int rnd, int ovf, int64_t cap, size_t *at);
+int loss_scaled_reference(unsigned char *enc, unsigned char *flags, unsigned char *mids, const partfmt *px, const unsigned char *x, int x_big,
+                          const dyad *sn, const dyad *sd, int add, size_t i0, size_t i1, size_t size, int ovf);
+int loss_scaled_normal(unsigned char *enc, const partfmt *px, const unsigned char *x, int x_big, const dyad *sn, const dyad *sd, int add,
+                       const floatfmt *c, int flush, size_t i0, size_t i1, size_t size, int ovf);
+
+/* bags.c: embedding_bag's mean backward reference past int64 (proofs/embedding_bag.md, The backward) */
+int bag_mean_reference(unsigned char *enc, unsigned char *flags, unsigned char *mids, const partfmt *pg, const unsigned char *g, int g_big,
+                       const floatfmt *out, size_t dim, const int64_t *start, const int64_t *bag, const int64_t *n, size_t i0, size_t i1,
+                       size_t size, int rnd, int ovf);
+int loss_scaled_bounds(unsigned char *lows, unsigned char *highs, unsigned char *flags, const partfmt *px, const unsigned char *lo, int lo_big,
+                       const unsigned char *hi, int hi_big, const unsigned char *marks, const dyad *sn, const dyad *sd, int add, const floatfmt *c,
+                       int flush, size_t i0, size_t i1, size_t size, int ovf);
 /* rootsum.c: classes of square roots (foundations.md, Sums of square roots) */
 typedef struct {
     size_t count, classes, cap;
@@ -892,6 +1230,16 @@ typedef struct {
 void rootclasses_init(rootclasses *x);
 void rootclasses_free(rootclasses *x);
 int rootclasses_add(rootclasses *x, size_t *cls, const dyad *v);
+/* hypot's gradients (proofs/reciprocal_trig.md, The backward): which 0 grad_x, 1 grad_y, each the sum over its `width`
+   consecutive copies of g n / hypot(x, y) (n = x or y) */
+int hypot_backward_reference(unsigned char *enc, unsigned char *flags, unsigned char *mids, int which, const partfmt *pg, const unsigned char *g,
+                             int g_big, const partfmt *px, const unsigned char *x, int x_big, const partfmt *py, const unsigned char *y, int y_big,
+                             size_t width, int reduction, size_t i0, size_t i1, const floatfmt *out, size_t size, int rnd, int ovf);
+/* logsum.c: xlogy's and xlog1py's grad_x (which 0, 1: proofs/xlogy.md, proofs/xlog1py.md, The backward), each the sum over
+   its `width` consecutive copies of g log(z), z = y or 1 + y, +0 where x is 0 and z at most 0 */
+int xlogy_backward_reference(unsigned char *enc, unsigned char *flags, unsigned char *mids, int which, const partfmt *pg, const unsigned char *g,
+                             int g_big, const partfmt *px, const unsigned char *x, int x_big, const partfmt *py, const unsigned char *y, int y_big,
+                             size_t width, int reduction, size_t i0, size_t i1, const floatfmt *out, size_t size, int rnd, int ovf);
 
 /* normalize.c: rms_norm, layer_norm and batch_norm (proofs/rms_norm.md, proofs/layer_norm.md, proofs/batch_norm.md) */
 enum { NORM_RMS, NORM_CENTERED, NORM_GIVEN, NORM_MODES };
@@ -925,7 +1273,7 @@ int norm_running_reference(unsigned char *enc, unsigned char *fl, unsigned char 
 /* elementary_complex.c: the same functions of a complex argument */
 int complex_pow_reference(unsigned char *enc, unsigned char *flags, unsigned char *mids, const partfmt *pz, const unsigned char *z, int z_big,
                           const partfmt *pw, const unsigned char *wv, int w_big, size_t i0, size_t i1, const floatfmt *out, size_t size, int rnd,
-                          int ovf, int64_t cap, size_t *at);
+                          int ovf, int64_t cap, int product, size_t *at);
 int complex_function_reference(unsigned char *enc, unsigned char *flags, unsigned char *mids, int fn, const partfmt *px, const unsigned char *x,
                                int x_big, size_t i0, size_t i1, const floatfmt *out, size_t size, int rnd, int ovf, int64_t cap, size_t *at);
 int complex_pow_zero_bounds(unsigned char *tols, unsigned char *lows, unsigned char *highs, unsigned char *flags, int method, const partfmt *pz,

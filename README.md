@@ -52,7 +52,7 @@ import exactref as er
 
 A, B = torch.randn(64, 256), torch.randn(256, 32)
 r = er.matmul(A, B)
-assert r.covers(A @ B).all()  # every element is one a correct implementation can produce
+assert r.covers(A @ B).all()  # every element lies within the bounds every correct implementation meets
 ```
 
 ## What a check tells you
@@ -142,9 +142,9 @@ r.tolerance()             # per element: max |implementation - r.rounded| over f
 r.tolerance(standard="any_order")  # the same for any order of additions that does not overflow
 r.tolerance("bfloat16")   # if implementations compute in bfloat16
 r.tolerance(flush_to_zero=True)  # if they flush subnormals to zero
-r.finite_range()          # (low, high): the lowest and highest finite output of a correct implementation
-r.may_be("+inf")          # where a correct implementation may output +inf (or "-inf", "nan")
-r.covers(output)          # where a correct implementation can produce the values in output
+r.finite_range()          # (low, high): a range holding every finite output of a correct implementation
+r.may_be("+inf")          # where the bounds allow +inf (or "-inf", "nan")
+r.covers(output)          # where output lies within the bounds; a correct implementation always does
 r.normal()                # the output of normal accumulation in index order (computed when asked for)
 r.boundaries              # the operation's rounding boundaries
 ```
@@ -160,23 +160,73 @@ whose exact answer is not finite. For complex outputs, `tolerance()` is complex1
 |---|---|---|---|---|
 | `linalg.products.matmul` | `er.matmul` | real, complex, integer | yes | yes |
 | `linalg.products.gemm` (`beta C + alpha A @ B`) | `er.gemm` | real, complex, integer | yes | yes |
+| `linalg.products.dot`, `vecdot`, `tensordot` | `er.dot`, `er.vecdot`, `er.tensordot` | real, complex, integer | yes | yes |
+| `linalg.products.outer`, `kron` | `er.outer`, `er.kron` | real, complex, integer | yes | yes |
+| `linalg.products.trace` | `er.trace` | real, complex, integer, bool | yes | yes |
 | `arithmetic.basic.add`, `arithmetic.basic.multiply` | `er.add`, `er.multiply` | real, complex, integer | yes | yes |
 | `arithmetic.basic.subtract` | `er.subtract` | real, complex, integer | yes | yes |
+| `arithmetic.basic.square` | `er.square` | real, complex, integer | yes | yes |
+| `arithmetic.basic.negative` | `er.negative` | real, complex, integer | yes | yes |
+| `arithmetic.sign.abs`, `sign` | `er.abs`, `er.sign` | real, integer | yes | yes |
+| `arithmetic.sign.copysign` | `er.copysign` | real, integer, bool | yes | yes |
+| `arithmetic.sign.heaviside` | `er.heaviside` | real, integer | no | yes |
+| `arithmetic.sign.fdim` | `er.fdim` | real, integer | yes | yes |
+| `arithmetic.minmax.maximum`, `minimum`, `fmax`, `fmin`, `clip` | `er.maximum`, `er.minimum`, `er.fmax`, `er.fmin`, `er.clip` | real, integer, bool | yes | yes |
+| `comparison.classification.signbit` | `er.signbit` | real, integer | no | yes |
+| `rounding.integer.floor`, `ceil`, `trunc`, `round` (and `decimals`), `round_half_away_from_zero` | `er.floor`, `er.ceil`, `er.trunc`, `er.round`, `er.round_half_away_from_zero` | real, integer | yes | yes |
+| `rounding.integer.frac`, `modf` (outputs `fractional`, `integral`) | `er.frac`, `er.modf` | real, integer | yes | yes |
+| `arithmetic.fused.squared_difference`, `fma` | `er.squared_difference`, `er.fma` | real, integer | yes | yes |
 | `foundations.conversion.convert_float_format` | `er.convert_float_format` | real, complex | yes | yes |
+| `foundations.conversion.int_to_float`, `int_to_int` | `er.int_to_float`, `er.int_to_int` | integer, bool | no | yes |
+| `foundations.conversion.bool_conversion` | `er.bool_conversion` | real, complex, integer, bool | no | yes |
+| `comparison.order.equal`, `not_equal` | `er.equal`, `er.not_equal` | real, complex, integer, bool | no | yes |
+| `comparison.order.less`, `less_equal`, `greater`, `greater_equal`, `isunordered` | `er.less`, `er.less_equal`, `er.greater`, `er.greater_equal`, `er.isunordered` | real, integer, bool | no | yes |
+| `comparison.classification.isnan`, `isinf`, `isfinite` | `er.isnan`, `er.isinf`, `er.isfinite` | real, complex, integer, bool | no | yes |
+| `comparison.classification.isposinf`, `isneginf`, `isnormal`, `issubnormal`, `isinteger` | `er.isposinf`, `er.isneginf`, `er.isnormal`, `er.issubnormal`, `er.isinteger` | real, integer, bool | no | yes |
+| `logical.boolean.logical_and`, `logical_or`, `logical_xor`, `logical_not` | `er.logical_and`, `er.logical_or`, `er.logical_xor`, `er.logical_not` | real, integer, bool | no | yes |
+| `logical.selection.where` | `er.where` | real, complex, integer, bool | yes | yes |
+| `bitwise.boolean.bitwise_and`, `bitwise_or`, `bitwise_xor`, `bitwise_invert` | `er.bitwise_and`, `er.bitwise_or`, `er.bitwise_xor`, `er.bitwise_invert` | integer, bool | no | yes |
+| `bitwise.count.population_count` | `er.population_count` | integer | no | yes |
 | `arithmetic.basic.divide`, `arithmetic.basic.reciprocal` | `er.divide`, `er.reciprocal` | real, complex, integer, bool | yes | yes |
+| `arithmetic.division.fmod`, `remainder`, `ieee_remainder` (exact for every quotient; PyTorch's CPU results where `x / y` overflows its compute format are wrong values, not covered) | `er.fmod`, `er.remainder`, `er.ieee_remainder` | real, integer | yes | yes |
 | `elementary.power.sqrt`, `elementary.power.rsqrt` | `er.sqrt`, `er.rsqrt` | real, complex, integer, bool | yes | yes |
 | `elementary.power.pow` | `er.pow` | real, complex, integer | real inputs | yes |
+| `elementary.power.hypot` | `er.hypot` | real, integer, bool | real inputs | yes |
 | `elementary.exp_log.exp`, `expm1`, `log`, `log1p` | `er.exp`, `er.expm1`, `er.log`, `er.log1p` | real, complex, integer, bool | yes | yes |
+| `elementary.exp_log.exp2`, `exp10`, `log2`, `log10` | `er.exp2`, `er.exp10`, `er.log2`, `er.log10` | real, integer, bool | yes | yes |
+| `elementary.exp_log.xlogy`, `xlog1py` (0 where x is 0) | `er.xlogy`, `er.xlog1py` | real, integer, bool | real inputs | yes |
+| `elementary.exp_log.logaddexp`, `logaddexp2` | `er.logaddexp`, `er.logaddexp2` | real, integer, bool | real inputs | yes |
 | `elementary.hyperbolic.tanh` | `er.tanh` | real, complex, integer, bool | yes | yes |
+| `elementary.hyperbolic.cosh`, `sinh`, `sech`, `csch`, `coth`, `asinh`, `acosh`, `atanh` | `er.cosh`, `er.sinh`, `er.sech`, `er.csch`, `er.coth`, `er.asinh`, `er.acosh`, `er.atanh` | real, integer, bool | yes | yes |
 | `elementary.logistic.sigmoid` | `er.sigmoid` | real, complex, integer, bool | yes | yes |
+| `elementary.logistic.log_sigmoid` | `er.log_sigmoid` | real, integer, bool | yes | yes |
+| `elementary.logistic.logit` (with or without `eps`) | `er.logit` | real, integer, bool | yes | yes |
+| `elementary.sinc.sinc` | `er.sinc` | real, integer, bool | yes | yes |
 | `elementary.trig.sin`, `cos` | `er.sin`, `er.cos` | real, complex, integer, bool | yes | yes |
+| `elementary.trig.tan`, `atan`, `asin`, `acos`, `sec`, `csc`, `cot` | `er.tan`, `er.atan`, `er.asin`, `er.acos`, `er.sec`, `er.csc`, `er.cot` | real, integer, bool | yes | yes |
+| `elementary.trig.atan2` | `er.atan2` | real, integer, bool | real inputs | yes |
+| `elementary.trig.sinpi`, `cospi`, `tanpi` (period `u`, default 2) | `er.sinpi`, `er.cospi`, `er.tanpi` | real, integer, bool | in x | yes |
+| `elementary.angle.deg2rad`, `rad2deg` | `er.deg2rad`, `er.rad2deg` | real, integer, bool | yes | yes |
 | `special.error_function.erf`, `erfc`, `erfcx` | `er.erf`, `er.erfc`, `er.erfcx` | real, integer, bool | yes | yes |
 | `special.gamma.log_gamma`, `digamma`, `polygamma` | `er.log_gamma`, `er.digamma`, `er.polygamma` | real, integer, bool | yes | yes |
 | `special.incomplete_gamma.regularized_gamma_p`, `regularized_gamma_q` | `er.regularized_gamma_p`, `er.regularized_gamma_q` | real, integer, bool | in x | yes |
 | `array.indexing.scatter.scatter_add` | `er.scatter_add` | real, complex, integer | yes | yes |
+| `array.indexing.gather.slice`, `index_select`, `gather` | `er.slice`, `er.index_select`, `er.gather` | real, complex, integer, bool | no | yes |
+| `array.manipulation.reorder.permute_dims`, `flip`, `roll` | `er.permute_dims`, `er.flip`, `er.roll` | real, complex, integer, bool | no | yes |
+| `array.diagonal.diagonal` | `er.diagonal` | real, complex, integer, bool | no | yes |
+| `array.manipulation.replicate.broadcast_to`, `repeat`, `tile` | `er.broadcast_to`, `er.repeat`, `er.tile` | real, complex, integer, bool | no | yes |
+| `array.manipulation.join.concat`, `stack` | `er.concat`, `er.stack` | real, complex, integer, bool | no | yes |
+| `array.padding.pad` (constant, reflect, replicate, and circular) | `er.pad` | real, complex, integer, bool | no | yes |
+| `array.triangular.tril`, `triu` | `er.tril`, `er.triu` | real, complex, integer, bool | no | yes |
 | `reduction.arithmetic.sum` | `er.sum` | real, complex, integer, bool | yes | yes |
 | `reduction.arithmetic.logsumexp` | `er.logsumexp` | real, complex, integer, bool | yes | yes |
+| `reduction.arithmetic.count_nonzero` | `er.count_nonzero` | real, integer, bool | no | yes |
+| `reduction.extrema.max`, `min` | `er.max`, `er.min` | real, integer, bool | yes | yes |
+| `reduction.extrema.peak_to_peak` | `er.peak_to_peak` | real, integer | yes | yes |
+| `reduction.logical.all`, `any` | `er.all`, `er.any` | real, integer, bool | no | yes |
 | `scan.cumulative.cumulative_sum` | `er.cumulative_sum` | real, complex, integer, bool | yes | yes |
+| `scan.cumulative.cumulative_max`, `cumulative_min` | `er.cumulative_max`, `er.cumulative_min` | real, integer, bool | yes | yes |
+| `scan.difference.diff` | `er.diff` | real, complex, integer, bool | yes | yes |
 | `statistics.descriptive.location.mean` | `er.mean` | real, complex | yes | yes |
 | `statistics.descriptive.dispersion.var` (outputs `var`, `mean`) | `er.var` | real, complex | yes | yes |
 | `statistics.descriptive.dispersion.std` (outputs `std`, `mean`) | `er.std` | real, complex | yes | yes |
@@ -185,9 +235,16 @@ whose exact answer is not finite. For complex outputs, `tolerance()` is complex1
 | `linalg.matrix_function.matrix_exp` | `er.matrix_exp` | real, complex | yes | no |
 | `linalg.matrix_function.matrix_exp_frechet` | `er.matrix_exp_frechet` | real, complex | no | no |
 | `nn.activation.gelu`, `silu`, `softplus` | `er.gelu`, `er.silu`, `er.softplus` | real, integer, bool | yes | yes |
+| `nn.activation.relu`, `hardtanh` (and `relu6`), `threshold` | `er.relu`, `er.hardtanh`, `er.relu6`, `er.threshold` | real, integer | yes | yes |
+| `nn.activation.hardshrink`, `softshrink`, `leaky_relu`, `prelu` | `er.hardshrink`, `er.softshrink`, `er.leaky_relu`, `er.prelu` | real | yes | yes |
+| `nn.activation.elu` (with `selu` and `celu` as its parameters), `mish`, `softsign`, `tanhshrink`, `hard_sigmoid`, `hard_swish` | `er.elu`, `er.mish`, `er.softsign`, `er.tanhshrink`, `er.hard_sigmoid`, `er.hard_swish` | real, integer, bool | yes | yes |
 | `nn.attention.scaled_dot_product_attention` | `er.scaled_dot_product_attention` | real | yes | yes |
 | `nn.conv.convolution` (and its transposed form) | `er.convolution` | real | yes | yes |
-| `nn.softmax.softmax`, `nn.softmax.log_softmax` | `er.softmax`, `er.log_softmax` | real | yes | yes |
+| `nn.conv.linear` | `er.linear` | real, complex, integer | yes | yes |
+| `nn.embedding.embedding_bag` (modes `sum`, `mean`, and `max`) | `er.embedding_bag` | real | yes | yes |
+| `nn.loss.l1_loss`, `mse_loss`, `nll_loss` (and `nll_loss2d`'s shapes), `cross_entropy` (class indexes or probabilities, weights, `ignore_index`, label smoothing) | `er.l1_loss`, `er.mse_loss`, `er.nll_loss`, `er.cross_entropy` | real | yes | yes |
+| `nn.pooling.max_pool`, `adaptive_max_pool` (values only) | `er.max_pool`, `er.adaptive_max_pool` | real, integer, bool | yes | yes |
+| `nn.softmax.softmax`, `nn.softmax.softmin`, `nn.softmax.log_softmax` | `er.softmax`, `er.softmin`, `er.log_softmax` | real | yes | yes |
 | `nn.normalization.rms_norm`, `nn.normalization.layer_norm`, `nn.normalization.batch_norm` | `er.rms_norm`, `er.layer_norm`, `er.batch_norm` | real | yes | yes |
 | `nn.normalization.group_norm`, `nn.normalization.instance_norm` | `er.group_norm`, `er.instance_norm` | real | yes | yes |
 | `fft.dft.fft`, `fft.dft.ifft` | none: `er.fft.fft`, `er.fft.ifft` | real (not float8), complex, integer, bool | yes | no |
@@ -202,18 +259,46 @@ rounding modes.
 
 - **Chains.** Pass a result where an array goes. The next operation's tolerance then carries the uncertainty of the
   stored intermediate, so a computation with several steps, such as a transformer layer, is checked step by step.
+- **Views.** The `array` operations in the table above, from `slice` to `triu`, move the elements of an array or of a
+  result and compute nothing, so a chain passes through them: each element keeps its source's reference, tolerance,
+  and normal answer, and joins such as `concat` and `tril` add exact constants. They judge values only, not the move
+  itself (shapes, strides, aliasing, and index legality). `pad`'s value is the number converted to the output's
+  format, with `convert_float_format`'s bounds. A view has no backward of its own: call the source's, with the
+  gradient moved back.
 - **Named algorithms.** These give tolerances for specific implementations: fixed orders of additions (whose `run()`
   also emulates them exactly, as above), NVIDIA tensor cores (with your GPU's measured parameters), fused attention
   kernels and PyTorch's attention math path, Fourier transforms by the passes a library runs (tighter bounds for a
   known factorization, and a proven bound for Bluestein's algorithm, which libraries use for lengths with a large prime
   factor), an `add` or a `multiply` that rounds a scalar operand to a format first, as PyTorch's CPU kernels do when
-  you write `x * 0.1`, elementwise functions computed step by step as libraries write them (PyTorch's CPU and CUDA
-  formulas for `gelu`, `silu`, `pow`, `erf`, `erfc`, and the incomplete gamma functions, PyTorch's `softplus` kernel
-  with its threshold and its `erfcx` kernel and gradient, and the products by which the macOS CPU, CUDA, and MPS
+  you write `x * 0.1` (and as PyTorch's kernels round `softshrink`'s lambda and `leaky_relu`'s slope, passed as their
+  `algorithm`), `divide`, `squared_difference`, `hypot` (its forward and the array's gradient), `atan2`, `logaddexp`, `logaddexp2`, `xlogy`, and `xlog1py`
+  with a scalar operand, or one of shape () beside an array, rounded to a format first, as PyTorch's CPU reads it
+  beside a 16-bit array (`divide_held_scalar`, `squared_difference_held_scalar`, and `held=` on the others'
+  algorithms), a full `max` or `min` whose gradient divides by the number of ties rounded to the tensor's
+  format, as PyTorch's CUDA kernel does (`max_algorithm(tie_count="format")`), `max` and `min` over an axis whose
+  gradient is split evenly over the ties, as PyTorch's `amax` and `amin` give it (`max_algorithm(ties="split")`),
+  `embedding_bag`'s mean gradient times a rounded reciprocal of the bag's size, as PyTorch's CPU kernels compute it
+  (`embedding_bag_algorithm(reciprocal=True)`), elementwise functions computed step by
+  step as libraries write them (PyTorch's CPU and CUDA
+  formulas for `gelu`, `silu`, `pow`, `erf`, `erfc`, and the incomplete gamma functions, MPS's `silu` gradient
+  `grad s (1 + x - x s)` (`silu_algorithm(expanded=True)`), PyTorch's `softplus` kernel
+  with its threshold and its `erfcx` kernel and gradient, PyTorch's sequences for `log_sigmoid`, `softsign`,
+  `tanhshrink`, `elu` (MPS's `exp(x) - 1` form among them, with the parameters read in the tensor's format), `mish`,
+  `sinc`, `hard_swish`, `logit` (with eps read in the compute format, or in the tensor's format as MPS reads it),
+  `logaddexp`, and `logaddexp2` (the last step fused into one multiply-add or rounded first), `xlogy`, and `xlog1py`
+  (their CPUs' 16-bit kernels with the logarithm rounded to the tensor's format), and CUDA's `hard_sigmoid` and `hard_swish` with the float32 constant 1 / 6, and the
+  products by which the macOS CPU, CUDA, and MPS
   compute a complex `sin` and `cos`, with each library call within a number of ulps you give, and oneDNN's `gelu`
-  kernels exactly), normalizations whose statistics follow the
+  kernels exactly), PyTorch's constants rounded to the compute format (`deg2rad` and `rad2deg`, and the gradients of
+  `exp2`, `log2`, and `log10`), the gradients of `fmod` and `remainder` in the divisor with PyTorch's rounded quotient,
+  and their scalar operand rounded to a format first, alone or with that quotient, `round` with `decimals` as PyTorch's kernels compute it
+  (`round_algorithm`: a rounded constant for the power of ten, and each step in the compute format's range, so an
+  overflow to infinity), normalizations whose statistics follow the
   reduction trees of PyTorch's CPU and CUDA kernels and of cuDNN (`layer_norm`, `batch_norm`, `group_norm`, and
-  `instance_norm`), and the triangular solve and the Cholesky factorization computed column by column in index order
+  `instance_norm`), losses as PyTorch's kernels compute them (`mse_loss`'s backward with the norm 2 / n rounded first,
+  `nll_loss` and `cross_entropy` whose backward divides by the count stored in the tensor's format, and `cross_entropy`
+  with the label smoothing's scalars rounded first: `mse_loss_algorithm`, `nll_loss_algorithm`, and
+  `cross_entropy_algorithm`), and the triangular solve and the Cholesky factorization computed column by column in index order
   (`substitution` and `cholesky_unblocked`, with fused or rounded products and a division or a rounded reciprocal):
   MKL's float32 triangular solves, Accelerate's, NVPL's, and cuSOLVER's Cholesky factors of small matrices, and
   Accelerate's unit triangular solves match them bit for bit.
@@ -233,6 +318,10 @@ rounding modes.
   - `regularized_gamma_p` and `regularized_gamma_q` for `a` from 2**22 to about 2**30 with `x` near `a`, where Temme's
     uniform expansion is the only method and reaches about 8800 to 16000 bits, for an element that needs more (none is
     known).
+  - `cross_entropy` with negative class weights or target probabilities, whose terms can cancel to a rational value
+    on a rounding boundary.
+  - `logaddexp2`'s backward summed over broadcast copies at several non-integer differences, whose terms can sum to a
+    rational value on a rounding boundary (`1 / (1 + 2**(1/2)) - 3.5 / (1 + 2**(3/2))` is -1/2).
 
   Their docstrings give the limits exactly.
 - **What the tolerance covers.** Every implementation that loses precision only at the operation's rounding boundaries

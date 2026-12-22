@@ -690,7 +690,7 @@ def _bn_channels_last_tree(N: int, C: int) -> tuple:
 
 @functools.lru_cache(maxsize=8)
 def _cudnn_backward_tree(N: int, HW: int, fmt_name: str) -> tuple:
-    """cuDNN's NCHW training backward's sums over a channel (cudnn-batchnorm-model.md, Backward): 512 threads, each a plain
+    """cuDNN's NCHW training backward's sums over a channel (proofs/batch_norm.md, The backward): 512 threads, each a plain
     chain over the element order of the kernel that runs (``_cudnn_backward_kernel``): kernel_new's (thread t, in group
     t // P of 512 / P, the images t // P, t // P + 512 / P, ..., in each the positions t % P, t % P + P, ...),
     singleread's (the elements t, t + 512, ...), or singleread_spec's for float16 with an even H W (the pairs t, t + 512,
@@ -1475,7 +1475,7 @@ def _batch_norm_gradients(x, grad, running_mean, running_var, weight, bias, trai
 
 
 def _cudnn_backward_kernel(n: int, fmt_name: str, even: bool) -> str:
-    """cuDNN's NCHW training backward kernel (cudnn-batchnorm-model.md, Backward): float64 kernel_new; float32 and float16
+    """cuDNN's NCHW training backward kernel (proofs/batch_norm.md, The backward): float64 kernel_new; float32 and float16
     with an odd H W singleread up to 6,144 elements a channel; float16 with an even H W singleread_spec up to 26,624
     (bounded by singleread's form); kernel_new past them."""
     if fmt_name == "float16" and even:

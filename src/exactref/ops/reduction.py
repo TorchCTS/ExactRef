@@ -14,14 +14,15 @@ from array import array
 
 from .. import _native
 from .._fenv import ieee
-from .._array import Array, as_parts_layout, row_major_strides
+from .._array import Array, as_parts_layout, row_major_strides, take_elements
 from ..boundaries import NO_INTEGER_GRADIENT, OpSpec, Uses, register
 from ..formats import Format, Rounding, int64, uint8
-from ..result import Result, integer_bounds
+from ..exact import ExactArray, exact_entry
+from ..result import Bounds, Result, exact_bounds, integer_bounds
 from ._operands import Operand, grad_operand, holds, operand, repeated_operand, scalar_operand
 from ._rounding import encode_options, output_format
 from ._shapes import wrap_axes
-from ._product_core import combined, product, reshaped
+from ._product_core import combined, product, renamed, reshaped
 
 register(
     OpSpec(
@@ -108,10 +109,18 @@ def sum(x, axis=None, *, keepdims: bool = False, dtype: Format | str | None = No
     is not rounded on its own. A complex sum adds its real and imaginary parts as two
     separate sums. An exact zero sum is +0 (-0 when rounding toward -inf); an empty sum
     is +0. Integer results wrap on overflow unless ``overflow`` says otherwise. ``x`` may
-    also be an earlier result. PyTorch's ``sum(x, dtype=d)`` converts ``x`` to ``d``
-    before summing: for ``d`` of ``x``'s kind that is ``sum(multiply(x, 1, dtype=d))``,
-    whose sum accumulates in ``d``'s compute format, and for another kind (an integer
-    ``x`` summed in a float format) ``sum(asarray(x, d))``.
+    also be an earlier result. PyTorch's ``sum(x, dtype=d)`` gives its output in ``d``:
+
+    - a floating-point or complex ``d`` of ``x``'s kind: most kernels convert ``x`` to ``d``
+      first, which is ``sum(convert_float_format(x, d), dtype=d)`` (a complex ``x`` part by
+      part), accumulating in ``d``'s compute format. The CPU's kernel for a 16-bit ``d``
+      instead loads ``x``'s own values into a float32 accumulator: that is ``sum(x,
+      dtype=d)``, whose default compute format is float32 there;
+    - an integer ``d``: ``sum(x, dtype=d)``, the exact integers (bools as 0 and 1) with
+      ``d``'s overflow rule once, which equals converting first where ``d`` holds ``x``'s
+      values;
+    - another kind (an integer or bool ``x`` summed in a floating-point format):
+      ``sum(int_to_float(x, d), dtype=d)``.
     """
     source = X = operand(x)
     fmt = int64 if X.array.dtype.kind in ("int", "bool") else X.array.dtype
@@ -200,3 +209,104 @@ def _sum_backward(x, grad, axis=None, *, keepdims: bool = False, dtype: Format |
 
 
 sum.backward = _sum_backward
+
+
+register(
+    OpSpec(
+        "trace",
+        boundaries={"accumulate": Uses("sum", "the diagonal elements: a sum of exact terms")},
+        guarantee="correctly_rounded",
+        limitations=("a matrix (2-D) input", "PyTorch's CPU accumulates a float32 trace in float64: tolerance(compute=\"float64\"), not the default"),
+    )
+)
+register(
+    OpSpec(
+        "trace.backward",
+        boundaries={"grad_x": Uses("sum", "grad at each diagonal element, an exact +0 elsewhere")},
+        guarantee="correctly_rounded",
+        limitations=(NO_INTEGER_GRADIENT,),
+    )
+)
+
+
+def _diagonal(op: str, x) -> tuple:
+    """A matrix's diagonal as an operand (each element once, in order), the positions it reads, and the matrix's shape."""
+    X = operand(x)
+    if X.array.ndim != 2:
+        raise ValueError(f"{op} takes a matrix (2-D), got shape {X.array.shape}")
+    m, n = X.array.shape
+    k = min(m, n)
+    positions = range(0, k * (n + 1), n + 1)
+    return X.take(positions, (k,)), positions, X.array.shape
+
+
+@ieee
+def trace(x, *, dtype: Format | str | None = None, rounding: Rounding = Rounding.NEAREST_EVEN, overflow: str | None = None,
+          workers: int | None = None) -> Result:
+    """The sum of a matrix's diagonal elements: ``sum`` of the ``diagonal`` view (a proxy).
+
+    The result has shape (): the exact sum rounded once to ``dtype``, with ``sum``'s tolerance under both standards,
+    normal answer, special values (integer and bool matrices summed in int64; a complex trace two real sums), and rules
+    for earlier results; an element off the diagonal takes no part, whatever it is. PyTorch's CPU kernel accumulates a
+    float32 trace in float64 (complex64 in complex128) and rounds the total once: that is ``tolerance(compute="float64")``,
+    which the default does not hold. Proof: ``proofs/trace.md``.
+    """
+    D, _, shape = _diagonal("trace", x)
+    source = operand(x)
+
+    def backward(grad, **options):
+        return _trace_backward(source, grad, **options)
+
+    return renamed(sum(D, dtype=dtype, rounding=rounding, overflow=overflow, workers=workers), "trace", backward)
+
+
+@ieee
+def _trace_backward(x, grad, *, dtype: Format | str | None = None, rounding: Rounding = Rounding.NEAREST_EVEN, overflow: str | None = None,
+                    workers: int | None = None) -> Result:
+    """Gradient of ``trace(x)`` for the output gradient ``grad`` (shape ()): ``grad`` times the identity, in ``x``'s
+    shape and dtype. Each diagonal element is ``sum``'s gradient, ``grad`` rounded once where its dtype is wider than
+    ``x``'s; every other element is an exact +0, a constant joined to it. ``grad`` may be an earlier result."""
+    D, positions, shape = _diagonal("trace", x)
+    if D.array.dtype.kind not in ("float", "complex"):
+        raise TypeError(f"trace backward needs floating-point or complex inputs, got {D.array.dtype.name}")
+    diagonal = _sum_backward(D, grad, dtype=dtype, rounding=rounding, overflow=overflow, workers=workers)["grad_x"]
+    out = diagonal._single().dtype
+    k = D.array.size
+    zero = Array.zeros(out, (1,))
+    # each position's source: its diagonal element, or the one zero after them
+    places = [k] * math.prod(shape)
+    for i, p in enumerate(positions):
+        places[p] = i
+    rounded = Array(out, (k + 1,), bytes(_flat(diagonal._single()).buffer) + bytes(zero.buffer))
+    zero_entry = ExactArray(zero.shape, out.components, [exact_entry(0)] * out.components)
+    joined_exact = _joined_entries(diagonal.exact, zero_entry)
+
+    def joined(a: Array, b: Array) -> Array:
+        return Array(a.dtype, (k + 1,), bytes(_flat(a).buffer) + bytes(_flat(b).buffer))
+
+    def tolerance(compute, ulps, flush, standard, workers=None):
+        found = diagonal._bounds_of(compute, ulps, flush, standard, workers)
+        constant = exact_bounds(zero)
+        return {"g": Bounds(*(joined(a, b) for a, b in zip(found._arrays(), constant._arrays()))).take(places, shape)}
+
+    def normal(compute, flush, workers=None):
+        return {"g": take_elements(joined(diagonal.normal(compute, flush_to_zero=flush, workers=workers), zero), places, shape)}
+
+    inner = Result("trace.backward", diagonal.guarantee, {"g": take_elements(rounded, places, shape)}, {"g": joined_exact.take(places, shape)}, tolerance,
+                   None, normal)
+    return combined("trace.backward", {"grad_x": inner})
+
+
+def _flat(a: Array) -> Array:
+    """``a``'s elements in row-major order, little-endian, as a 1-D array."""
+    return take_elements(a, range(a.size), (a.size,))
+
+
+def _joined_entries(first, second):
+    """Two ``ExactArray``s' entries, the first's then the second's, as one 1-D array."""
+    f1, m1 = first._storage()
+    f2, m2 = second._storage()
+    return ExactArray._from_storage((first.size + second.size,), 1 if first._components == 1 else 2, f1 + f2, m1 + m2)
+
+
+trace.backward = _trace_backward

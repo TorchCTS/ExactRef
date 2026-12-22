@@ -6,7 +6,7 @@
 
 This file proves that the reference output is the exact value rounded
 once, and that `tolerance()` bounds every implementation of the default
-model and of the method `formula`, forward and backward, for real
+model and of the methods `formula` and `expanded`, forward and backward, for real
 floating-point, integer, and bool inputs (complex inputs raise `TypeError`).
 
 Every statement below is about one element, whose input is written x. The
@@ -118,3 +118,52 @@ or NaN g (`foundations.md`, A chain past an infinite intermediate). Elsewhere
 fl(1 + E) and s, which fall or rise with their one input, are bounded at the
 ends of its range as in the forward; s, in [0, 1], then enters the rest as an
 earlier result.
+
+## `expanded`
+
+MPS's kernels (`ActivationKernel.metal`, `silu_functor` and
+`silu_backward_functor`), every format computed in float32 (D_C): the forward
+is `formula`'s, and the backward is
+
+    s = fl(1 / fl(1 + exp(fl(-x)))),    grad_x = fl(fl(g s) <fl(1 + x) - x s>),
+
+the kernel's `1.0f + sf - sf * sig` contracted to one fma (measured: Metal's
+functors compiled from the source reproduce PyTorch 2.15.0's MPS outputs bit
+for bit, and this order reproduces them where the float32 steps are correctly
+rounded and MPS's exp values are used, flushing a subnormal fl(g s) to zero).
+Exp and s as in `formula`, past an overflow too, where s = +0 and the factor
+is <fl(1 + x) - x 0> = fl(1 + x).
+
+**The factor.** t = <c - a b> with a = x, b = s, and c = fl(1 + x), the
+fma fused or rounded first. Taken as three separate inputs it is monotone in
+each (decreasing in a for b >= 0, monotone in b for each a, increasing in c),
+so it is bounded at the corners of their ranges (`foundations.md`, A step at
+the corners of its inputs' ranges), each corner an fma of exact operands
+rounded to nearest with either tie. Treating a and c apart only widens the
+range: the corners include every (x, fl(1 + x)) pair x can take.
+
+**Flush leaves t as it is.** With flush_to_zero a subnormal operand reads as a
+zero of its sign, and a subnormal result becomes one. Neither changes t:
+
+- x subnormal: c = fl(1 + x) = 1 either way, and |x s| < 2**emin is far below
+  half an ulp of 1, so t = 1 read flushed (1 - 0 s) or not.
+- s subnormal: 1 + e**-x > 2**-emin, so x < emin ln 2 (below -87 in
+  float32), |c| >= |x| - 1 is far above 1, and |x s| <= |x| 2**emin is below
+  half an ulp of c: t = c flushed or not.
+- fl(x s) subnormal with s normal: s >= 1/4 wherever |x| < 1 (s is sigmoid),
+  so |x| < 2**(emin + 2), and t = 1 either way, as for a subnormal x.
+- t itself subnormal: impossible, for C's emin is below -3p - 2 (float32 and
+  float64). Where |x| < 1/4, c is in [3/4, 5/4] and |x s| <= 1/4, so
+  |t| >= 1/4. Where s < 2**-(p + 2), x < -(p + 2) ln 2, |c| >= 16, and |t| is
+  near |c|. Elsewhere |x| >= 1/4 and s >= 2**-(p + 2): x s is a multiple of
+  ulp(x) ulp(s) >= 2**(-3p - 2), and fl(x s) and c are multiples of a larger
+  power of two, so a nonzero t, fused or rounded first, is at least
+  2**(-3p - 2) in magnitude, above 2**emin.
+
+So the corners' unflushed values are t's under flush as well.
+
+**Covered.** On MPS (PyTorch 2.15.0), with c = 2 and flush_to_zero: every
+float32 gradient of the CPU test's 20,480 inputs and every finite float16 and
+bfloat16 input, where `formula` leaves out 621 (float32, x in [1, 16), where
+fl(1 + x) drops x's low bits that the difference exposes) and 13312 (bfloat16,
+x >= 2**24, where fl(1 + x) = x and t is 0 while the exact value is about g).
