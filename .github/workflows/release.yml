@@ -33,7 +33,7 @@ jobs:
     needs: sdist
     strategy:
       matrix:
-        os: [macos-26, ubuntu-26.04, ubuntu-26.04-arm, windows-2025, windows-11-arm]
+        os: [macos-15, ubuntu-26.04, ubuntu-26.04-arm, windows-2025, windows-11-arm]
     runs-on: ${{ matrix.os }}
     permissions: {}
     env:
