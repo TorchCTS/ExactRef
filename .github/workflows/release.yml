@@ -33,12 +33,14 @@ jobs:
     needs: sdist
     strategy:
       matrix:
-        os: [macos-15, ubuntu-26.04, ubuntu-26.04-arm, windows-2025, windows-11-arm]
+        os: [macos-15-intel, ubuntu-26.04, ubuntu-26.04-arm, windows-2025, windows-11-arm]
     runs-on: ${{ matrix.os }}
     permissions: {}
     env:
-      # Each runner builds its own architecture only
+      # Each runner builds its own architecture, except macOS: its Intel runner cross-compiles the arm64 wheel, which
+      # it cannot run, so that wheel's test runs after the download
       CIBW_ARCHS: native
+      CIBW_ARCHS_MACOS: arm64
       # Compiler warnings stop the build: GCC in the manylinux container, clang, and MSVC. CPPFLAGS, because
       # setuptools appends it to Python's own flags, where CFLAGS would replace them
       CPPFLAGS: -Werror
